@@ -83,6 +83,7 @@
   const swAutoHide = document.getElementById("swAutoHide");
   const swFollow = document.getElementById("swFollow");
   const swCapture = document.getElementById("swCapture");
+  const swTakeover = document.getElementById("swTakeover");
 
   const MODES = ["dry-run", "background", "drive", "guide"];
   const MODE_HINTS = {
@@ -128,6 +129,7 @@
   });
   let showEdgeAura = true;
   let excludeFromCapture = true;
+  let mouseTakeoverYield = true;
   let shadowPct = 26;
 
   let taskTitle = "";
@@ -416,6 +418,15 @@
     if (bridge) bridge.sendAction("config", { smartAutoCloak: excludeFromCapture });
   });
 
+  const miTakeoverEl = document.getElementById("miTakeover");
+  if (miTakeoverEl) {
+    miTakeoverEl.addEventListener("click", () => {
+      mouseTakeoverYield = !mouseTakeoverYield;
+      if (swTakeover) swTakeover.classList.toggle("on", mouseTakeoverYield);
+      if (bridge) bridge.sendAction("config", { mouseTakeoverYield });
+    });
+  }
+
   document.getElementById("miClear").addEventListener("click", () => {
     setGearOpen(false);
     if (bridge) bridge.sendAction("clear_ink");
@@ -462,6 +473,10 @@
       if (typeof cfg.smartAutoCloak === "boolean") {
         excludeFromCapture = cfg.smartAutoCloak;
         swCapture.classList.toggle("on", excludeFromCapture);
+      }
+      if (typeof cfg.mouseTakeoverYield === "boolean") {
+        mouseTakeoverYield = cfg.mouseTakeoverYield;
+        if (swTakeover) swTakeover.classList.toggle("on", mouseTakeoverYield);
       }
     });
 

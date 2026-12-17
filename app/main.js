@@ -128,6 +128,7 @@ let appConfig = {
   // Controls pure-WS_POPUP + WDA_EXCLUDEFROMCAPTURE (0x11) capture shield on overlayWin
   // and smart auto-hide on popoverWin during active AI tasks.
   smartAutoCloak: true,
+  mouseTakeoverYield: true,
   autoHideOnBlur: true,
   maxShadowOp: 0.26,
   overlayVisible: true,
@@ -157,6 +158,7 @@ function loadPersistedSettings() {
     if (typeof raw.followPointer === "boolean") appConfig.followPointer = raw.followPointer;
     if (typeof raw.showEdgeAura === "boolean") appConfig.showEdgeAura = raw.showEdgeAura;
     if (typeof raw.smartAutoCloak === "boolean") appConfig.smartAutoCloak = raw.smartAutoCloak;
+    if (typeof raw.mouseTakeoverYield === "boolean") appConfig.mouseTakeoverYield = raw.mouseTakeoverYield;
     if (typeof raw.autoHideOnBlur === "boolean") appConfig.autoHideOnBlur = raw.autoHideOnBlur;
     if (Array.isArray(raw.savedRoutines)) {
       appConfig.savedRoutines = raw.savedRoutines.slice(0, 32);
@@ -176,6 +178,7 @@ function savePersistedSettings() {
       followPointer: appConfig.followPointer,
       showEdgeAura: appConfig.showEdgeAura,
       smartAutoCloak: appConfig.smartAutoCloak,
+      mouseTakeoverYield: appConfig.mouseTakeoverYield,
       autoHideOnBlur: appConfig.autoHideOnBlur,
       ...(Array.isArray(appConfig.savedRoutines) && appConfig.savedRoutines.length > 0
         ? { savedRoutines: appConfig.savedRoutines.slice(0, 32) }
@@ -237,19 +240,21 @@ function broadcastConfig() {
 
 function applyOverlayHardening() {
   if (!overlayWin || overlayWin.isDestroyed()) return;
-  overlayWin.setContentProtection(false);
+  const excludeCapture = Boolean(appConfig.smartAutoCloak) && !isVerifyRun;
   win32.installFramelessPopupShield(overlayWin, {
     clickThrough: !overlayInteractiveMain,
     noActivate: true,
+    excludeFromCapture: excludeCapture,
   });
 }
 
 function applyPopoverHardening(win) {
   if (!win || win.isDestroyed()) return;
-  win.setContentProtection(false);
+  const excludeCapture = Boolean(appConfig.smartAutoCloak) && !isVerifyRun;
   win32.installFramelessPopupShield(win, {
     clickThrough: false,
     noActivate: false,
+    excludeFromCapture: excludeCapture,
   });
 }
 
@@ -486,6 +491,7 @@ function handleBridgeMessage(msg) {
     msg = { ...msg, mode: desiredMode };
     lastBridgeConnected = msg;
     sendToBridge({ op: "set_mode", mode: desiredMode });
+    sendToBridge({ op: "set_takeover", enabled: Boolean(appConfig.mouseTakeoverYield) });
     if (Array.isArray(appConfig.savedRoutines) && appConfig.savedRoutines.length > 0) {
       sendToBridge({ op: "routines_set", routines: appConfig.savedRoutines.slice(0, 32) });
     }
@@ -783,6 +789,17 @@ function createSystemTray() {
           broadcastConfig();
         },
       },
+      {
+        label: "Mouse Takeover Yield (Drive Mode)",
+        type: "checkbox",
+        checked: appConfig.mouseTakeoverYield,
+        click: (mi) => {
+          appConfig.mouseTakeoverYield = mi.checked;
+          sendToBridge({ op: "set_takeover", enabled: appConfig.mouseTakeoverYield });
+          savePersistedSettings();
+          broadcastConfig();
+        },
+      },
       { type: "separator" },
       { label: "Clear Screen Lenses", click: () => broadcastEvent({ ui: "clear_ink" }) },
       { label: "Quit Freedive", click: () => quitFreedive() },
@@ -1027,6 +1044,11 @@ ipcMain.on("freedive:action", (_ev, msg) => {
       if (typeof msg.smartAutoCloak === "boolean") {
         appConfig.smartAutoCloak = msg.smartAutoCloak;
         applyOverlayHardening();
+        if (popoverWin && !popoverWin.isDestroyed()) applyPopoverHardening(popoverWin);
+      }
+      if (typeof msg.mouseTakeoverYield === "boolean") {
+        appConfig.mouseTakeoverYield = msg.mouseTakeoverYield;
+        sendToBridge({ op: "set_takeover", enabled: appConfig.mouseTakeoverYield });
       }
       if (typeof msg.defaultMode === "string" && VALID_MODES.includes(msg.defaultMode)) {
         appConfig.defaultMode = msg.defaultMode;

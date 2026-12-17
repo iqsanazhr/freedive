@@ -423,6 +423,8 @@ function installFramelessPopupShield(browserWindow, options = {}) {
 
   const clickThrough = Boolean(options.clickThrough);
   const noActivate = options.noActivate !== undefined ? Boolean(options.noActivate) : clickThrough;
+  const excludeFromCapture = Boolean(options.excludeFromCapture);
+  const desiredAffinity = excludeFromCapture ? WDA_EXCLUDEFROMCAPTURE : WDA_NONE;
 
   try {
     const hadSubclass = subclassRegistry.has(hwnd);
@@ -446,9 +448,13 @@ function installFramelessPopupShield(browserWindow, options = {}) {
       frameMutated = true;
     }
 
+    const curAffBuf = [0];
+    GetWindowDisplayAffinityFn(hwnd, curAffBuf);
+    const curAff = curAffBuf[0] >>> 0;
+
     if (!hadSubclass || frameMutated) {
       applyCleanDwmAttributes(hwnd);
-      SetWindowDisplayAffinityFn(hwnd, WDA_NONE);
+      SetWindowDisplayAffinityFn(hwnd, desiredAffinity);
       SetWindowPosFn(
         hwnd,
         0,
@@ -458,6 +464,8 @@ function installFramelessPopupShield(browserWindow, options = {}) {
         0,
         SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED
       );
+    } else if (curAff !== desiredAffinity) {
+      SetWindowDisplayAffinityFn(hwnd, desiredAffinity);
     }
 
     return {

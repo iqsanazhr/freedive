@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from contextlib import asynccontextmanager
+import copy
 import json
 import os
 from pathlib import Path
@@ -32,6 +33,7 @@ import freefall_win_patch
 
 freefall_win_patch.apply()
 
+from typing import Literal
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.server import Settings
 from mcp.types import ImageContent, TextContent
@@ -117,7 +119,7 @@ class FreediveMcpBridge(Bridge):
         finally:
             writer.close()
 
-    async def call(self, op: str, **args):
+    def _resolve_control_path(self) -> Path:
         env_port = os.getenv("FREEFALL_PORT", "").strip()
         if env_port.isdigit():
             port = int(env_port)
@@ -131,7 +133,37 @@ class FreediveMcpBridge(Bridge):
                         port = int(cand)
             except OSError:
                 pass
-        path = Path(socket_path(port))
+        return Path(socket_path(port))
+
+    async def prewarm(self) -> None:
+        """Non-blocking startup check so Freedive.exe is live without delaying MCP initialize."""
+        if sys.platform != "win32" or not self.freedive_exe.is_file():
+            return
+        try:
+            path = self._resolve_control_path()
+            conn = await self._open_windows_fast(path, timeout_s=0.35)
+            if conn is None:
+                if path.exists():
+                    try:
+                        path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                await self._maybe_spawn_freedive()
+                return
+            resp = await self._send_control_request(conn, "tasks", {})
+            if resp.get("error") == "unauthorized":
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                await self._maybe_spawn_freedive()
+            elif resp.get("offline") is True:
+                await self._maybe_spawn_freedive()
+        except Exception:
+            pass
+
+    async def call(self, op: str, **args):
+        path = self._resolve_control_path()
 
         if sys.platform != "win32":
             return await super().call(op, **args)
@@ -199,14 +231,108 @@ class FreediveMcpBridge(Bridge):
         return await self.local.call(op, **args)
 
 
+VALID_MODES: tuple[str, ...] = ("dry-run", "background", "drive", "guide")
+
+
+def _normalize_mode(mode: str | None) -> Mode | None:
+    if mode is None:
+        return None
+    cleaned = str(mode).strip().lower()
+    if not cleaned or cleaned in ("none", "null", "current", "default"):
+        return None
+    if cleaned not in VALID_MODES:
+        raise ValueError(f"Unsupported mode {mode!r}; expected one of {VALID_MODES}")
+    return cleaned  # type: ignore[return-value]
+
+
+def _normalize_opt_str(val: str | None) -> str | None:
+    if val is None:
+        return None
+    cleaned = str(val).strip()
+    return cleaned if cleaned else None
+
+
+def _normalize_lines(lines: list[str] | str) -> list[str]:
+    if isinstance(lines, str):
+        raw = lines.strip()
+        if not raw:
+            return []
+        if raw.startswith("["):
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, list):
+                    return [str(item).strip() for item in parsed if str(item).strip()]
+            except ValueError:
+                pass
+        return [ln.strip() for ln in lines.splitlines() if ln.strip()]
+    return [str(ln).strip() for ln in lines if str(ln).strip()]
+
+
+def _flatten_json_schema(raw_schema: dict) -> dict:
+    """Inline $defs/$ref and strip nullable anyOf branches for clean MCP host validation."""
+    defs = copy.deepcopy(raw_schema.get("$defs") or {})
+
+    def _transform(node):
+        if not isinstance(node, dict):
+            return node
+        if "$ref" in node:
+            ref = node["$ref"]
+            prefix = "#/$defs/"
+            if isinstance(ref, str) and ref.startswith(prefix):
+                ref_name = ref[len(prefix):]
+                if ref_name in defs:
+                    merged = copy.deepcopy(defs[ref_name])
+                    for k, v in node.items():
+                        if k != "$ref":
+                            merged[k] = v
+                    return _transform(merged)
+        out = {}
+        for k, v in node.items():
+            if k == "$defs":
+                continue
+            if isinstance(v, dict):
+                out[k] = _transform(v)
+            elif isinstance(v, list):
+                out[k] = [_transform(item) for item in v]
+            else:
+                out[k] = v
+
+        if "anyOf" in out and isinstance(out["anyOf"], list):
+            non_null = [
+                branch
+                for branch in out["anyOf"]
+                if not (isinstance(branch, dict) and branch.get("type") == "null")
+            ]
+            had_null = len(non_null) < len(out["anyOf"])
+            if len(non_null) == 1:
+                chosen = copy.deepcopy(non_null[0])
+                del out["anyOf"]
+                if had_null and out.get("default") is None:
+                    out.pop("default", None)
+                for bk, bv in chosen.items():
+                    out.setdefault(bk, bv)
+            elif len(non_null) > 1:
+                out["anyOf"] = non_null
+                if had_null and out.get("default") is None:
+                    out.pop("default", None)
+        return out
+
+    return _transform(copy.deepcopy(raw_schema))
+
+
 def build(bridge: Bridge | None = None, host: str = "127.0.0.1", port: int = 8766, *, http: bool = False):
     bridge = bridge or FreediveMcpBridge()
 
     @asynccontextmanager
     async def lifespan(server):
+        prewarm_task = None
+        if isinstance(bridge, FreediveMcpBridge):
+            prewarm_task = asyncio.create_task(bridge.prewarm())
         try:
             yield {}
         finally:
+            if prewarm_task is not None and not prewarm_task.done():
+                prewarm_task.cancel()
             await bridge.close()
 
     Settings.model_rebuild()
@@ -232,20 +358,69 @@ def build(bridge: Bridge | None = None, host: str = "127.0.0.1", port: int = 876
     @m.tool()
     async def freefall_run_task(
         text: str,
-        mode: Mode | None = None,
+        mode: str | None = None,
         provider: str | None = None,
         decider: str | None = None,
+        wait_seconds: float = 0.0,
     ) -> dict:
         """Start a task in `mode`, or in the app's current mode (Background by default; dry-run
-        without the app). Poll freefall_task_status with task_id. Drive needs explicit app consent."""
-        return await bridge.call("run_task", text=text, mode=mode, provider=provider, decider=decider)
+        without the app). Pass `wait_seconds` (e.g. 25) in Voice Mode to wait until completion before
+        announcing success, or poll freefall_task_status with `id` / `task_id`."""
+        clean_mode = _normalize_mode(mode)
+        clean_provider = _normalize_opt_str(provider)
+        clean_decider = _normalize_opt_str(decider)
+        res = await bridge.call(
+            "run_task",
+            text=text,
+            mode=clean_mode,
+            provider=clean_provider,
+            decider=clean_decider,
+        )
+        tid = res.get("task_id") if isinstance(res, dict) else None
+        if isinstance(res, dict) and tid is not None:
+            res["task_id_str"] = str(tid)
+        wait_cap = min(max(0.0, float(wait_seconds or 0.0)), 90.0)
+        if wait_cap > 0.0 and isinstance(tid, int) and isinstance(res, dict):
+            deadline = time.monotonic() + wait_cap
+            while res.get("state") not in ("done", "stopped") and time.monotonic() < deadline:
+                await asyncio.sleep(0.4)
+                latest = await bridge.call("task_status", id=tid)
+                if isinstance(latest, dict):
+                    latest["task_id_str"] = str(latest.get("task_id", tid))
+                    res = latest
+        return res
 
     @m.tool()
-    async def freefall_task_status(id: int) -> dict:
-        """Look up one task by the numeric task_id freefall_run_task returned, as `id`: its state,
+    async def freefall_task_status(
+        id: int | str | None = None,
+        task_id: int | str | None = None,
+    ) -> dict:
+        """Look up one task by the numeric `id` (or `task_id`) freefall_run_task returned: its state,
         notes and outcome ("needs_input" when it ended on a question for the user,
-        "completed", "stopped", or null while running). Treat the id as an opaque number."""
-        return await bridge.call("task_status", id=id)
+        "completed", "stopped", or null while running)."""
+        raw_id = id if id is not None else task_id
+        if raw_id is None or str(raw_id).strip() == "":
+            raise ValueError("Provide `id` (or `task_id`) from freefall_run_task")
+        parsed_id = int(str(raw_id).strip())
+        try:
+            res = await bridge.call("task_status", id=parsed_id)
+        except ValueError as exc:
+            # Recover gracefully if an LLM rounded trailing digits of a 16-digit session task ID to 0
+            if "unknown task" in str(exc) and parsed_id > 10_000 and parsed_id % 100 == 0:
+                tasks = await bridge.call("tasks")
+                prefix = parsed_id // 1000
+                matches = [
+                    t for t in (tasks or []) if isinstance(t, dict) and isinstance(t.get("task_id"), int) and t["task_id"] // 1000 == prefix
+                ]
+                if matches:
+                    res = matches[-1]
+                else:
+                    raise
+            else:
+                raise
+        if isinstance(res, dict) and "task_id" in res:
+            res["task_id_str"] = str(res["task_id"])
+        return res
 
     @m.tool()
     async def freefall_tasks() -> list[dict]:
@@ -254,19 +429,52 @@ def build(bridge: Bridge | None = None, host: str = "127.0.0.1", port: int = 876
         return await bridge.call("tasks")
 
     @m.tool()
-    async def freefall_act(lines: list[str], mode: Mode | None = None) -> list[str]:
+    async def freefall_act(lines: list[str] | str, mode: str | None = None) -> list[str]:
         """Run validated command lines in order through safety in `mode` (switching mode automatically
         if provided while idle) or in the session's current mode. Coordinates are JPEG pixels."""
-        if mode is not None:
-            await bridge.call("set_mode", mode=mode)
-        return await bridge.call("act", lines=lines)
+        clean_mode = _normalize_mode(mode)
+        clean_lines = _normalize_lines(lines)
+        if clean_mode is not None:
+            await bridge.call("set_mode", mode=clean_mode)
+        return await bridge.call("act", lines=clean_lines)
 
     @m.tool()
-    async def freefall_point(instruction: str) -> list[str]:
-        """Hand one short mouse step, e.g. 'Click the "Apply" button', to the pointer lane (Dexter).
-        Its clicks, moves and scrolls run through safety in the current mode. Needs FREEFALL_POINTER
-        and a client capturing one target app."""
-        quoted = instruction.replace("\\", "\\\\").replace('"', '\\"')
+    async def freefall_point(
+        instruction: str,
+        action: str = "click",
+        mode: str | None = None,
+    ) -> list[str]:
+        """Resolve and act on one named UI target (e.g. 'lagu Everything You Are paling atas',
+        'tombol Play', 'kolom pencarian') via Freedive's 3-Tier Windows Hybrid Pointer
+        (Tier 1: FreediveUia <15ms -> Tier 2: Foreground-cropped gemini-computer-use -> Tier 3: 1:1 HiDPI Zoom).
+        Set `action="double"` for media track rows or file items, and `mode="drive"` for single-call Voice Mode."""
+        clean_mode = _normalize_mode(mode)
+        if clean_mode is not None:
+            await bridge.call("set_mode", mode=clean_mode)
+        act_raw = (action or "click").strip().lower().replace("-", "_")
+        act_alias = {
+            "click": "click",
+            "left": "click",
+            "left_click": "click",
+            "double": "double",
+            "double_click": "double",
+            "doubleclick": "double",
+            "right": "right",
+            "right_click": "right",
+            "rightclick": "right",
+            "move": "move",
+            "hover": "move",
+        }
+        if act_raw not in act_alias:
+            raise ValueError(f"Unsupported action {action!r}; expected click, double, right, or move")
+        act_clean = act_alias[act_raw]
+        prefix = {
+            "double": "double click: ",
+            "right": "right click: ",
+            "move": "move to: ",
+        }.get(act_clean, "")
+        full_inst = prefix + instruction.strip()
+        quoted = full_inst.replace("\\", "\\\\").replace('"', '\\"')
         return await bridge.call("act", lines=[f'point "{quoted}"'])
 
     @m.tool()
@@ -280,9 +488,30 @@ def build(bridge: Bridge | None = None, host: str = "127.0.0.1", port: int = 876
         return await bridge.call("stop")
 
     @m.tool()
-    async def freefall_set_mode(mode: Mode) -> dict:
+    async def freefall_set_mode(mode: str) -> dict:
         """Select a supported input mode while idle. Only the app can grant drive consent."""
-        return await bridge.call("set_mode", mode=mode)
+        clean_mode = _normalize_mode(mode)
+        if clean_mode is None:
+            raise ValueError(f"Provide a valid mode: {VALID_MODES}")
+        return await bridge.call("set_mode", mode=clean_mode)
+
+    for tool in m._tool_manager.list_tools():
+        flat = _flatten_json_schema(tool.parameters)
+        props = flat.get("properties")
+        if isinstance(props, dict):
+            if tool.name == "freefall_act" and "lines" in props:
+                props["lines"] = {
+                    "items": {"type": "string"},
+                    "title": "Lines",
+                    "type": "array",
+                }
+            if "mode" in props and isinstance(props["mode"], dict):
+                props["mode"]["enum"] = list(VALID_MODES)
+                props["mode"]["type"] = "string"
+            if tool.name == "freefall_point" and "action" in props and isinstance(props["action"], dict):
+                props["action"]["enum"] = ["click", "double", "right", "move"]
+                props["action"]["type"] = "string"
+        tool.parameters = flat
 
     return m
 

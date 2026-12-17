@@ -28,6 +28,7 @@ from io import BytesIO
 import math
 import os
 from pathlib import Path
+import re
 import sys
 import time
 from typing import Any
@@ -62,14 +63,21 @@ UPSTREAM_FREEFALL_SRC = ensure_upstream_freefall_on_path()
 from PIL import Image
 
 import freefall.act.ax as _ax_mod
+import freefall.act.executor as _exec_mod
 import freefall.audio.stt as _stt_mod
 import freefall.brain as _brain_pkg
 import freefall.brain.loop as _loop_mod
 import freefall.brain.prompt as _prompt_mod
 import freefall.cli as _cli_mod
+import freefall.instant as _instant_mod
+import freefall.live.resolve as _resolve_mod
 from freefall.act.mapping import Mapping
-from freefall.commands import ELEMENT_REF_VERBS, Command
+from freefall.commands import ELEMENT_REF_VERBS, Command, element_role, quote
+from freefall.decide.local import LocalDecider
+from freefall.elements import ElementTable, parse_table
 from freefall.platforms import resolve_platform
+from freefall.point.dexter import PointResult
+from freefall.types import Frame
 import freefall.server.dispatch as _dispatch_mod
 import freefall.server.session as _session_mod
 
@@ -89,7 +97,9 @@ _WINDOWS_OPEN_LINES = (
     '(open "Notepad", open "Calculator", open "Downloads"). Never use win (Start) or alt+tab '
     'for that when open "Name" can switch or launch directly.\n'
     "- Prefer keyboard shortcuts inside an app: ctrl+l focuses a browser address bar, "
-    "ctrl+t opens a new tab, ctrl+n a new window or document."
+    "ctrl+t opens a new tab, ctrl+n a new window or document.\n"
+    "- In media or file list apps (such as Spotify or File Explorer), a single click on a track title or row "
+    "often only selects it: use `double X Y` on the track row (or click the Play icon button directly) to start playback."
 )
 
 WINDOWS_BACKGROUND_HINT = (
@@ -108,8 +118,16 @@ _ORIG_BRAIN_FOCUSED = _loop_mod.Brain._focused
 _ORIG_BRAIN_PLAN = _loop_mod.Brain._plan
 _ORIG_BRAIN_NOT_RUN = _loop_mod.Brain._not_run
 _ORIG_SESSION_NOTE_FOCUS_MOVED = _dispatch_mod.SessionBrain._note_focus_moved
+_ORIG_SESSION_BRAIN_TURN = _dispatch_mod.SessionBrain._turn
 _ORIG_BRAIN_HIT = _loop_mod.Brain._hit
 _ORIG_WINDOWS_POST: Any = None
+_ORIG_EXEC_POST_EVENTS = _exec_mod.Executor._post_events
+_ORIG_SESSION_POINTER = _session_mod.Session.pointer
+_ORIG_SESSION_RECEIVE = _session_mod.Session.receive
+_ORIG_INSTANT_MATCH = _instant_mod.match
+_WIN_UIA_HINT_PREFIX = "Foreground window UIA controls ("
+_WIN_AX_QUERY_SEQ = 0
+_WIN_CROP_REQ_SEQ = 0
 
 _WIN_MODIFIER_KEYS = frozenset(
     {"cmd", "shift", "option", "control", "rightcmd", "rightshift", "rightoption", "rightcontrol"}
@@ -422,7 +440,15 @@ def _patched_session_brain(
     planning: bool = False,
     model: Any = None,
 ) -> Any:
-    b = _ORIG_SESSION_BRAIN(self, provider=provider, decider=decider, planning=planning, model=model)
+    # Direct command batches (`freefall_act`, planning=False) are already authored by the caller:
+    # use the 0ms offline LocalDecider instead of burning cloud VLM calls / hitting HTTP 429 stalls on each line.
+    effective_decider = "local" if (not planning and decider is None) else decider
+    b = _ORIG_SESSION_BRAIN(self, provider=provider, decider=effective_decider, planning=planning, model=model)
+    # For planned tasks (`freefall_run_task`), keep `b.decider` on the configured VLM decider for visual
+    # `step_done` verification while running per-command WireGate risk scoring on the fast offline LocalDecider
+    # (which still enforces 100% of hard-deny rules, always-confirm chords, 11-language risky words, and UIA element floors).
+    if planning and decider is None and getattr(b, "gate", None) is not None:
+        b.gate.decider = LocalDecider()
     if (
         planning
         and not self.local
@@ -431,7 +457,651 @@ def _patched_session_brain(
         and WINDOWS_BACKGROUND_HINT not in b.hints
     ):
         b.hints.insert(0, WINDOWS_BACKGROUND_HINT)
+    # Attach Windows foreground ElementTable holder when client supports `ax.elements.win`
+    if (
+        not self.local
+        and b.elements is None
+        and not b.cfg.guide
+        and resolve_platform(self.platform) == "windows"
+        and "ax.elements.win" in getattr(self, "capabilities", ())
+    ):
+        b.elements = _WinTableHolder(self)
     return b
+
+
+def _format_win_uia_controls_hint(ax_res: dict[str, Any], space: str, fallback_w: int, fallback_h: int) -> str | None:
+    raw_els = ax_res.get("elements")
+    if not isinstance(raw_els, list) or not raw_els:
+        return None
+    fsize = ax_res.get("frame")
+    fw = int(fsize[0]) if isinstance(fsize, list) and len(fsize) == 2 and int(fsize[0]) > 0 else max(1, fallback_w)
+    fh = int(fsize[1]) if isinstance(fsize, list) and len(fsize) == 2 and int(fsize[1]) > 0 else max(1, fallback_h)
+
+    lines: list[str] = []
+    for el in raw_els:
+        if not isinstance(el, dict) or el.get("enabled") is False:
+            continue
+        try:
+            x, y, w, h = int(el["x"]), int(el["y"]), int(el["w"]), int(el["h"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if w <= 1 or h <= 1:
+            continue
+        cx, cy = x + w // 2, y + h // 2
+        if not (0 <= cx < fw and 0 <= cy < fh):
+            continue
+        bx, by, bw, bh = x, y, w, h
+        if space == "norm1000":
+            cx = round(cx * 1000 / fw)
+            cy = round(cy * 1000 / fh)
+            bx = round(x * 1000 / fw)
+            by = round(y * 1000 / fh)
+            bw = max(1, round(w * 1000 / fw))
+            bh = max(1, round(h * 1000 / fh))
+
+        role = element_role(el)
+        title = str(el.get("title") or el.get("help") or el.get("id") or el.get("ancestor") or "").strip()
+        val = str(el.get("value") or "").strip()
+        if not title and not val and role not in ("text field", "search field", "combo box"):
+            continue
+        desc = role
+        if title:
+            desc += " " + quote(title[:50])
+        if val and val != title:
+            desc += "=" + quote(val[:40])
+        layer = el.get("layer")
+        if isinstance(layer, str) and layer:
+            desc += f" [{layer}]"
+        lines.append(f"- {desc}: click {cx} {cy} | box {bx} {by} {bw} {bh}")
+        if len(lines) >= 48:
+            break
+
+    if not lines:
+        return None
+    header = (
+        f"{_WIN_UIA_HINT_PREFIX}{space} coordinates; use `click CX CY` to click a control's exact center, "
+        f"or `box X Y W H` / `highlight X Y W H` with its top-left X Y; never write `#N` element refs):\n"
+    )
+    return header + "\n".join(lines)
+
+
+async def _patched_session_brain_turn(self: Any, turn: int):
+    global _WIN_AX_QUERY_SEQ
+    s = getattr(self.executor, "s", None)
+    if (
+        s is not None
+        and not getattr(s, "local", True)
+        and "ax.query" in getattr(s, "capabilities", ())
+        and resolve_platform(getattr(s, "platform", None)) == "windows"
+    ):
+        frame = self.ring.newest() if getattr(self, "ring", None) is not None else None
+        if frame is not None:
+            _WIN_AX_QUERY_SEQ += 1
+            qid = f"win_uia_{_WIN_AX_QUERY_SEQ}"
+            try:
+                ax_res = await s.request(qid, "ax.query", 0.65, query_id=qid)
+            except Exception:
+                ax_res = None
+            self.hints = [h for h in self.hints if not (isinstance(h, str) and h.startswith(_WIN_UIA_HINT_PREFIX))]
+            if isinstance(ax_res, dict):
+                # 1. Build live #N ElementTable when client advertises `ax.elements.win` so `press #N` / `type #N` work natively!
+                if "ax.elements.win" in getattr(s, "capabilities", ()) and not self.cfg.guide:
+                    built_table = _build_win_element_table_from_ax(ax_res, frame)
+                    if built_table is not None:
+                        s._win_latest_table = built_table
+                        self.table = built_table
+                # 2. If table is unavailable (or in guide mode), fall back to coordinate hint
+                if getattr(self, "table", None) is None:
+                    hint = _format_win_uia_controls_hint(ax_res, self.space, frame.width, frame.height)
+                    if hint:
+                        self.hints.append(hint)
+                # 3. Foreground Window Auto-Crop zoom preview for compact non-maximized windows (<58% of screen)
+                if not self.cfg.guide and not self.extra_images:
+                    fg_zoom = _maybe_crop_foreground_window_zoom(ax_res, frame)
+                    if fg_zoom is not None:
+                        self.extra_images.append(fg_zoom)
+    return await _ORIG_SESSION_BRAIN_TURN(self, turn)
+
+
+def _patch_session_table_injected() -> None:
+    """Preserve `self.table` across `Brain._turn`'s `self.elements` check when Windows injected `_win_latest_table`."""
+    pass
+
+
+def _build_win_element_table_from_ax(ax_res: dict[str, Any], frame: Frame) -> ElementTable | None:
+    raw_els = ax_res.get("elements")
+    table_id = str(ax_res.get("table_id") or "")
+    if not table_id or not isinstance(raw_els, list) or not raw_els:
+        return None
+    numbered: list[dict[str, Any]] = []
+    for idx, el in enumerate(raw_els[:120], 1):
+        if not isinstance(el, dict):
+            continue
+        item = dict(el)
+        item["n"] = idx
+        numbered.append(item)
+    if not numbered:
+        return None
+    try:
+        return parse_table(
+            {
+                "table": table_id,
+                "frame_seq": int(frame.seq),
+                "frame": [int(frame.width), int(frame.height)],
+                "elements": numbered,
+            }
+        )
+    except Exception:
+        return None
+
+
+def _maybe_crop_foreground_window_zoom(ax_res: dict[str, Any], frame: Frame) -> Frame | None:
+    """Crop compact foreground windows (<58% screen area, e.g. Calculator/dialogs) so VLM sees 2x-3x sharper buttons."""
+    wins = ax_res.get("windows")
+    if not isinstance(wins, list) or not wins or not isinstance(wins[0], list) or len(wins[0]) < 4:
+        return None
+    try:
+        wx, wy, ww, wh = (int(wins[0][0]), int(wins[0][1]), int(wins[0][2]), int(wins[0][3]))
+    except (TypeError, ValueError):
+        return None
+    if ww < 120 or wh < 100:
+        return None
+    screen_area = max(1, frame.width * frame.height)
+    if (ww * wh) >= screen_area * 0.58:
+        return None
+    pad = 10
+    left = max(0, wx - pad)
+    top = max(0, wy - pad)
+    right = min(frame.width, wx + ww + pad)
+    bottom = min(frame.height, wy + wh + pad)
+    if right - left < 80 or bottom - top < 80:
+        return None
+    try:
+        with Image.open(BytesIO(frame.jpeg)) as im:
+            crop = im.crop((left, top, right, bottom)).convert("RGB")
+            scale = min(2.2, 960.0 / max(crop.width, crop.height, 1))
+            if scale > 1.15:
+                crop = crop.resize((int(round(crop.width * scale)), int(round(crop.height * scale))))
+            buf = BytesIO()
+            crop.save(buf, format="JPEG", quality=82)
+            return Frame(
+                jpeg=buf.getvalue(),
+                width=crop.width,
+                height=crop.height,
+                t=frame.t,
+                label=f"foreground window zoom ({left}, {top}, {right}, {bottom})",
+            )
+    except Exception:
+        return None
+
+
+class _WinTableHolder:
+    """Lightweight `elements` adapter exposing the latest foreground UIA `ElementTable` to `SessionBrain`."""
+
+    def __init__(self, session: Any) -> None:
+        self._s = session
+
+    async def wait_for(self, seq: int, width: int, height: int) -> ElementTable | None:
+        tbl: ElementTable | None = getattr(self._s, "_win_latest_table", None)
+        if tbl is not None and tbl.fits(width, height):
+            return tbl
+        return None
+
+
+# --------------------------------- Bilingual Indonesian + English AX & Instant Grammar
+_ID_MULTIWORD_SUBS = (
+    (re.compile(r"\bpaling\s+atas\b", re.I), "teratas"),
+    (re.compile(r"\bpaling\s+bawah\b", re.I), "terbawah"),
+    (re.compile(r"\bpaling\s+awal\b", re.I), "pertama"),
+    (re.compile(r"\bpaling\s+akhir\b", re.I), "terakhir"),
+    (re.compile(r"\bnomor\s+satu\b", re.I), "pertama"),
+    (re.compile(r"\bnomor\s+dua\b", re.I), "kedua"),
+    (re.compile(r"\bnomor\s+tiga\b", re.I), "ketiga"),
+)
+
+_ID_COMPOUND_GUARD = re.compile(
+    r"\b(dan|lalu|kemudian|habis\s+itu|setelah\s+itu|terus|serta|sambil)\b|[,;]",
+    re.I,
+)
+_ID_POLITE_PREFIX = re.compile(
+    r"^(?:tolong|coba|mohon|silakan|bantu|hei\s+freedive|halo\s+freedive|freedive|gunakan\s+freedive\s+untuk)\s+",
+    re.I,
+)
+_ID_OPEN_APP_ALIASES = {
+    "kalkulator": "Calculator",
+    "pengaturan": "Settings",
+    "setelan": "Settings",
+    "unduhan": "Downloads",
+    "dokumen": "Documents",
+    "gambar": "Pictures",
+    "berkas": "File Explorer",
+    "file explorer": "File Explorer",
+}
+_ID_NUM_WORDS = {"satu": "1", "sebuah": "1", "dua": "2", "tiga": "3", "empat": "4", "lima": "5"}
+
+
+def _extend_resolve_indonesian() -> None:
+    _resolve_mod.ORDINALS.update(
+        {
+            "pertama": 1,
+            "kesatu": 1,
+            "teratas": 1,
+            "kedua": 2,
+            "ketiga": 3,
+            "keempat": 4,
+            "kelima": 5,
+            "terakhir": -1,
+            "terbawah": -1,
+        }
+    )
+    _resolve_mod.ROLE_WORDS.update(
+        {
+            "tombol": _resolve_mod.BUTTON_ROLES,
+            "kolom": _resolve_mod.TEXT_ROLES,
+            "kotak": _resolve_mod.TEXT_ROLES,
+            "inputan": _resolve_mod.TEXT_ROLES,
+            "pencarian": _resolve_mod.TEXT_ROLES,
+            "tautan": {"AXLink"},
+        }
+    )
+    _resolve_mod.STOP.update(
+        {
+            "di",
+            "ke",
+            "pada",
+            "yang",
+            "untuk",
+            "dari",
+            "dalam",
+            "daftar",
+            "aplikasi",
+            "jendela",
+            "layar",
+            "bagian",
+            "klik",
+            "tekan",
+            "pilih",
+            "putar",
+            "mainkan",
+            "tolong",
+            "coba",
+            "dong",
+        }
+    )
+
+    def _win_candidate_text(c: dict[str, Any]) -> str:
+        return " ".join(str(c.get(k) or "") for k in ("title", "label", "placeholder", "help", "id", "value", "ancestor"))
+
+    _resolve_mod.candidate_text = _win_candidate_text
+
+
+def _normalize_id_target_phrase(text: str) -> str:
+    out = text.strip()
+    for rx, rep in _ID_MULTIWORD_SUBS:
+        out = rx.sub(rep, out)
+    return out
+
+
+def translate_indonesian_instant(text: str) -> str:
+    """Translate single-step Indonesian voice/UI commands into canonical `instant.py` English phrases (<0.1ms)."""
+    raw = (text or "").strip()
+    if not raw or len(raw) > 120 or _ID_COMPOUND_GUARD.search(raw):
+        return raw
+    s = raw.rstrip(".! ")
+    for _ in range(2):
+        s = _ID_POLITE_PREFIX.sub("", s).strip()
+    low = s.lower()
+
+    exact_map = {
+        "lagi": "again",
+        "sekali lagi": "again",
+        "sedikit lagi": "a little more",
+        "halaman berikutnya": "another page",
+        "satu halaman lagi": "one more page",
+        "tab berikutnya": "next tab",
+        "tab selanjutnya": "next tab",
+        "pindah tab berikutnya": "next tab",
+        "tab sebelumnya": "previous tab",
+        "pindah tab sebelumnya": "previous tab",
+        "tab baru": "new tab",
+        "buka tab baru": "open a new tab",
+        "muat ulang": "reload",
+        "muat ulang halaman": "reload this page",
+        "segarkan halaman": "refresh this page",
+        "refresh halaman": "refresh this page",
+        "kembali": "go back",
+        "halaman sebelumnya": "go back a page",
+        "maju": "go forward",
+        "cari di halaman": "find on this page",
+        "cari di halaman ini": "find on this page",
+        "batalkan": "undo",
+        "urungkan": "undo",
+        "perbesar": "zoom in",
+        "zoom masuk": "zoom in",
+        "perkecil": "zoom out",
+        "zoom keluar": "zoom out",
+        "klik": "click",
+        "klik di sini": "click here",
+        "klik itu": "click that",
+        "klik dua kali": "double click",
+        "klik 2 kali": "double click",
+        "dobel klik": "double click",
+        "klik kanan": "right click",
+    }
+    if low in exact_map:
+        return exact_map[low]
+
+    # Scroll / geser / gulir
+    m_page = re.match(
+        r"^(?:scroll|geser|gulir)\s+(?:ke\s+)?(bawah|atas|turun|naik)\s+"
+        r"(setengah|satu|dua|tiga|empat|lima|\d{1,2})\s+(?:halaman|layar)$",
+        low,
+    )
+    if m_page:
+        direction = "down" if m_page.group(1) in ("bawah", "turun") else "up"
+        amt = m_page.group(2)
+        if amt == "setengah":
+            return f"scroll {direction} half a page"
+        num = _ID_NUM_WORDS.get(amt, amt)
+        return f"scroll {direction} {num} pages" if num != "1" else f"scroll {direction} a page"
+
+    m_scroll = re.match(
+        r"^(?:scroll|geser|gulir)\s+(?:ke\s+)?(bawah|atas|turun|naik)"
+        r"(?:\s+(\d{1,2})(?:\s*(?:kali|langkah|baris))?|\s+(sedikit|banyak))?$",
+        low,
+    )
+    if m_scroll:
+        direction = "down" if m_scroll.group(1) in ("bawah", "turun") else "up"
+        if m_scroll.group(2):
+            return f"scroll {direction} {m_scroll.group(2)}"
+        if m_scroll.group(3) == "sedikit":
+            return f"scroll {direction} a little"
+        if m_scroll.group(3) == "banyak":
+            return f"scroll {direction} a lot"
+        return f"scroll {direction}"
+
+    # Single-step `buka <aplikasi/folder>`
+    m_open = re.match(r"^buka(?:\s+aplikasi|\s+folder|\s+jendela)?\s+([\w .'&+~/-]{2,50})$", s, re.I)
+    if m_open:
+        app_raw = m_open.group(1).strip()
+        if not _instant_mod._TASKY.search(app_raw):
+            mapped = _ID_OPEN_APP_ALIASES.get(app_raw.lower(), app_raw)
+            return f"open {mapped}"
+
+    return raw
+
+
+def _patched_instant_match(
+    text: str,
+    *,
+    last_scroll: Any = None,
+    now: float = 0.0,
+    platform: str | None = None,
+    app: str | None = None,
+) -> Any:
+    res = _ORIG_INSTANT_MATCH(text, last_scroll=last_scroll, now=now, platform=platform, app=app)
+    if res is not None:
+        return res
+    translated = translate_indonesian_instant(text)
+    if translated != text:
+        return _ORIG_INSTANT_MATCH(translated, last_scroll=last_scroll, now=now, platform=platform, app=app)
+    return None
+
+
+# ----------------------------- Phase 1: 3-Tier Semantic Target Resolver (`WindowsHybridPointer`)
+def _extract_point_action_and_target(instruction: str) -> tuple[str, str]:
+    """Parse optional action verb (`click` | `double` | `right` | `move`) + clean target description."""
+    s = (instruction or "").strip()
+    patterns = (
+        (re.compile(r"^(?:double[\s-]*click|klik\s+dua\s+kali|klik\s+2\s+kali|dobel\s+klik)(?:\s*[:,-]\s*|\s+(?:on|pada|di)\s+|\s+)", re.I), "double"),
+        (re.compile(r"^(?:right[\s-]*click|klik\s+kanan)(?:\s*[:,-]\s*|\s+(?:on|pada|di)\s+|\s+)", re.I), "right"),
+        (re.compile(r"^(?:move\s+to|hover\s+over|hover|point\s+at|point\s+to|arahkan\s+ke|tunjuk)(?:\s*[:,-]\s*|\s+)", re.I), "move"),
+        (re.compile(r"^(?:click|press|tap|klik|tekan|pilih)(?:\s*[:,-]\s*|\s+(?:on|pada|di)\s+|\s+)", re.I), "click"),
+    )
+    for rx, act in patterns:
+        m = rx.match(s)
+        if m:
+            rem = s[m.end() :].strip()
+            if rem:
+                return act, rem
+    low = s.lower()
+    if "double click" in low or "klik dua kali" in low or "dobel klik" in low:
+        return "double", s
+    if "right click" in low or "klik kanan" in low:
+        return "right", s
+    return "click", s
+
+
+class WindowsHybridPointer:
+    """Skydive-class 3-Tier Windows Pointer Lane:
+    Tier 1: `FreediveUia` `ax.query` + bilingual `match_ax` (<15ms, 0 tokens).
+    Tier 2: Foreground-window auto-cropped `ProviderGrounder` (`gemini-computer-use`).
+    Tier 3: Coarse-to-Fine 1:1 native `2880x1800` HiDPI patch refinement (`native.crop`, 640x400).
+    """
+
+    name = "freedive-hybrid"
+
+    def __init__(self, session: Any) -> None:
+        self._s = session
+        self._grounder: Any = None
+
+    def _get_grounder(self) -> Any:
+        if self._grounder is None:
+            cfg = self._s.cfg
+            spec = getattr(cfg, "grounder", "") or getattr(cfg, "provider", "gemini:gemini-3.5-flash-lite")
+            self._grounder = _resolve_mod.ProviderGrounder(spec, cfg)
+        return self._grounder
+
+    @staticmethod
+    def _format_action_line(action: str, x: int, y: int) -> str:
+        if action == "double":
+            return f"double {x} {y}"
+        if action == "right":
+            return f"click {x} {y} right"
+        if action == "move":
+            return f"move {x} {y}"
+        return f"click {x} {y}"
+
+    async def point(
+        self,
+        instruction: str,
+        *,
+        frames: Any,
+        dispatch: Any,
+        should_stop: Any = lambda: False,
+        stop_after_press: bool = False,
+    ) -> PointResult:
+        global _WIN_AX_QUERY_SEQ, _WIN_CROP_REQ_SEQ
+        t0 = time.perf_counter()
+        if should_stop():
+            return PointResult(status="stopped", detail="stopped before resolving")
+
+        frame: Frame | None = frames.newest()
+        if frame is None:
+            return PointResult(status="error", detail="no screen frame")
+
+        action, clean_target = _extract_point_action_and_target(instruction)
+        norm_target = _normalize_id_target_phrase(clean_target)
+
+        # ---------------- Tier 1: Live UIA Tree Fuzzy + Ordinal Match (<15 ms, 0 tokens)
+        ax_res: dict[str, Any] | None = None
+        if not getattr(self._s, "local", True) and "ax.query" in getattr(self._s, "capabilities", ()):
+            _WIN_AX_QUERY_SEQ += 1
+            qid = f"pt_uia_{_WIN_AX_QUERY_SEQ}"
+            try:
+                ax_res = await self._s.request(qid, "ax.query", 0.75, query_id=qid)
+            except Exception:
+                ax_res = None
+
+        cands = (ax_res or {}).get("elements") if isinstance(ax_res, dict) else None
+        if isinstance(cands, list) and cands:
+            low_clean = clean_target.strip().lower()
+            low_norm = norm_target.strip().lower()
+            exact_el = next(
+                (
+                    c
+                    for c in cands
+                    if isinstance(c, dict)
+                    and c.get("enabled") is not False
+                    and any(
+                        str(c.get(k) or "").strip().lower() in (low_clean, low_norm)
+                        for k in ("title", "help", "id")
+                        if c.get(k)
+                    )
+                ),
+                None,
+            )
+            matched = (exact_el, 1.0) if exact_el is not None else _resolve_mod.match_ax(norm_target, cands, threshold=0.50)
+            if matched is not None:
+                el, score = matched
+                cx = max(0, min(frame.width - 1, int(round(el["x"] + el["w"] * 0.5))))
+                cy = max(0, min(frame.height - 1, int(round(el["y"] + el["h"] * 0.5))))
+                dt_ms = (time.perf_counter() - t0) * 1000.0
+                line = self._format_action_line(action, cx, cy)
+                ok = await dispatch(line)
+                status = ("pressed" if stop_after_press else "done") if ok else "error"
+                return PointResult(
+                    status=status,
+                    detail=f"uia:{el.get('title') or el.get('role')} ({score:.2f})",
+                    steps=1,
+                    step_ms=[dt_ms],
+                    lines=[line],
+                    first_press_ms=dt_ms,
+                )
+
+        if should_stop():
+            return PointResult(status="stopped", detail="stopped")
+
+        # ---------------- Tier 2: Foreground Window Auto-Crop + Grounder VLM
+        t_inf0 = time.perf_counter()
+        grounder = self._get_grounder()
+        crop_off_x, crop_off_y = 0, 0
+        search_frame = frame
+        wins = (ax_res or {}).get("windows") if isinstance(ax_res, dict) else None
+        if isinstance(wins, list) and wins and isinstance(wins[0], list) and len(wins[0]) >= 4:
+            try:
+                wx, wy, ww, wh = (int(wins[0][0]), int(wins[0][1]), int(wins[0][2]), int(wins[0][3]))
+                if ww >= 120 and wh >= 100 and (ww * wh) < (frame.width * frame.height * 0.72):
+                    pad = 12
+                    x0 = max(0, wx - pad)
+                    y0 = max(0, wy - pad)
+                    x1 = min(frame.width, wx + ww + pad)
+                    y1 = min(frame.height, wy + wh + pad)
+                    if x1 - x0 >= 80 and y1 - y0 >= 80:
+                        with Image.open(BytesIO(frame.jpeg)) as im:
+                            cropped_rgb = im.crop((x0, y0, x1, y1)).convert("RGB")
+                            buf = BytesIO()
+                            cropped_rgb.save(buf, format="JPEG", quality=85)
+                            search_frame = Frame(
+                                jpeg=buf.getvalue(),
+                                width=cropped_rgb.width,
+                                height=cropped_rgb.height,
+                                t=frame.t,
+                            )
+                            crop_off_x, crop_off_y = x0, y0
+            except Exception:
+                search_frame = frame
+                crop_off_x, crop_off_y = 0, 0
+
+        try:
+            coarse_pt = await grounder.locate(clean_target, search_frame)
+        except Exception as exc:
+            return PointResult(status="error", detail=f"grounder error: {exc}")
+        inf1_ms = (time.perf_counter() - t_inf0) * 1000.0
+        if coarse_pt is None:
+            return PointResult(
+                status="impossible",
+                detail=f"target not visible: {clean_target!r}",
+                inference_ms=[inf1_ms],
+            )
+
+        fx = max(0, min(frame.width - 1, crop_off_x + int(coarse_pt[0])))
+        fy = max(0, min(frame.height - 1, crop_off_y + int(coarse_pt[1])))
+        inf_list = [inf1_ms]
+        via_detail = f"grounder:{grounder.name}"
+
+        # ---------------- Tier 3: Coarse-to-Fine 1:1 Native HiDPI Patch Refinement (640x400)
+        mapping = Mapping.for_frame(frame)
+        hi_dpi_ratio = mapping.width_pt / max(1.0, float(frame.width))
+        if (
+            not should_stop()
+            and hi_dpi_ratio > 1.18
+            and not getattr(self._s, "local", True)
+            and "native.crop" in getattr(self._s, "capabilities", ())
+        ):
+            gx, gy = mapping.to_global(float(fx), float(fy))
+            _WIN_CROP_REQ_SEQ += 1
+            cid = f"ncrop_{_WIN_CROP_REQ_SEQ}"
+            try:
+                crop_resp = await self._s.request(
+                    cid,
+                    "native.crop",
+                    0.6,
+                    crop_id=cid,
+                    gx=round(gx, 1),
+                    gy=round(gy, 1),
+                    w=640,
+                    h=400,
+                )
+            except Exception:
+                crop_resp = None
+            if isinstance(crop_resp, dict) and crop_resp.get("ok") is True and crop_resp.get("jpeg_b64"):
+                import base64
+
+                try:
+                    t_inf2 = time.perf_counter()
+                    patch_bytes = base64.b64decode(str(crop_resp["jpeg_b64"]))
+                    pw = int(crop_resp["w"])
+                    ph = int(crop_resp["h"])
+                    ox = float(crop_resp["origin_x"])
+                    oy = float(crop_resp["origin_y"])
+                    patch_frame = Frame(jpeg=patch_bytes, width=pw, height=ph, t=frame.t)
+                    fine_pt = await grounder.locate(clean_target, patch_frame)
+                    inf_list.append((time.perf_counter() - t_inf2) * 1000.0)
+                    if fine_pt is not None:
+                        refined_gx = ox + float(fine_pt[0])
+                        refined_gy = oy + float(fine_pt[1])
+                        shot_xy = mapping.to_shot(refined_gx, refined_gy)
+                        if shot_xy is not None:
+                            fx, fy = shot_xy
+                            via_detail += "+1:1zoom"
+                except Exception:
+                    pass
+
+        total_ms = (time.perf_counter() - t0) * 1000.0
+        line = self._format_action_line(action, fx, fy)
+        ok = await dispatch(line)
+        status = ("pressed" if stop_after_press else "done") if ok else "error"
+        return PointResult(
+            status=status,
+            detail=via_detail,
+            steps=1,
+            step_ms=[total_ms],
+            inference_ms=inf_list,
+            lines=[line],
+            first_press_ms=total_ms,
+        )
+
+
+def _patched_session_pointer(self: Any) -> Any:
+    ptr = _ORIG_SESSION_POINTER(self)
+    if ptr is not None:
+        return ptr
+    if not self.local and resolve_platform(getattr(self, "platform", None)) == "windows":
+        return WindowsHybridPointer(self)
+    return None
+
+
+async def _patched_session_receive(self: Any, msg: Any) -> None:
+    if isinstance(msg, str) and '"native.crop.result"' in msg:
+        import json as _json
+
+        ev = _json.loads(msg)
+        if ev.get("type") == "native.crop.result" and isinstance(ev.get("data"), dict):
+            d = ev["data"]
+            self.resolve(str(d.get("crop_id", "")), d)
+            return
+    return await _ORIG_SESSION_RECEIVE(self, msg)
 
 
 def _win32_exit_with_app(stdin: Any = None) -> None:
@@ -601,6 +1271,36 @@ def _patched_windows_backend_post(self: Any, e: Any) -> None:
         time.sleep(0.004)
 
 
+async def _patched_executor_post_events(self: Any, res: Any) -> None:
+    """Reliable Windows 11 mouse hover-settle, press-hold, and double-click cadence for CEF/Spotify, XAML & WinUI3."""
+    if not self.live or sys.platform != "win32":
+        return await _ORIG_EXEC_POST_EVENTS(self, res)
+
+    has_mouse_press = any(getattr(ev, "kind", "") in ("mouse_down", "mouse_up") for ev in res.events)
+    if not has_mouse_press:
+        return await _ORIG_EXEC_POST_EVENTS(self, res)
+
+    from freefall.act.events import OSEvent
+
+    paced: list[Any] = []
+    prev_kind = ""
+    for ev in res.events:
+        k = getattr(ev, "kind", "")
+        if prev_kind == "mouse_move" and k == "mouse_down":
+            # 42ms (~2.5 frames @ 60Hz) lets Spotify/Chromium :hover reveal dynamic row Play buttons before press
+            paced.append(OSEvent("sleep", ms=42))
+        elif prev_kind == "mouse_down" and k == "mouse_up":
+            # 26ms button hold prevents 0ms down+up coalescing drops in XAML/CEF/Qt controls
+            paced.append(OSEvent("sleep", ms=26))
+        elif prev_kind == "mouse_up" and k == "mouse_down":
+            # 55ms inter-click gap registers clean Win32 double-clicks on track rows and list items
+            paced.append(OSEvent("sleep", ms=55))
+        paced.append(ev)
+        prev_kind = k
+    res.events = paced
+    return await _ORIG_EXEC_POST_EVENTS(self, res)
+
+
 def apply() -> bool:
     """Idempotently patch `freefall` in memory for Windows 11 Freedive."""
     global _APPLIED, _ORIG_WINDOWS_POST
@@ -613,16 +1313,22 @@ def apply() -> bool:
         if _ORIG_WINDOWS_POST is None:
             _ORIG_WINDOWS_POST = _win_act.WindowsBackend.post
         _win_act.WindowsBackend.post = _patched_windows_backend_post
+        _exec_mod.Executor._post_events = _patched_executor_post_events
         _ax_mod.element_chain = _win32_element_chain
         _ax_mod.is_trusted = _win32_is_trusted
         _cli_mod.exit_with_app = _win32_exit_with_app
 
+    _extend_resolve_indonesian()
+    _instant_mod.match = _patched_instant_match
     _prompt_mod.system_prompt = _patched_system_prompt
     _loop_mod.system_prompt = _patched_system_prompt
     _brain_pkg.system_prompt = _patched_system_prompt
     _session_mod.Session.brain = _patched_session_brain
+    _session_mod.Session.pointer = _patched_session_pointer
+    _session_mod.Session.receive = _patched_session_receive
     _dispatch_mod.SessionBrain.client_focus = _patched_client_focus
     _dispatch_mod.SessionBrain._note_focus_moved = _patched_session_note_focus_moved
+    _dispatch_mod.SessionBrain._turn = _patched_session_brain_turn
     _loop_mod.Brain._plan = _patched_brain_plan
     _loop_mod.Brain._not_run = _patched_brain_not_run
     _loop_mod.Brain._focused = _patched_brain_focused

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import ctypes
 from ctypes import wintypes
 import hashlib
@@ -68,7 +69,7 @@ from freefall.capture.displays import cursor_position, list_displays, pick_displ
 from freefall.capture.gate import ChangeGate
 from freefall.capture.ring import FrameRing
 from freefall.clock import SessionClock
-from freefall.commands import Command, describe_command, parse_line
+from freefall.commands import ELEMENT_REF_VERBS, Command, describe_command, parse_line
 from freefall.config import load_config
 from freefall.safety import KillSwitch
 from freefall.server import socket_path
@@ -79,6 +80,60 @@ HEADER = struct.Struct(">BdI")
 DEFAULT_PORT = int(os.environ.get("FREEFALL_PORT", "8765"))
 VALID_MODES = ("dry-run", "background", "drive", "guide")
 DRIVE_GLIDE_VERBS = ("move", "click", "double", "scroll", "drag")
+MOUSE_TAKEOVER_DISTANCE_PX = 110.0
+MOUSE_TAKEOVER_WINDOW_S = 0.30
+
+
+class _BridgeElementTable:
+    """Stores numbered foreground UIA elements (both frame-scaled and raw physical bounds)."""
+
+    def __init__(self, table_id: str) -> None:
+        self.table = table_id
+        self.by_n: dict[int, dict[str, Any]] = {}
+        self.phys_by_n: dict[int, dict[str, Any]] = {}
+
+    def get(self, n: int) -> dict[str, Any] | None:
+        return self.by_n.get(int(n))
+
+
+def _grab_native_crop_jpeg(
+    gx: float,
+    gy: float,
+    w: int,
+    h: int,
+    disp_bounds: tuple[int, int, int, int],
+    secure_rects: list[tuple[int, int, int, int]],
+    jpeg_quality: int = 88,
+) -> tuple[int, int, int, int, str] | None:
+    """Grab a 1:1 physical pixel patch `(w x h)` centered at `(gx, gy)` directly from the display."""
+    import mss
+
+    dx, dy, dw, dh = disp_bounds
+    cw = max(64, min(int(w), max(64, dw)))
+    ch = max(64, min(int(h), max(64, dh)))
+    ox = int(round(gx - cw * 0.5))
+    oy = int(round(gy - ch * 0.5))
+    ox = max(dx, min(dx + dw - cw, ox))
+    oy = max(dy, min(dy + dh - ch, oy))
+
+    with mss.mss() as sct:
+        shot = sct.grab({"left": ox, "top": oy, "width": cw, "height": ch})
+        im = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+
+    if secure_rects:
+        painter = ImageDraw.Draw(im)
+        for sx, sy, sw, sh in secure_rects:
+            ix1 = max(0, sx - ox - 4)
+            iy1 = max(0, sy - oy - 4)
+            ix2 = min(cw, sx + sw - ox + 4)
+            iy2 = min(ch, sy + sh - oy + 4)
+            if ix2 > ix1 and iy2 > iy1:
+                painter.rectangle([ix1, iy1, ix2, iy2], fill=(0, 0, 0))
+
+    buf = BytesIO()
+    im.save(buf, format="JPEG", quality=max(60, min(95, int(jpeg_quality))))
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    return ox, oy, cw, ch, b64
 
 ROOT_DIR = SRC_DIR.parent
 SERVE_SCRIPT = SRC_DIR / "freedive_serve.py"
@@ -285,8 +340,9 @@ async def control_call(port: int, op: str, **kwargs: Any) -> Any:
 
 # ------------------------------------------------ Bezier & Flight Choreography
 def flight_duration(x1: float, y1: float, x2: float, y2: float) -> float:
+    """Snappy macOS Skydive-class Bezier glide duration (120ms..260ms)."""
     dist = math.hypot(x2 - x1, y2 - y1)
-    return min(max(dist / 1650.0, 0.34), 0.68)
+    return min(max(dist / 3100.0, 0.12), 0.26)
 
 
 def fast_smooth_ease(u: float) -> float:
@@ -748,12 +804,16 @@ def _fallback_state(after_cmd: str) -> dict[str, Any]:
     focus_hwnd = int(gti.hwndFocus) if (tid and u32.GetGUIThreadInfo(tid, ctypes.byref(gti)) and gti.hwndFocus) else int(fg)
     role = _win32_role_from_class(_hwnd_class(u32, focus_hwnd).lower())
     if not role:
-        # Check visible editable child HWND inside Win11 composite apps (e.g. Notepad RichEditD2DPT)
+        # Check visible editable child HWND inside Win11 composite apps (bounded to <=64 children so huge Qt/Electron windows never stall)
         found_child = 0
+        visited_children = 0
 
         @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
         def _find_edit_cb(ch: int, _lp: int) -> bool:
-            nonlocal found_child, role
+            nonlocal found_child, role, visited_children
+            visited_children += 1
+            if visited_children > 64:
+                return False
             if not u32.IsWindowVisible(ch) or not u32.IsWindowEnabled(ch):
                 return True
             r = _win32_role_from_class(_hwnd_class(u32, ch).lower())
@@ -804,6 +864,10 @@ def _switch_existing_window(query: str) -> bool:
         "terminal": ("windowsterminal", "wt"),
         "windows terminal": ("windowsterminal", "wt"),
         "paint": ("mspaint",),
+        "spotify": ("spotify",),
+        "telegram": ("telegram",),
+        "discord": ("discord",),
+        "whatsapp": ("whatsapp",),
     }.get(q, (q,))
 
     matched_hwnd = 0
@@ -1208,6 +1272,17 @@ class SkydiveSessionBridge:
         self.last_bg_target: tuple[int, int] | None = None
         self.active_cmd_ids: list[str] = []
         self.secure_rects: list[tuple[int, int, int, int]] = []
+        self.last_ax_elements: list[dict[str, Any]] = []
+        self._ax_table_seq: int = 0
+        self.element_tables: dict[str, _BridgeElementTable] = {}
+        self.latest_table_id: str = ""
+        self.mouse_takeover_yield: bool = True
+        self._actively_driving_cursor: bool = False
+        self._last_synthetic_xy: tuple[float, float] | None = None
+        self._human_move_window_t: float = 0.0
+        self._human_move_accum_px: float = 0.0
+        self._last_human_sample_xy: tuple[float, float] | None = None
+        self._takeover_in_flight: bool = False
         self.owner_token: str | None = None
         self.saved_routines: list[dict[str, Any]] = []
         self.preferred_port: int = port
@@ -1233,7 +1308,78 @@ class SkydiveSessionBridge:
         def on_kill() -> None:
             loop.call_soon_threadsafe(asyncio.create_task, self.handle_escape_killswitch())
 
-        self.monitor = UserInputMonitor(self.killswitch, on_user_input=None, on_kill=on_kill).start()
+        def on_user_input(kind: str, _keycode: int | None, at: float) -> None:
+            self._on_physical_user_input(loop, kind, at)
+
+        self.monitor = UserInputMonitor(self.killswitch, on_user_input=on_user_input, on_kill=on_kill).start()
+
+    def _on_physical_user_input(self, loop: asyncio.AbstractEventLoop, kind: str, at: float) -> None:
+        """Detect physical mouse nudge (`>=110px` in `300ms`) or physical mouse click during `drive`."""
+        if (
+            self._takeover_in_flight
+            or not self.mouse_takeover_yield
+            or self.mode != "drive"
+            or not (self._actively_driving_cursor or bool(self.active_cmd_ids))
+        ):
+            self._human_move_accum_px = 0.0
+            self._last_human_sample_xy = None
+            return
+
+        if kind == "mouse_down":
+            self._takeover_in_flight = True
+            self.killswitch.trigger("mouse takeover")
+            loop.call_soon_threadsafe(asyncio.create_task, self.handle_mouse_takeover())
+            return
+
+        if kind in ("mouse_move", "mouse_drag"):
+            cx, cy = cursor_position()
+            if (at - self._human_move_window_t) > MOUSE_TAKEOVER_WINDOW_S or self._last_human_sample_xy is None:
+                self._human_move_window_t = at
+                self._human_move_accum_px = 0.0
+                anchor = self._last_synthetic_xy if self._last_synthetic_xy is not None else (cx, cy)
+                self._last_human_sample_xy = (cx, cy)
+                step_d = math.hypot(cx - anchor[0], cy - anchor[1])
+                if step_d <= 900.0:
+                    self._human_move_accum_px += step_d
+            else:
+                prev_x, prev_y = self._last_human_sample_xy
+                self._last_human_sample_xy = (cx, cy)
+                self._human_move_accum_px += math.hypot(cx - prev_x, cy - prev_y)
+
+            if self._human_move_accum_px >= MOUSE_TAKEOVER_DISTANCE_PX:
+                self._takeover_in_flight = True
+                self._human_move_accum_px = 0.0
+                self._last_human_sample_xy = None
+                self.killswitch.trigger("mouse takeover")
+                loop.call_soon_threadsafe(asyncio.create_task, self.handle_mouse_takeover())
+
+    async def handle_mouse_takeover(self) -> None:
+        """Yield cursor immediately to the user when physical mouse movement overrides `drive`."""
+        try:
+            released = list(self.live_executor.held.keys)
+            if self.live_executor.held.button:
+                released.append(f"mouse_{self.live_executor.held.button}")
+            nack_cmd_ids = list(self.active_cmd_ids)
+            self.live_executor.release_all()
+            emit_ui("escape", message="Paused (Mouse Takeover)")
+            if self.ws is not None:
+                try:
+                    await self.send_ws(
+                        "computer.input.nack",
+                        scope="takeover",
+                        cmd_ids=nack_cmd_ids,
+                        released=released,
+                    )
+                except Exception:
+                    pass
+            await asyncio.sleep(0.035)
+            self.killswitch = KillSwitch()
+            self.live_executor.killswitch = self.killswitch
+            self.dry_executor.killswitch = self.killswitch
+            if self.monitor is not None:
+                self.monitor.killswitch = self.killswitch
+        finally:
+            self._takeover_in_flight = False
 
     async def handle_escape_killswitch(self) -> None:
         released = list(self.live_executor.held.keys)
@@ -1274,32 +1420,39 @@ class SkydiveSessionBridge:
 
     async def _glide_physical_cursor(self, sx: float, sy: float, dur: float) -> bool:
         """Smoothly glide the real Windows OS cursor (`OUR_TAG`) along the Pelagic Manta Bezier arc."""
-        x0, y0 = cursor_position()
-        dist = math.hypot(sx - x0, sy - y0)
-        if dist < 1.5:
-            if self.killswitch.stopped:
-                return False
-            self.live_backend._dispatch(self.live_backend._move_inputs(sx, sy))
-            self.live_executor.pointer = (sx, sy)
-            return True
-
-        steps = max(45, min(60, int(round(dur * 100))))
-        cx, cy = bezier_control_point(x0, y0, sx, sy)
-        t0 = time.perf_counter()
-        for step in range(1, steps + 1):
-            if self.killswitch.stopped:
-                return False
-            target_t = t0 + (dur * step / steps)
-            rem = target_t - time.perf_counter()
-            if rem > 0:
-                await asyncio.sleep(min(rem, 0.014))
+        self._actively_driving_cursor = True
+        try:
+            x0, y0 = cursor_position()
+            self._last_synthetic_xy = (x0, y0)
+            dist = math.hypot(sx - x0, sy - y0)
+            if dist < 1.5:
                 if self.killswitch.stopped:
                     return False
-            u = 1.0 if step == steps else min(1.0, (time.perf_counter() - t0) / max(dur, 1e-3))
-            px, py = bezier_point(x0, y0, cx, cy, sx, sy, u)
-            self.live_backend._dispatch(self.live_backend._move_inputs(px, py))
-            self.live_executor.pointer = (px, py)
-        return not self.killswitch.stopped
+                self.live_backend._dispatch(self.live_backend._move_inputs(sx, sy))
+                self.live_executor.pointer = (sx, sy)
+                self._last_synthetic_xy = (sx, sy)
+                return True
+
+            steps = max(16, min(30, int(round(dur * 120))))
+            cx, cy = bezier_control_point(x0, y0, sx, sy)
+            t0 = time.perf_counter()
+            for step in range(1, steps + 1):
+                if self.killswitch.stopped:
+                    return False
+                target_t = t0 + (dur * step / steps)
+                rem = target_t - time.perf_counter()
+                if rem > 0:
+                    await asyncio.sleep(min(rem, 0.014))
+                    if self.killswitch.stopped:
+                        return False
+                u = 1.0 if step == steps else min(1.0, (time.perf_counter() - t0) / max(dur, 1e-3))
+                px, py = bezier_point(x0, y0, cx, cy, sx, sy, u)
+                self.live_backend._dispatch(self.live_backend._move_inputs(px, py))
+                self.live_executor.pointer = (px, py)
+                self._last_synthetic_xy = (px, py)
+            return not self.killswitch.stopped
+        finally:
+            self._actively_driving_cursor = False
 
     async def send_ws(self, kind: str, **data: Any) -> None:
         if self.ws is None:
@@ -1402,7 +1555,7 @@ class SkydiveSessionBridge:
         after_cmd = self.last_cmd_id
         params: dict[str, Any] = {"after_cmd": after_cmd} if after_cmd else {}
         out: dict[str, Any] = {}
-        resp = await self.uia.request("state", timeout=3.0, lock_timeout=0.5, **params)
+        resp = await self.uia.request("state", timeout=0.65, lock_timeout=0.25, **params)
         if isinstance(resp, dict) and resp.get("ok") is True:
             if "secure_rects" in resp:
                 self._update_secure_rects_from_uia(resp.get("secure_rects"))
@@ -1553,16 +1706,108 @@ class SkydiveSessionBridge:
                     if sr is not None:
                         scaled_windows.append([sr[0], sr[1], sr[2], sr[3]])
 
+        self._ax_table_seq += 1
+        table_id = f"wt_{self._ax_table_seq}"
+        tbl = _BridgeElementTable(table_id)
+        raw_uia_list = (resp.get("elements") or []) if (isinstance(resp, dict) and resp.get("ok") is True) else []
+        raw_kept: list[dict[str, Any]] = []
+        if isinstance(resp, dict) and resp.get("ok") is True:
+            for raw_el in raw_uia_list:
+                if not isinstance(raw_el, dict) or raw_el.get("is_password") is True:
+                    continue
+                try:
+                    sr_chk = scale_rect_to_frame(
+                        float(raw_el.get("x", 0)),
+                        float(raw_el.get("y", 0)),
+                        float(raw_el.get("w", 0)),
+                        float(raw_el.get("h", 0)),
+                        mapping,
+                    )
+                except (TypeError, ValueError):
+                    sr_chk = None
+                if sr_chk is not None:
+                    raw_kept.append(raw_el)
+        for idx, entry_el in enumerate(scaled_elements[:120], 1):
+            tbl.by_n[idx] = entry_el
+            if idx - 1 < len(raw_kept):
+                r_el = raw_kept[idx - 1]
+                tbl.phys_by_n[idx] = {
+                    "x": float(r_el.get("x", 0)),
+                    "y": float(r_el.get("y", 0)),
+                    "w": float(r_el.get("w", 0)),
+                    "h": float(r_el.get("h", 0)),
+                    "role": str(entry_el.get("role") or ""),
+                    "title": str(entry_el.get("title") or ""),
+                    "auto_id": str(r_el.get("id") or ""),
+                }
+        if tbl.by_n:
+            self.element_tables[table_id] = tbl
+            self.latest_table_id = table_id
+            while len(self.element_tables) > 10:
+                oldest_k = next(iter(self.element_tables))
+                self.element_tables.pop(oldest_k, None)
+
+        self.last_ax_elements = scaled_elements
         try:
             await self.send_ws(
                 "ax.result",
                 query_id=query_id,
+                table_id=table_id if tbl.by_n else "",
                 frame=[frame.width, frame.height],
                 windows=scaled_windows,
                 elements=scaled_elements,
             )
         except Exception as exc:
             log_err(f"Failed sending ax.result: {exc}")
+
+    async def handle_native_crop(self, d: dict[str, Any]) -> None:
+        crop_id = str(d.get("crop_id", ""))
+        if not crop_id or self.ws is None:
+            return
+        try:
+            gx = float(d.get("gx", 0.0))
+            gy = float(d.get("gy", 0.0))
+            w = int(d.get("w", 640))
+            h = int(d.get("h", 400))
+            disp = pick_display(self.cfg.display)
+            disp_bounds = (
+                int(disp.x),
+                int(disp.y),
+                int(max(64, round(disp.width_pt * disp.scale if disp.scale > 1.05 and disp.width_pt < 2000 else disp.width_pt))),
+                int(max(64, round(disp.height_pt * disp.scale if disp.scale > 1.05 and disp.height_pt < 1300 else disp.height_pt))),
+            )
+            # Note: on Windows `list_displays()` already reports physical pixel width_pt/height_pt (`2880x1800`).
+            disp_bounds = (int(disp.x), int(disp.y), int(disp.width_pt), int(disp.height_pt))
+            grabbed = await asyncio.to_thread(
+                _grab_native_crop_jpeg,
+                gx,
+                gy,
+                w,
+                h,
+                disp_bounds,
+                list(self.secure_rects),
+                88,
+            )
+            if grabbed is None:
+                await self.send_ws("native.crop.result", crop_id=crop_id, ok=False)
+                return
+            ox, oy, cw, ch, b64 = grabbed
+            await self.send_ws(
+                "native.crop.result",
+                crop_id=crop_id,
+                ok=True,
+                origin_x=ox,
+                origin_y=oy,
+                w=cw,
+                h=ch,
+                jpeg_b64=b64,
+            )
+        except Exception as exc:
+            log_err(f"handle_native_crop failed: {exc}")
+            try:
+                await self.send_ws("native.crop.result", crop_id=crop_id, ok=False)
+            except Exception:
+                pass
 
     async def _exec_open(self, parsed: Command) -> str | None:
         app_name = extract_open_target(parsed.args)
@@ -1679,9 +1924,149 @@ class SkydiveSessionBridge:
         finally:
             self.active_cmd_ids = []
 
+    def _normalize_draw_box_topleft(
+        self,
+        base_v: str,
+        raw_args: dict[str, Any],
+        batch_centers: list[tuple[float, float]],
+    ) -> dict[str, Any]:
+        """Auto-correct VLM `box CX CY W H` / `highlight CX CY W H` when `(X, Y)` was written as center instead of top-left."""
+        if base_v not in ("box", "highlight", "rect"):
+            return raw_args
+        if not all(k in raw_args for k in ("x", "y", "w", "h")):
+            return raw_args
+        try:
+            x = float(raw_args["x"])
+            y = float(raw_args["y"])
+            w = float(raw_args["w"])
+            h = float(raw_args["h"])
+        except (TypeError, ValueError):
+            return raw_args
+        if w < 20 or h < 14:
+            return raw_args
+
+        # Case 1: `(x, y)` matches a click/move/double point in the same batch -> `(x, y)` is a center point!
+        for cx, cy in batch_centers:
+            if abs(x - cx) <= 8.0 and abs(y - cy) <= 8.0:
+                fixed = dict(raw_args)
+                fixed["x"] = max(0.0, x - w * 0.5)
+                fixed["y"] = max(0.0, y - h * 0.5)
+                return fixed
+
+        # Case 2: `(x, y)` lands on a known foreground UIA element's center (and far from its top-left)
+        for el in self.last_ax_elements:
+            try:
+                ex, ey, ew, eh = float(el["x"]), float(el["y"]), float(el["w"]), float(el["h"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if ew <= 4 or eh <= 4:
+                continue
+            ecx, ecy = ex + ew * 0.5, ey + eh * 0.5
+            dist_center = math.hypot(x - ecx, y - ecy)
+            dist_topleft = math.hypot(x - ex, y - ey)
+            if dist_center <= 12.0 and dist_topleft > 16.0 and (0.4 <= w / ew <= 2.4) and (0.4 <= h / eh <= 2.4):
+                fixed = dict(raw_args)
+                fixed["x"] = max(0.0, x - w * 0.5)
+                fixed["y"] = max(0.0, y - h * 0.5)
+                return fixed
+        return raw_args
+
+    def _table_for_item(self, item: dict[str, Any]) -> _BridgeElementTable | None:
+        el_meta = item.get("element")
+        if isinstance(el_meta, dict):
+            tid = str(el_meta.get("table") or "")
+            if tid and tid in self.element_tables:
+                return self.element_tables[tid]
+        if self.latest_table_id and self.latest_table_id in self.element_tables:
+            return self.element_tables[self.latest_table_id]
+        return None
+
+    async def _resolve_live_element_phys(
+        self,
+        item: dict[str, Any],
+        parsed: Command,
+        mapping: Mapping,
+        action: str = "locate",
+        text: str = "",
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """Re-read `#N` element's live physical coordinates (and optionally execute in `background` mode)."""
+        el_meta = item.get("element")
+        tid = str((el_meta or {}).get("table") or parsed.args.get("table") or self.latest_table_id)
+        n = int((el_meta or {}).get("n") or parsed.args.get("el") or 0)
+        tbl = self.element_tables.get(tid) if tid else None
+        if tbl is None or n <= 0 or tbl.get(n) is None:
+            return None, "stale_element_table"
+
+        phys = tbl.phys_by_n.get(n)
+        if phys is None:
+            scaled_el = tbl.get(n) or {}
+            gx0, gy0 = mapping.to_global(float(scaled_el.get("x", 0)), float(scaled_el.get("y", 0)))
+            gw0, gh0 = mapping.scale_delta(float(scaled_el.get("w", 20)), float(scaled_el.get("h", 20)))
+            phys = {
+                "x": gx0,
+                "y": gy0,
+                "w": max(4.0, abs(gw0)),
+                "h": max(4.0, abs(gh0)),
+                "role": str(scaled_el.get("role") or ""),
+                "title": str(scaled_el.get("title") or ""),
+                "auto_id": str(scaled_el.get("id") or ""),
+            }
+
+        ax_only = bool(item.get("ax_only"))
+        resp = await self.uia.request(
+            "ax_act",
+            timeout=1.6,
+            lock_timeout=0.45,
+            x=phys["x"],
+            y=phys["y"],
+            w=phys["w"],
+            h=phys["h"],
+            role=phys["role"],
+            title=phys["title"],
+            auto_id=phys["auto_id"],
+            action=action,
+            mode=self.mode,
+            text=text,
+            ax_only=ax_only,
+        )
+        if isinstance(resp, dict):
+            if resp.get("ok") is not True:
+                return None, str(resp.get("error") or "ax_act_failed")
+            return resp, None
+        if ax_only:
+            return None, "ax_focus_failed"
+        return {
+            "ok": True,
+            "found": False,
+            "performed": False,
+            "method": "cached_phys",
+            "x": int(round(phys["x"])),
+            "y": int(round(phys["y"])),
+            "w": int(round(phys["w"])),
+            "h": int(round(phys["h"])),
+            "cx": round(phys["x"] + phys["w"] * 0.5, 1),
+            "cy": round(phys["y"] + phys["h"] * 0.5, 1),
+        }, None
+
     async def _execute_commands_batch(self, cmds: list[dict[str, Any]]) -> None:
         results: list[dict[str, Any]] = []
         frame: Frame | None = self.ring.newest()
+        batch_centers: list[tuple[float, float]] = []
+        if frame is not None:
+            for pre_item in cmds:
+                pre_tbl = self._table_for_item(pre_item)
+                pre_parsed = parse_line(
+                    str(pre_item.get("line", "")),
+                    width=frame.width,
+                    height=frame.height,
+                    elements=pre_tbl,
+                )
+                if isinstance(pre_parsed, Command) and pre_parsed.verb in ("click", "double", "move"):
+                    if "x" in pre_parsed.args and "y" in pre_parsed.args:
+                        try:
+                            batch_centers.append((float(pre_parsed.args["x"]), float(pre_parsed.args["y"])))
+                        except (TypeError, ValueError):
+                            pass
         for item in cmds:
             cmd_id = str(item.get("cmd_id", ""))
             raw_line = str(item.get("line", ""))
@@ -1695,7 +2080,8 @@ class SkydiveSessionBridge:
                 continue
 
             mapping = Mapping.for_frame(frame)
-            parsed = parse_line(raw_line, width=frame.width, height=frame.height)
+            item_tbl = self._table_for_item(item)
+            parsed = parse_line(raw_line, width=frame.width, height=frame.height, elements=item_tbl)
             if not isinstance(parsed, Command):
                 results.append({"cmd_id": cmd_id, "ok": False, "error": "bad_command", "at": self.clock.now()})
                 continue
@@ -1703,10 +2089,119 @@ class SkydiveSessionBridge:
             step_label = describe_command(parsed)
             emit_ui("step", cmd_id=cmd_id, line=raw_line, summary=step_label, mode=self.mode)
 
+            # 0. Live `#N` Element-Referenced Drawings (`box #N`, `highlight #N`, `circle #N`, `step 1 #N`, ...)
+            base_v = draw.base_verb(parsed.verb)
+            if parsed.verb in draw.ELEMENT_DRAW_VERBS:
+                live_info, el_err = await self._resolve_live_element_phys(item, parsed, mapping, action="locate")
+                if el_err is not None or live_info is None:
+                    results.append({"cmd_id": cmd_id, "ok": False, "error": el_err or "ax_act_failed", "at": self.clock.now()})
+                    continue
+                gx, gy = float(live_info["x"]), float(live_info["y"])
+                gw, gh = float(live_info["w"]), float(live_info["h"])
+                gcx, gcy = float(live_info["cx"]), float(live_info["cy"])
+                phys_args = {k: v for k, v in parsed.args.items() if k not in ("el", "element", "table")}
+                if base_v in ("box", "highlight", "ellipse"):
+                    phys_args.update(x=round(gx, 1), y=round(gy, 1), w=round(gw, 1), h=round(gh, 1))
+                elif base_v == "circle":
+                    phys_args.update(x=round(gcx, 1), y=round(gcy, 1), r=round(max(gw, gh) * 0.58, 1))
+                elif base_v == "arrow":
+                    phys_args.update(
+                        x1=round(max(12.0, gx - 56.0), 1),
+                        y1=round(max(12.0, gcy - 42.0), 1),
+                        x2=round(gcx, 1),
+                        y2=round(gcy, 1),
+                    )
+                else:
+                    phys_args.update(x=round(gcx, 1), y=round(gcy, 1))
+                dur = flight_duration(self.last_tip[0], self.last_tip[1], gcx, gcy)
+                emit_ui("fly", x=gcx, y=gcy, ripple=False, hold_s=4.0, summary=step_label)
+                self.last_tip = (gcx, gcy)
+                await self._interruptible_sleep(min(dur * 0.45, 0.20))
+                emit_ui("draw", verb=base_v, args=phys_args)
+                if cmd_id:
+                    self.last_cmd_id = cmd_id
+                results.append({"cmd_id": cmd_id, "ok": True, "at": self.clock.now()})
+                continue
+
+            # 0b. Live `#N` Element-Referenced Actions (`press #N`, `type #N "..."`, `focus #N`, `point #N`)
+            if parsed.verb in ELEMENT_REF_VERBS:
+                act_kind = {
+                    "el_press": "press",
+                    "el_focus": "focus",
+                    "el_type": "set_value",
+                    "el_point": "locate",
+                }.get(parsed.verb, "locate")
+                txt_val = str(parsed.args.get("text") or "")
+                live_info, el_err = await self._resolve_live_element_phys(
+                    item, parsed, mapping, action=act_kind, text=txt_val
+                )
+                if el_err is not None or live_info is None:
+                    results.append({"cmd_id": cmd_id, "ok": False, "error": el_err or "ax_act_failed", "at": self.clock.now()})
+                    continue
+                gcx, gcy = float(live_info["cx"]), float(live_info["cy"])
+                err_el: str | None = None
+                if parsed.verb == "el_point" or self.mode in ("guide", "dry-run"):
+                    dur = flight_duration(self.last_tip[0], self.last_tip[1], gcx, gcy)
+                    emit_ui("fly", x=gcx, y=gcy, ripple=(self.mode != "guide"), hold_s=1.2, summary=step_label)
+                    self.last_tip = (gcx, gcy)
+                    await self._interruptible_sleep(min(dur * 0.45, 0.20))
+                elif self.mode == "background":
+                    self.last_bg_target = (int(round(gcx)), int(round(gcy)))
+                    dur = flight_duration(self.last_tip[0], self.last_tip[1], gcx, gcy)
+                    emit_ui("fly", x=gcx, y=gcy, ripple=True, hold_s=0.35, summary=step_label)
+                    self.last_tip = (gcx, gcy)
+                    if not await self._interruptible_sleep(min(dur * 0.45, 0.18)):
+                        err_el = "stopped by kill switch"
+                elif self.mode == "drive":
+                    if live_info.get("performed") is True:
+                        emit_ui("fly", x=gcx, y=gcy, ripple=True, hold_s=0.55, summary=step_label)
+                        self.last_tip = (gcx, gcy)
+                    else:
+                        shot_xy = mapping.to_shot(gcx, gcy)
+                        fx, fy = shot_xy if shot_xy is not None else (int(frame.width // 2), int(frame.height // 2))
+                        already_focused = live_info.get("method") == "uia_focused_for_drive"
+                        if not already_focused:
+                            x0, y0 = cursor_position()
+                            dur = flight_duration(x0, y0, gcx, gcy)
+                            emit_ui("fly", x=gcx, y=gcy, ripple=True, hold_s=0.85, summary=step_label)
+                            self.last_tip = (gcx, gcy)
+                            glided = await self._glide_physical_cursor(gcx, gcy, dur)
+                            if not glided:
+                                err_el = "stopped by kill switch"
+                            else:
+                                click_cmd = Command("click", {"x": fx, "y": fy, "button": "left", "count": 1}, f"click {fx} {fy}", 0)
+                                c_res = await self.live_executor.execute(click_cmd, frame)
+                                err_el = c_res.error
+                        if err_el is None and parsed.verb == "el_type" and txt_val:
+                            await asyncio.sleep(0.03)
+                            type_cmd = Command("type", {"text": txt_val}, f"type {json.dumps(txt_val)}", 0)
+                            t_res = await self.live_executor.execute(type_cmd, frame)
+                            err_el = t_res.error
+                if cmd_id:
+                    self.last_cmd_id = cmd_id
+                if err_el is None and self.mode in ("drive", "background"):
+                    try:
+                        await asyncio.wait_for(
+                            self._push_client_state_now(target_xy=(int(round(gcx)), int(round(gcy)))),
+                            timeout=0.22,
+                        )
+                    except TimeoutError:
+                        pass
+                results.append(
+                    {
+                        "cmd_id": cmd_id,
+                        "ok": err_el is None,
+                        **({"error": err_el} if err_el else {}),
+                        "at": self.clock.now(),
+                    }
+                )
+                continue
+
             # 1. Fast draw pacing (`box`, `highlight`, `circle`, `arrow`, `step`, `label`, `card`, `answer`, `clear`, `erase`, ...)
             base_v = draw.base_verb(parsed.verb)
             if parsed.verb in draw.ALL_DRAW_VERBS:
-                scaled_args = scale_draw_args(base_v, parsed.args, mapping)
+                norm_args = self._normalize_draw_box_topleft(base_v, parsed.args, batch_centers)
+                scaled_args = scale_draw_args(base_v, norm_args, mapping)
                 if "x" in scaled_args and "y" in scaled_args and base_v not in ("clear", "erase", "answer"):
                     tx, ty = float(scaled_args["x"]), float(scaled_args["y"])
                     dur = flight_duration(self.last_tip[0], self.last_tip[1], tx, ty)
@@ -1738,7 +2233,7 @@ class SkydiveSessionBridge:
                     sx, sy = target_global
                     x0, y0 = cursor_position()
                     dur = flight_duration(x0, y0, sx, sy)
-                    emit_ui("fly", x=sx, y=sy, ripple=True, hold_s=0.35, summary=step_label)
+                    emit_ui("fly", x=sx, y=sy, ripple=True, hold_s=0.85, summary=step_label)
                     self.last_tip = (sx, sy)
                     glided = await self._glide_physical_cursor(sx, sy, dur)
                     if not glided:
@@ -1809,7 +2304,13 @@ class SkydiveSessionBridge:
                     focus_pt = self.last_bg_target
                 elif parsed.verb in ("click", "double") and target_global is not None:
                     focus_pt = (int(round(target_global[0])), int(round(target_global[1])))
-                await self._push_client_state_now(target_xy=focus_pt)
+                if parsed.verb in ("open", "click", "double", "drag"):
+                    try:
+                        await asyncio.wait_for(self._push_client_state_now(target_xy=focus_pt), timeout=0.22)
+                    except TimeoutError:
+                        pass
+                else:
+                    asyncio.create_task(self._push_client_state_now(target_xy=focus_pt))
             results.append(
                 {
                     "cmd_id": cmd_id,
@@ -1868,7 +2369,7 @@ class SkydiveSessionBridge:
                         mode=self.mode,
                         modes=list(VALID_MODES),
                         drive_consent=True,
-                        capabilities=["draw", "draw.visible", "ax.query", "routines", "live", "voice.out"],
+                        capabilities=["draw", "ax.query", "ax.elements.win", "native.crop", "routines", "live", "voice.out"],
                         displays=displays_payload,
                         **owner_fields,
                     )
@@ -1980,6 +2481,8 @@ class SkydiveSessionBridge:
                                 asyncio.create_task(self.handle_commands(list(d.get("cmds") or [])))
                             elif kind == "ax.query":
                                 asyncio.create_task(self.handle_ax_query(str(d.get("query_id", ""))))
+                            elif kind == "native.crop":
+                                asyncio.create_task(self.handle_native_crop(dict(d)))
                     finally:
                         pump_task.cancel()
                         state_task.cancel()
@@ -2077,6 +2580,8 @@ class SkydiveSessionBridge:
                     cid = str(cmd.get("confirm_id", ""))
                     approved = bool(cmd.get("approved", False))
                     await self.send_ws("confirm.reply", confirm_id=cid, approved=approved)
+                elif op == "set_takeover":
+                    self.mouse_takeover_yield = bool(cmd.get("enabled", True))
                 elif op == "clear_draw":
                     await self.send_ws("draw.event", kind="cleared", ids=[], by="user")
             except Exception as exc:

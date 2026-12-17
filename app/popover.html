@@ -751,6 +751,24 @@
     .mac-switch.on::after {
       transform: translateX(11px);
     }
+
+    @media (prefers-reduced-motion: reduce) {
+      .mac-window,
+      .tl-dot,
+      .toolbar-btn,
+      .cmd-orb-btn,
+      #modeSlidingThumb,
+      .mode-btn,
+      .esc-pill,
+      #gearDrawer,
+      .color-dot-btn,
+      .menu-item,
+      .drawer-pill-btn,
+      .mac-switch,
+      .mac-switch::after {
+        transition-duration: 0ms !important;
+      }
+    }
   </style>
 </head>
 <body>
@@ -900,6 +918,10 @@
     <button class="menu-item" id="miCapture" type="button">
       <span>Auto-Cloak on AI Task</span>
       <span class="mac-switch on" id="swCapture"></span>
+    </button>
+    <button class="menu-item" id="miTakeover" type="button">
+      <span>Mouse Takeover Yield</span>
+      <span class="mac-switch on" id="swTakeover"></span>
     </button>
     <div class="menu-sep"></div>
     <div class="drawer-actions">

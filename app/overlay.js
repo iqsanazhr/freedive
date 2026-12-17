@@ -209,6 +209,7 @@
   let isPopoverOpen = false;
   let lastMantaSpeed = 0;
   let topBleedDip = 0;
+  let taskbarInsetDip = 48;
 
   function checkPillHitBox(cx, cy) {
     // While the popover menu is open, keep overlay 100% click-through so it can never steal focus or flicker cursor
@@ -343,7 +344,7 @@
       ny = -ny;
     }
     const lift = Math.min(dist * 0.16, 72);
-    const baseDur = Math.min(Math.max(dist / 1650, 0.30), 0.64);
+    const baseDur = Math.min(Math.max(dist / 3100, 0.12), 0.26);
     const dur = baseDur * (SPEED_SCALE[speedLevel] || 1.0);
 
     activeFlight = {
@@ -497,7 +498,8 @@
         document.body.classList.toggle("dark-theme", !cfg.lightTheme);
       }
       if (typeof cfg.taskbarInsetDip === "number") {
-        document.documentElement.style.setProperty("--taskbar-inset", `${Math.max(0, Math.round(cfg.taskbarInsetDip))}px`);
+        taskbarInsetDip = Math.max(0, Math.round(cfg.taskbarInsetDip));
+        document.documentElement.style.setProperty("--taskbar-inset", `${taskbarInsetDip}px`);
       }
       if (typeof cfg.topBleedDip === "number") {
         topBleedDip = Math.max(0, Math.round(cfg.topBleedDip));
@@ -879,16 +881,11 @@
     const bodyAnchorY = centerPt.y;
 
     if (hudPill.classList.contains("visible")) {
+      // Dock status HUD pill cleanly at bottom-center above taskbar so it never occludes UI buttons near the cursor!
       const pw = hudPill.offsetWidth || 220;
       const ph = 38;
-      const left = Math.max(12, Math.min(window.innerWidth - pw - 12, bodyAnchorX - pw * 0.5));
-      let minTop = bodyAnchorY + 28;
-      for (const item of inks) {
-        if (item.bottomY && bodyAnchorX >= item.leftX - 40 && bodyAnchorX <= item.rightX + 40) {
-          minTop = Math.max(minTop, item.bottomY + 10);
-        }
-      }
-      const top = Math.min(window.innerHeight - ph - 58, minTop);
+      const left = Math.max(12, Math.min(window.innerWidth - pw - 12, window.innerWidth * 0.5 - pw * 0.5));
+      const top = Math.max(topBleedDip + 16, window.innerHeight - Math.max(48, taskbarInsetDip) - ph - 14);
       hudPill.style.left = `${left.toFixed(1)}px`;
       hudPill.style.top = `${top.toFixed(1)}px`;
       hudMeta.textContent = `${Math.round(fpsSmooth)}Hz`;

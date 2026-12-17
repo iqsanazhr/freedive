@@ -1058,7 +1058,9 @@ namespace Freedive
                    ct == ControlType.Hyperlink ||
                    ct == ControlType.MenuItem ||
                    ct == ControlType.TabItem ||
-                   ct == ControlType.ListItem;
+                   ct == ControlType.ListItem ||
+                   ct == ControlType.DataItem ||
+                   ct == ControlType.TreeItem;
         }
 
         private static bool TryUnpackRect(System.Windows.Rect r, out int x, out int y, out int w, out int h)
@@ -1175,7 +1177,7 @@ namespace Freedive
                 }
             });
 
-            if (focusDone.WaitOne(250))
+            if (focusDone.WaitOne(120))
             {
                 if (axFocusResult != null)
                     res.Add("ax_focus", axFocusResult);
@@ -1332,6 +1334,15 @@ namespace Freedive
             public string AncestorName;
         }
 
+        private static bool IsCompositeContentChildClass(string ccls)
+        {
+            if (string.IsNullOrEmpty(ccls)) return false;
+            return ccls.IndexOf("Chrome_RenderWidgetHostHWND", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   ccls.IndexOf("Windows.UI.Core.CoreWindow", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   ccls.IndexOf("DesktopWindowXamlSource", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   ccls.IndexOf("DesktopChildSiteBridge", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
         private static JsonObj HandleAxQuery(string id)
         {
             Stopwatch sw = Stopwatch.StartNew();
@@ -1361,10 +1372,41 @@ namespace Freedive
                 windowsList.Add(rectArr);
             }
 
-            const int MaxActionable = 80;
-            const int MaxVisited = 420;
-            const int MaxDepth = 8;
-            const long TimeBudgetMs = 75;
+            const int MaxActionable = 96;
+            const int MaxVisited = 2400;
+            const int MaxDepth = 28;
+
+            // Detect Chromium / Electron / CEF render widget child (Spotify, Chrome, Edge, VS Code, Discord)
+            // so we wake up lazy Chromium accessibility and jump straight into the web DOM root!
+            IntPtr renderChildHwnd = IntPtr.Zero;
+            try
+            {
+                EnumChildWindows(fg, delegate(IntPtr ch, IntPtr lp)
+                {
+                    if (!IsWindowVisible(ch)) return true;
+                    string ccls = GetWindowClass(ch);
+                    if (IsCompositeContentChildClass(ccls))
+                    {
+                        renderChildHwnd = ch;
+                        return false;
+                    }
+                    return true;
+                }, IntPtr.Zero);
+
+                if (renderChildHwnd != IntPtr.Zero)
+                {
+                    RECT rrc;
+                    if (GetWindowRect(renderChildHwnd, out rrc) && (rrc.Right - rrc.Left) > 40 && (rrc.Bottom - rrc.Top) > 40)
+                    {
+                        double probeX = rrc.Left + (rrc.Right - rrc.Left) * 0.5;
+                        double probeY = rrc.Top + (rrc.Bottom - rrc.Top) * 0.32;
+                        try { AutomationElement.FromPoint(new System.Windows.Point(probeX, probeY)); } catch { }
+                    }
+                }
+            }
+            catch { }
+
+            long TimeBudgetMs = renderChildHwnd != IntPtr.Zero ? 225 : 95;
 
             try
             {
@@ -1391,7 +1433,25 @@ namespace Freedive
                         string rootLayer = DetectContainerLayer(rootEl, ControlType.Window, rootCls);
                         string rootDialog = rootLayer == "dialog" ? rootTitle : "";
 
-                        var queue = new Queue<BfsEntry>(128);
+                        var queue = new Queue<BfsEntry>(256);
+                        if (renderChildHwnd != IntPtr.Zero)
+                        {
+                            try
+                            {
+                                AutomationElement renderEl = AutomationElement.FromHandle(renderChildHwnd);
+                                if (renderEl != null)
+                                {
+                                    var renderEntry = new BfsEntry();
+                                    renderEntry.Element = renderEl;
+                                    renderEntry.Depth = 1;
+                                    renderEntry.Layer = rootLayer;
+                                    renderEntry.DialogText = rootDialog;
+                                    renderEntry.AncestorName = rootTitle;
+                                    queue.Enqueue(renderEntry);
+                                }
+                            }
+                            catch { }
+                        }
                         var rootEntry = new BfsEntry();
                         rootEntry.Element = rootEl;
                         rootEntry.Depth = 0;
@@ -1538,6 +1598,439 @@ namespace Freedive
                 .Add("elements", elementsList)
                 .Add("secure_rects", secureRectsList)
                 .Add("elapsed_ms", (int)sw.ElapsedMilliseconds);
+        }
+
+        // ------------------------------------------------------------------
+        // 3b. op="ax_act" (Live #N Element Re-Read, Password Guard & Direct UIA Invoke)
+        // ------------------------------------------------------------------
+        private static string NormalizeSimpleAxRole(string rawRole)
+        {
+            if (string.IsNullOrEmpty(rawRole)) return "";
+            string r = rawRole.Trim().ToLowerInvariant();
+            if (r.StartsWith("ax", StringComparison.Ordinal)) r = r.Substring(2);
+            if (r == "textfield" || r == "textarea" || r == "searchfield" || r == "edit") return "field";
+            if (r == "row") return "listitem";
+            if (r == "statictext") return "text";
+            return r;
+        }
+
+        private static bool RolesCompatible(string expectedNorm, ControlType actualCt)
+        {
+            if (string.IsNullOrEmpty(expectedNorm)) return true;
+            string actual = MapControlRole(actualCt);
+            if (string.Equals(expectedNorm, actual, StringComparison.OrdinalIgnoreCase)) return true;
+            if (expectedNorm == "field" && (actual == "field" || actual == "document" || actual == "combobox")) return true;
+            if (expectedNorm == "listitem" && (actual == "listitem" || actual == "cell" || actual == "button")) return true;
+            return false;
+        }
+
+        private static AutomationElement ResolveLiveAxElement(
+            double expCx,
+            double expCy,
+            string expRoleNorm,
+            string expTitle,
+            string expAutoId,
+            out bool hitPassword)
+        {
+            hitPassword = false;
+            TreeWalker walker = TreeWalker.ControlViewWalker;
+
+            // Step 1: Fast hit-test at expected center (plus up to 3 ancestor hops)
+            try
+            {
+                AutomationElement hit = AutomationElement.FromPoint(new System.Windows.Point(expCx, expCy));
+                if (hit != null && !IsFreedivePid((uint)hit.Current.ProcessId))
+                {
+                    AutomationElement cur = hit;
+                    AutomationElement fallbackAtPoint = null;
+                    for (int hop = 0; hop < 4 && cur != null; hop++)
+                    {
+                        bool isPwd = false;
+                        try { isPwd = cur.Current.IsPassword; } catch { }
+                        if (isPwd)
+                        {
+                            hitPassword = true;
+                            return null;
+                        }
+                        ControlType ct = null;
+                        string nm = "";
+                        string aid = "";
+                        try
+                        {
+                            ct = cur.Current.ControlType;
+                            nm = (cur.Current.Name ?? "").Trim();
+                            aid = (cur.Current.AutomationId ?? "").Trim();
+                        }
+                        catch { break; }
+
+                        if (fallbackAtPoint == null && IsActionableControl(ct))
+                            fallbackAtPoint = cur;
+
+                        bool idMatch = !string.IsNullOrEmpty(expAutoId) &&
+                                       string.Equals(aid, expAutoId, StringComparison.OrdinalIgnoreCase);
+                        bool titleMatch = !string.IsNullOrEmpty(expTitle) &&
+                                          (string.Equals(nm, expTitle, StringComparison.OrdinalIgnoreCase) ||
+                                           nm.IndexOf(expTitle, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                           expTitle.IndexOf(nm, StringComparison.OrdinalIgnoreCase) >= 0 && nm.Length >= 3);
+                        if (idMatch || (titleMatch && RolesCompatible(expRoleNorm, ct)))
+                        {
+                            return cur;
+                        }
+                        if (string.IsNullOrEmpty(expAutoId) && string.IsNullOrEmpty(expTitle) && RolesCompatible(expRoleNorm, ct))
+                        {
+                            return cur;
+                        }
+                        AutomationElement parent = null;
+                        try { parent = walker.GetParent(cur); } catch { }
+                        if (parent == null || Automation.Compare(parent, AutomationElement.RootElement))
+                            break;
+                        cur = parent;
+                    }
+                    if (string.IsNullOrEmpty(expTitle) && string.IsNullOrEmpty(expAutoId) && fallbackAtPoint != null)
+                        return fallbackAtPoint;
+                }
+            }
+            catch { }
+
+            // Step 2: Bounded foreground window re-scan if the element scrolled or shifted
+            if (string.IsNullOrEmpty(expTitle) && string.IsNullOrEmpty(expAutoId))
+                return null;
+
+            IntPtr fg = GetRealForegroundWindow();
+            if (fg == IntPtr.Zero || !IsWindow(fg) || IsFreediveWindow(fg))
+                return null;
+
+            Stopwatch sw = Stopwatch.StartNew();
+            AutomationElement bestEl = null;
+            double bestScore = -1e9;
+            try
+            {
+                var cacheReq = new CacheRequest();
+                cacheReq.Add(AutomationElement.ControlTypeProperty);
+                cacheReq.Add(AutomationElement.NameProperty);
+                cacheReq.Add(AutomationElement.AutomationIdProperty);
+                cacheReq.Add(AutomationElement.BoundingRectangleProperty);
+                cacheReq.Add(AutomationElement.IsOffscreenProperty);
+                cacheReq.Add(AutomationElement.IsPasswordProperty);
+                cacheReq.TreeFilter = Automation.ControlViewCondition;
+                cacheReq.TreeScope = TreeScope.Element;
+
+                using (cacheReq.Activate())
+                {
+                    var q = new Queue<BfsEntry>(128);
+                    IntPtr renderChild = IntPtr.Zero;
+                    EnumChildWindows(fg, delegate(IntPtr ch, IntPtr lp)
+                    {
+                        if (!IsWindowVisible(ch)) return true;
+                        string ccls = GetWindowClass(ch);
+                        if (IsCompositeContentChildClass(ccls))
+                        {
+                            renderChild = ch;
+                            return false;
+                        }
+                        return true;
+                    }, IntPtr.Zero);
+
+                    if (renderChild != IntPtr.Zero)
+                    {
+                        try
+                        {
+                            AutomationElement rel = AutomationElement.FromHandle(renderChild);
+                            if (rel != null)
+                            {
+                                var re = new BfsEntry();
+                                re.Element = rel;
+                                re.Depth = 1;
+                                q.Enqueue(re);
+                            }
+                        }
+                        catch { }
+                    }
+                    AutomationElement rootEl = AutomationElement.FromHandle(fg);
+                    if (rootEl != null)
+                    {
+                        var rootE = new BfsEntry();
+                        rootE.Element = rootEl;
+                        rootE.Depth = 0;
+                        q.Enqueue(rootE);
+                    }
+
+                    int visited = 0;
+                    while (q.Count > 0 && visited < 1200 && sw.ElapsedMilliseconds < 95)
+                    {
+                        BfsEntry cur = q.Dequeue();
+                        if (cur.Depth >= 24) continue;
+                        AutomationElementCollection kids = null;
+                        try { kids = cur.Element.FindAll(TreeScope.Children, Condition.TrueCondition); }
+                        catch { continue; }
+                        if (kids == null) continue;
+                        int cnt = kids.Count;
+                        for (int i = 0; i < cnt && visited < 1200; i++)
+                        {
+                            visited++;
+                            AutomationElement ch = kids[i];
+                            if (ch == null) continue;
+                            ControlType ct;
+                            string nm, aid;
+                            bool off, pwd;
+                            int rx, ry, rw, rh;
+                            bool hasR;
+                            try
+                            {
+                                ct = ch.Cached.ControlType;
+                                nm = (ch.Cached.Name ?? "").Trim();
+                                aid = (ch.Cached.AutomationId ?? "").Trim();
+                                off = ch.Cached.IsOffscreen;
+                                pwd = ch.Cached.IsPassword;
+                                hasR = TryUnpackRect(ch.Cached.BoundingRectangle, out rx, out ry, out rw, out rh);
+                            }
+                            catch { continue; }
+                            if (pwd || off) continue;
+
+                            if (hasR && rw > 1 && rh > 1 && IsActionableControl(ct))
+                            {
+                                bool idOk = !string.IsNullOrEmpty(expAutoId) &&
+                                            string.Equals(aid, expAutoId, StringComparison.OrdinalIgnoreCase);
+                                bool exactTitle = !string.IsNullOrEmpty(expTitle) &&
+                                                  string.Equals(nm, expTitle, StringComparison.OrdinalIgnoreCase);
+                                bool subTitle = !exactTitle && !string.IsNullOrEmpty(expTitle) && expTitle.Length >= 3 &&
+                                                nm.IndexOf(expTitle, StringComparison.OrdinalIgnoreCase) >= 0;
+                                if (idOk || exactTitle || subTitle)
+                                {
+                                    double cx = rx + rw * 0.5;
+                                    double cy = ry + rh * 0.5;
+                                    double dist = Math.Sqrt((cx - expCx) * (cx - expCx) + (cy - expCy) * (cy - expCy));
+                                    if (dist <= 640.0)
+                                    {
+                                        double sc = (idOk ? 300.0 : 0.0) +
+                                                    (exactTitle ? 220.0 : (subTitle ? 120.0 : 0.0)) +
+                                                    (RolesCompatible(expRoleNorm, ct) ? 80.0 : -40.0) -
+                                                    dist * 0.35;
+                                        if (sc > bestScore)
+                                        {
+                                            bestScore = sc;
+                                            bestEl = ch;
+                                        }
+                                    }
+                                }
+                            }
+                            if (cur.Depth + 1 < 24)
+                            {
+                                var nx = new BfsEntry();
+                                nx.Element = ch;
+                                nx.Depth = cur.Depth + 1;
+                                q.Enqueue(nx);
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            return bestEl;
+        }
+
+        private static JsonObj HandleAxAct(string id, Dictionary<string, object> req)
+        {
+            double expX = GetDouble(req, "x", 0.0);
+            double expY = GetDouble(req, "y", 0.0);
+            double expW = Math.Max(2.0, GetDouble(req, "w", 20.0));
+            double expH = Math.Max(2.0, GetDouble(req, "h", 20.0));
+            string expRoleNorm = NormalizeSimpleAxRole(GetString(req, "role", ""));
+            string expTitle = (GetString(req, "title", "") ?? "").Trim();
+            string expAutoId = (GetString(req, "auto_id", "") ?? "").Trim();
+            string action = (GetString(req, "action", "locate") ?? "locate").Trim().ToLowerInvariant();
+            string mode = (GetString(req, "mode", "drive") ?? "drive").Trim().ToLowerInvariant();
+            string text = GetString(req, "text", "");
+            bool axOnly = GetBool(req, "ax_only", false);
+
+            double expCx = expX + expW * 0.5;
+            double expCy = expY + expH * 0.5;
+
+            bool hitPassword;
+            AutomationElement liveEl = ResolveLiveAxElement(expCx, expCy, expRoleNorm, expTitle, expAutoId, out hitPassword);
+            if (hitPassword)
+            {
+                return MakeError(id, "off_target_element");
+            }
+
+            int rx = (int)Math.Round(expX);
+            int ry = (int)Math.Round(expY);
+            int rw = (int)Math.Round(expW);
+            int rh = (int)Math.Round(expH);
+            bool foundLive = false;
+
+            if (liveEl != null)
+            {
+                bool isPwd = false;
+                try { isPwd = liveEl.Current.IsPassword; } catch { }
+                if (isPwd)
+                {
+                    return MakeError(id, "off_target_element");
+                }
+                int lx, ly, lw, lh;
+                try
+                {
+                    if (TryUnpackRect(liveEl.Current.BoundingRectangle, out lx, out ly, out lw, out lh) && lw > 1 && lh > 1)
+                    {
+                        rx = lx; ry = ly; rw = lw; rh = lh;
+                        foundLive = true;
+                    }
+                }
+                catch { }
+            }
+
+            double rcx = rx + rw * 0.5;
+            double rcy = ry + rh * 0.5;
+
+            if (action == "locate" || mode == "guide" || mode == "dry-run")
+            {
+                return MakeAxActReply(id, foundLive, false, "locate", rx, ry, rw, rh, rcx, rcy);
+            }
+
+            if (action == "focus")
+            {
+                if (liveEl != null)
+                {
+                    try
+                    {
+                        liveEl.SetFocus();
+                        return MakeAxActReply(id, foundLive, true, "uia_focus", rx, ry, rw, rh, rcx, rcy);
+                    }
+                    catch { }
+                }
+                if (axOnly)
+                {
+                    return MakeError(id, "ax_focus_failed");
+                }
+                return MakeAxActReply(id, foundLive, false, "fallback_coord", rx, ry, rw, rh, rcx, rcy);
+            }
+
+            if (mode == "drive")
+            {
+                if (axOnly && liveEl == null)
+                {
+                    return MakeError(id, "ax_focus_failed");
+                }
+                if (axOnly && action == "set_value" && liveEl != null)
+                {
+                    try
+                    {
+                        liveEl.SetFocus();
+                        return MakeAxActReply(id, foundLive, false, "uia_focused_for_drive", rx, ry, rw, rh, rcx, rcy);
+                    }
+                    catch
+                    {
+                        return MakeError(id, "ax_focus_failed");
+                    }
+                }
+                return MakeAxActReply(id, foundLive, false, "drive_coord", rx, ry, rw, rh, rcx, rcy);
+            }
+
+            // Background mode direct execution (zero cursor movement)
+            if (action == "press")
+            {
+                if (liveEl != null)
+                {
+                    try
+                    {
+                        object pat;
+                        if (liveEl.TryGetCurrentPattern(InvokePattern.Pattern, out pat) && pat != null)
+                        {
+                            ((InvokePattern)pat).Invoke();
+                            return MakeAxActReply(id, foundLive, true, "uia_invoke", rx, ry, rw, rh, rcx, rcy);
+                        }
+                        if (liveEl.TryGetCurrentPattern(TogglePattern.Pattern, out pat) && pat != null)
+                        {
+                            ((TogglePattern)pat).Toggle();
+                            return MakeAxActReply(id, foundLive, true, "uia_toggle", rx, ry, rw, rh, rcx, rcy);
+                        }
+                        if (liveEl.TryGetCurrentPattern(SelectionItemPattern.Pattern, out pat) && pat != null)
+                        {
+                            ((SelectionItemPattern)pat).Select();
+                            return MakeAxActReply(id, foundLive, true, "uia_select", rx, ry, rw, rh, rcx, rcy);
+                        }
+                        if (liveEl.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out pat) && pat != null)
+                        {
+                            ((ExpandCollapsePattern)pat).Expand();
+                            return MakeAxActReply(id, foundLive, true, "uia_expand", rx, ry, rw, rh, rcx, rcy);
+                        }
+                    }
+                    catch { }
+                }
+                if (axOnly)
+                {
+                    return MakeError(id, "ax_focus_failed");
+                }
+                var clickReq = new Dictionary<string, object>();
+                clickReq["x"] = rcx;
+                clickReq["y"] = rcy;
+                clickReq["button"] = "left";
+                clickReq["count"] = 1;
+                HandleBgClick(id, clickReq);
+                return MakeAxActReply(id, foundLive, true, "bg_click_fallback", rx, ry, rw, rh, rcx, rcy);
+            }
+
+            if (action == "set_value")
+            {
+                if (liveEl != null)
+                {
+                    try { liveEl.SetFocus(); } catch { }
+                    if (text.IndexOf('\n') < 0 && text.IndexOf('\r') < 0)
+                    {
+                        try
+                        {
+                            object vpObj;
+                            if (liveEl.TryGetCurrentPattern(ValuePattern.Pattern, out vpObj) && vpObj != null)
+                            {
+                                var vp = (ValuePattern)vpObj;
+                                if (!vp.Current.IsReadOnly)
+                                {
+                                    vp.SetValue(text);
+                                    return MakeAxActReply(id, foundLive, true, "uia_value", rx, ry, rw, rh, rcx, rcy);
+                                }
+                            }
+                        }
+                        catch { }
+                    }
+                }
+                if (axOnly)
+                {
+                    return MakeError(id, "ax_focus_failed");
+                }
+                var typeReq = new Dictionary<string, object>();
+                typeReq["x"] = rcx;
+                typeReq["y"] = rcy;
+                typeReq["text"] = text;
+                HandleBgType(id, typeReq);
+                return MakeAxActReply(id, foundLive, true, "bg_type_fallback", rx, ry, rw, rh, rcx, rcy);
+            }
+
+            return MakeAxActReply(id, foundLive, false, "noop", rx, ry, rw, rh, rcx, rcy);
+        }
+
+        private static JsonObj MakeAxActReply(
+            string id,
+            bool foundLive,
+            bool performed,
+            string method,
+            int rx,
+            int ry,
+            int rw,
+            int rh,
+            double rcx,
+            double rcy)
+        {
+            return MakeOk(id)
+                .Add("found", foundLive)
+                .Add("performed", performed)
+                .Add("method", method ?? "locate")
+                .Add("x", rx)
+                .Add("y", ry)
+                .Add("w", rw)
+                .Add("h", rh)
+                .Add("cx", Math.Round(rcx, 1))
+                .Add("cy", Math.Round(rcy, 1));
         }
 
         // ------------------------------------------------------------------
@@ -1983,6 +2476,10 @@ namespace Freedive
             d["vscode"] = new string[] { "code" };
             d["vs code"] = new string[] { "code" };
             d["visual studio code"] = new string[] { "code" };
+            d["spotify"] = new string[] { "spotify" };
+            d["telegram"] = new string[] { "telegram" };
+            d["discord"] = new string[] { "discord" };
+            d["whatsapp"] = new string[] { "whatsapp" };
             return d;
         }
 
@@ -2732,6 +3229,8 @@ namespace Freedive
                     return HandleElementAt(id, req);
                 case "ax_query":
                     return HandleAxQuery(id);
+                case "ax_act":
+                    return HandleAxAct(id, req);
                 case "bg_click":
                     return HandleBgClick(id, req);
                 case "bg_type":
