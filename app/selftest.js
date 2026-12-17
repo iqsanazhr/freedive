@@ -124,6 +124,8 @@ const win32ExportsOk =
   typeof win32.disableDwmShadowBox === "function" &&
   typeof win32.hardenOverlayPopup === "function" &&
   typeof win32.installFramelessPopupShield === "function" &&
+  typeof win32.setOverlayClickThrough === "function" &&
+  typeof win32.setOverlayAlpha === "function" &&
   typeof win32.computePopoverExStyle === "function" &&
   typeof win32.syncOverlayClickThroughStyle === "function" &&
   typeof win32.getWindowDiagnostics === "function" &&

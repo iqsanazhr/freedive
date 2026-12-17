@@ -51,6 +51,9 @@ const BRIDGE_LOG_PATH = path.join(BRIDGE_LOG_DIR, "freedive-bridge.log");
 const BRIDGE_LOG_MAX_BYTES = 512 * 1024;
 const BRIDGE_LOG_KEEP_BYTES = 256 * 1024;
 const VALID_MODES = ["dry-run", "background", "drive", "guide"];
+// Place overlayWin's top edge 64 DIP (128 physical px @ 200% DPI) ABOVE y=0 of the display so even if
+// Windows DWM ever attempted a 23-DIP top frame paint, it lies 100% off-screen above the monitor bezel.
+const OVERLAY_TOP_BLEED_DIP = isVerifyRun ? 0 : 64;
 const Engine = require("./physics");
 
 function normalizeMode(mode, fallback = "drive") {
@@ -128,6 +131,7 @@ let appConfig = {
   autoHideOnBlur: true,
   maxShadowOp: 0.26,
   overlayVisible: true,
+  savedRoutines: [],
 };
 
 let settingsNeedUpgradeSave = false;
@@ -154,6 +158,9 @@ function loadPersistedSettings() {
     if (typeof raw.showEdgeAura === "boolean") appConfig.showEdgeAura = raw.showEdgeAura;
     if (typeof raw.smartAutoCloak === "boolean") appConfig.smartAutoCloak = raw.smartAutoCloak;
     if (typeof raw.autoHideOnBlur === "boolean") appConfig.autoHideOnBlur = raw.autoHideOnBlur;
+    if (Array.isArray(raw.savedRoutines)) {
+      appConfig.savedRoutines = raw.savedRoutines.slice(0, 32);
+    }
   } catch {}
 }
 
@@ -170,6 +177,9 @@ function savePersistedSettings() {
       showEdgeAura: appConfig.showEdgeAura,
       smartAutoCloak: appConfig.smartAutoCloak,
       autoHideOnBlur: appConfig.autoHideOnBlur,
+      ...(Array.isArray(appConfig.savedRoutines) && appConfig.savedRoutines.length > 0
+        ? { savedRoutines: appConfig.savedRoutines.slice(0, 32) }
+        : {}),
     };
     fs.writeFileSync(SETTINGS_PATH, JSON.stringify(payload, null, 2) + "\n", "utf8");
   } catch {}
@@ -212,7 +222,11 @@ function getTaskbarBottomInsetDip() {
 }
 
 function broadcastConfig() {
-  const payload = { ...appConfig, taskbarInsetDip: getTaskbarBottomInsetDip() };
+  const payload = {
+    ...appConfig,
+    taskbarInsetDip: getTaskbarBottomInsetDip(),
+    topBleedDip: OVERLAY_TOP_BLEED_DIP,
+  };
   if (overlayWin && !overlayWin.isDestroyed()) {
     overlayWin.webContents.send("freedive:state", payload);
   }
@@ -451,7 +465,7 @@ function handleBridgeMessage(msg) {
         popoverWin.hide();
       }
       if (overlayWin && !overlayWin.isDestroyed()) {
-        overlayWin.setOpacity(hide ? 0.0 : 1.0);
+        win32.setOverlayAlpha(overlayWin, hide ? 0 : 255);
       }
     }
     return;
@@ -472,6 +486,22 @@ function handleBridgeMessage(msg) {
     msg = { ...msg, mode: desiredMode };
     lastBridgeConnected = msg;
     sendToBridge({ op: "set_mode", mode: desiredMode });
+    if (Array.isArray(appConfig.savedRoutines) && appConfig.savedRoutines.length > 0) {
+      sendToBridge({ op: "routines_set", routines: appConfig.savedRoutines.slice(0, 32) });
+    }
+  } else if (msg.ui === "live_transcript") {
+    const who = msg.role === "user" ? "you" : "alice";
+    if (who === "you" && msg.text) {
+      lastUserSpokenText = String(msg.text);
+    }
+    broadcastVoice({
+      ev: "demo_voice",
+      who,
+      prevUser: lastUserSpokenText,
+      text: String(msg.text || ""),
+      energy: msg.final ? 0.55 : 0.88,
+      hold_s: msg.final ? 2.4 : 1.6,
+    });
   } else if (msg.ui === "fly") {
     const p = physToOverlayDip(msg.x, msg.y);
     msg = { ...msg, x: p.x, y: p.y };
@@ -499,7 +529,14 @@ function getOverlayDipBounds() {
     maxX = Math.max(maxX, d.bounds.x + d.bounds.width);
     maxY = Math.max(maxY, d.bounds.y + d.bounds.height);
   }
-  return { x: minX, y: minY, width: maxX - minX, height: (maxY - minY) - 1 };
+  // Keep width 1 DIP less than full display width whenever height >= display height (due to top bleed)
+  // so Windows 11 DWM never classifies overlayWin as fullscreen-exclusive opaque black!
+  return {
+    x: minX,
+    y: minY - OVERLAY_TOP_BLEED_DIP,
+    width: Math.max(320, maxX - minX - 1),
+    height: maxY - minY + OVERLAY_TOP_BLEED_DIP,
+  };
 }
 
 function createOverlayWindow() {
@@ -534,11 +571,11 @@ function createOverlayWindow() {
 
   overlayWin.setMenuBarVisibility(false);
   overlayWin.setAlwaysOnTop(true, "screen-saver", 0);
-  // NEVER pass { forward: true } here on Windows 11: Electron's internal mouse-forwarding timer
-  // polls hit-testing across the 2880x1798 window and fights WM_SETCURSOR, flickering the OS cursor!
-  // Cursor coordinates are already tracked cleanly at 60Hz via screen.getCursorScreenPoint().
+  // Call Electron's setIgnoreMouseEvents(true) ONCE at init (before pure-WS_POPUP shield), then use
+  // win32.setOverlayClickThrough() exclusively at runtime so Electron never re-calls DwmExtendFrameIntoClientArea(-1).
   overlayWin.setIgnoreMouseEvents(true);
   applyOverlayHardening();
+  win32.setOverlayClickThrough(overlayWin, true);
   overlayWin.loadFile(path.join(__dirname, "overlay.html"));
 
   overlayWin.on("show", () => applyOverlayHardening());
@@ -612,7 +649,7 @@ function createPopoverWindow() {
     appConfig.popoverOpen = true;
     if (overlayInteractiveMain && overlayWin && !overlayWin.isDestroyed()) {
       overlayInteractiveMain = false;
-      overlayWin.setIgnoreMouseEvents(true);
+      win32.setOverlayClickThrough(overlayWin, true);
     }
     broadcastConfig();
     applyPopoverHardening(popoverWin);
@@ -881,12 +918,7 @@ ipcMain.on("freedive:overlay-hit", (_ev, interactive) => {
   const wantInteractive = Boolean(interactive) && !(popoverWin && !popoverWin.isDestroyed() && popoverWin.isVisible());
   if (wantInteractive === overlayInteractiveMain) return;
   overlayInteractiveMain = wantInteractive;
-  if (overlayInteractiveMain) {
-    overlayWin.setIgnoreMouseEvents(false);
-  } else {
-    overlayWin.setIgnoreMouseEvents(true);
-  }
-  win32.syncOverlayClickThroughStyle(overlayWin, !overlayInteractiveMain);
+  win32.setOverlayClickThrough(overlayWin, !overlayInteractiveMain);
 });
 
 ipcMain.on("freedive:action", (_ev, msg) => {
@@ -918,6 +950,42 @@ ipcMain.on("freedive:action", (_ev, msg) => {
       broadcastEvent({ ui: "clear_ink" });
       sendToBridge({ op: "clear_draw" });
       break;
+    case "live_start":
+      sendToBridge({
+        op: "live_start",
+        ...(typeof msg.provider === "string" && msg.provider.trim() ? { provider: msg.provider.trim() } : {}),
+        speak: Boolean(msg.speak),
+      });
+      break;
+    case "live_stop":
+      sendToBridge({ op: "live_stop" });
+      break;
+    case "save_routine":
+      if (msg.name && msg.plan && typeof msg.plan === "object") {
+        const cleanName = String(msg.name).trim().slice(0, 80);
+        if (cleanName) {
+          const filtered = (appConfig.savedRoutines || []).filter((r) => r && r.name !== cleanName);
+          filtered.push({ name: cleanName, plan: msg.plan });
+          appConfig.savedRoutines = filtered.slice(-32);
+          savePersistedSettings();
+          broadcastConfig();
+          sendToBridge({ op: "routines_set", routines: appConfig.savedRoutines });
+        }
+      }
+      break;
+    case "run_routine":
+      if (typeof msg.name === "string" && msg.name.trim()) {
+        sendToBridge({ op: "run_routine", name: msg.name.trim() });
+      }
+      break;
+    case "memory_set":
+      sendToBridge({ op: "memory_set", text: typeof msg.text === "string" ? msg.text : "" });
+      break;
+    case "answer_insert":
+      if (typeof msg.text === "string" && msg.text.trim()) {
+        sendToBridge({ op: "answer_insert", text: msg.text.trim() });
+      }
+      break;
     case "showcase":
       runPelagicDiveShowcase();
       break;
@@ -928,7 +996,7 @@ ipcMain.on("freedive:action", (_ev, msg) => {
       if (popoverWin && !popoverWin.isDestroyed()) {
         if (overlayInteractiveMain && overlayWin && !overlayWin.isDestroyed()) {
           overlayInteractiveMain = false;
-          overlayWin.setIgnoreMouseEvents(true);
+          win32.setOverlayClickThrough(overlayWin, true);
         }
         suppressBlurUntil = Date.now() + 600;
         positionPopoverNearTray();

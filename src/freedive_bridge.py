@@ -20,10 +20,14 @@ import argparse
 import asyncio
 import ctypes
 from ctypes import wintypes
+import hashlib
+import hmac
+from io import BytesIO
 import json
 import math
 import os
 from pathlib import Path
+import secrets
 import shutil
 import socket
 import struct
@@ -34,6 +38,8 @@ import time
 from typing import Any
 import winreg
 
+from PIL import Image, ImageDraw
+
 SRC_DIR = Path(__file__).resolve().parent
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
@@ -41,6 +47,12 @@ if str(SRC_DIR) not in sys.path:
 import freefall_win_patch
 
 freefall_win_patch.apply()
+
+try:
+    from freefall.open_links import instant_link as _ff_instant_link, link_error as _ff_link_error
+except ImportError:
+    _ff_instant_link = None
+    _ff_link_error = None
 
 from websockets.asyncio.client import connect as ws_connect
 
@@ -71,6 +83,13 @@ DRIVE_GLIDE_VERBS = ("move", "click", "double", "scroll", "drag")
 ROOT_DIR = SRC_DIR.parent
 SERVE_SCRIPT = SRC_DIR / "freedive_serve.py"
 UIA_EXE = ROOT_DIR / "bin" / "FreediveUia.exe"
+ACTIVE_PORT_FILE = Path.home() / ".freefall" / "freedive-active-port.txt"
+OWNER_APP_ROLE = b"freefall owner app\n"
+OWNER_BRAIN_ROLE = b"freefall owner brain\n"
+
+
+def compute_owner_proof(token: str, role: bytes, nonce: str) -> str:
+    return hmac.new(token.encode("utf-8"), role + nonce.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
 def log_err(msg: str) -> None:
@@ -184,35 +203,39 @@ def _terminate_pid(pid: int) -> bool:
         k32.CloseHandle(h)
 
 
-def _replace_unpatched_brain_if_needed(port: int) -> None:
-    """If an older unpatched `-m freefall.cli serve` holds `port`, replace it cleanly."""
-    if not port_open("127.0.0.1", port):
-        return
-    pid = _listening_pid_on_port(port)
-    if not pid or pid == os.getpid():
-        return
-    cmdline = _process_command_line(pid).lower()
-    if not cmdline:
-        return
-    if "freefall.cli" in cmdline and "freedive_serve.py" not in cmdline:
-        log_err(f"Stopping older unpatched freefall.cli brain (pid={pid}) on 127.0.0.1:{port}")
-        if _terminate_pid(pid):
-            deadline = time.monotonic() + 3.0
-            while time.monotonic() < deadline and port_open("127.0.0.1", port):
-                time.sleep(0.1)
-            try:
-                Path(socket_path(port)).unlink(missing_ok=True)
-            except OSError:
-                pass
+def _prepare_brain_port(preferred_port: int) -> int:
+    """Stop orphaned Freefall/Freedive brain on `preferred_port`, or move to next free port if a foreign app holds it."""
+    for offset in range(11):
+        cand = preferred_port + offset
+        if not port_open("127.0.0.1", cand):
+            return cand
+        pid = _listening_pid_on_port(cand)
+        if not pid or pid == os.getpid():
+            continue
+        cmdline = _process_command_line(pid).lower()
+        if "freefall.cli" in cmdline or "freedive_serve.py" in cmdline:
+            log_err(f"Replacing existing Freefall brain (pid={pid}) on 127.0.0.1:{cand} for v0.3.0 owner handshake")
+            if _terminate_pid(pid):
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline and port_open("127.0.0.1", cand):
+                    time.sleep(0.1)
+                try:
+                    Path(socket_path(cand)).unlink(missing_ok=True)
+                except OSError:
+                    pass
+                if not port_open("127.0.0.1", cand):
+                    return cand
+        elif offset == 0:
+            log_err(f"Port 127.0.0.1:{cand} is held by another program (pid={pid}); trying next free port")
+    return preferred_port
 
 
-def start_bundled_brain(port: int) -> subprocess.Popen | None:
-    _replace_unpatched_brain_if_needed(port)
-    if port_open("127.0.0.1", port):
-        return None
+def start_bundled_brain(preferred_port: int) -> tuple[subprocess.Popen, int, str]:
+    port = _prepare_brain_port(preferred_port)
+    owner_token = secrets.token_hex(32)
     env = dict(os.environ)
     env["FREEFALL_EXIT_WITH_APP"] = "1"
-    env.pop("FREEFALL_OWNER_TOKEN", None)
+    env["FREEFALL_OWNER_TOKEN"] = owner_token
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
     cmd = [sys.executable, "-B", str(SERVE_SCRIPT), "--host", "127.0.0.1", "--port", str(port)]
     proc = subprocess.Popen(
@@ -229,7 +252,12 @@ def start_bundled_brain(port: int) -> subprocess.Popen | None:
         if proc.poll() is not None:
             raise RuntimeError(f"freedive_serve.py exited early with code {proc.returncode}")
         if port_open("127.0.0.1", port) and ctrl_file.is_file():
-            return proc
+            try:
+                ACTIVE_PORT_FILE.parent.mkdir(parents=True, exist_ok=True)
+                ACTIVE_PORT_FILE.write_text(str(port), encoding="utf-8")
+            except OSError:
+                pass
+            return proc, port, owner_token
         time.sleep(0.12)
     proc.terminate()
     raise RuntimeError(f"freedive_serve.py did not listen on 127.0.0.1:{port} within 25s")
@@ -846,12 +874,66 @@ def _lookup_start_menu_shortcut(query: str) -> str | None:
     return partial
 
 
+def mask_jpeg_secure_rects(
+    jpeg_bytes: bytes,
+    secure_rects: list[tuple[int, int, int, int]],
+    mapping: Mapping,
+    jpeg_quality: int = 80,
+) -> bytes:
+    """Black out visible `IsPassword` rectangles in `jpeg_bytes` before frame leaves the client."""
+    if not secure_rects:
+        return jpeg_bytes
+    boxes: list[tuple[int, int, int, int]] = []
+    for gx, gy, gw, gh in secure_rects:
+        sr = scale_rect_to_frame(float(gx), float(gy), float(gw), float(gh), mapping)
+        if sr is not None:
+            x, y, w, h = sr
+            boxes.append(
+                (
+                    max(0, x - 4),
+                    max(0, y - 4),
+                    min(mapping.shot_w, x + w + 4),
+                    min(mapping.shot_h, y + h + 4),
+                )
+            )
+    if not boxes:
+        return jpeg_bytes
+    try:
+        with Image.open(BytesIO(jpeg_bytes)) as im:
+            rgb = im.convert("RGB")
+            painter = ImageDraw.Draw(rgb)
+            for x1, y1, x2, y2 in boxes:
+                painter.rectangle([x1, y1, x2, y2], fill=(0, 0, 0))
+            buf = BytesIO()
+            rgb.save(buf, format="JPEG", quality=max(50, min(95, int(jpeg_quality))))
+            return buf.getvalue()
+    except Exception:
+        return jpeg_bytes
+
+
 def open_windows_app(name: str) -> str | None:
     target = name.strip()
     if not target:
         return "open_not_found"
 
     low = target.lower()
+    # Validate explicit URI schemes & spoken web addresses via Freefall v0.3.0 open_links rules
+    if low not in ("settings", "windows settings", "ms-settings:"):
+        if _ff_link_error is not None:
+            scheme_err = _ff_link_error(target)
+            if scheme_err is not None:
+                return scheme_err
+        if _ff_instant_link is not None:
+            maybe_url = _ff_instant_link(target)
+            if maybe_url is not None:
+                url_err = _ff_link_error(maybe_url) if _ff_link_error is not None else None
+                if url_err is not None:
+                    return url_err
+                try:
+                    os.startfile(maybe_url)  # type: ignore[attr-defined]
+                    return None
+                except OSError:
+                    return "open_invalid_url"
     folder_aliases = {
         "downloads": Path.home() / "Downloads",
         "documents": Path.home() / "Documents",
@@ -1124,6 +1206,11 @@ class SkydiveSessionBridge:
         self.last_tip: tuple[float, float] = cursor_position()
         self.last_cmd_id: str = ""
         self.last_bg_target: tuple[int, int] | None = None
+        self.active_cmd_ids: list[str] = []
+        self.secure_rects: list[tuple[int, int, int, int]] = []
+        self.owner_token: str | None = None
+        self.saved_routines: list[dict[str, Any]] = []
+        self.preferred_port: int = port
         self.capturer: Capturer | None = None
         self.monitor: UserInputMonitor | None = None
         self.brain_proc: subprocess.Popen | None = None
@@ -1149,11 +1236,20 @@ class SkydiveSessionBridge:
         self.monitor = UserInputMonitor(self.killswitch, on_user_input=None, on_kill=on_kill).start()
 
     async def handle_escape_killswitch(self) -> None:
+        released = list(self.live_executor.held.keys)
+        if self.live_executor.held.button:
+            released.append(f"mouse_{self.live_executor.held.button}")
+        nack_cmd_ids = list(self.active_cmd_ids)
         self.live_executor.release_all()
         emit_ui("escape", message="Paused (Esc x2)")
         if self.ws is not None:
             try:
-                await self.send_ws("computer.input.nack", scope="escape")
+                await self.send_ws(
+                    "computer.input.nack",
+                    scope="escape",
+                    cmd_ids=nack_cmd_ids,
+                    released=released,
+                )
             except Exception:
                 pass
         # Keep the old killswitch tripped long enough for any active flight loop (<16ms) to see it,
@@ -1223,16 +1319,34 @@ class SkydiveSessionBridge:
             if frame is not None and frame.seq > last_sent_seq:
                 last_sent_seq = frame.seq
                 ts = self.clock.now()
+                captured_ts = min(ts, float(getattr(frame, "t", ts)))
                 disp_id = frame.display.display_id if frame.display else 1
                 scale = frame.display.scale if frame.display else 1.0
-                await self.ws.send(HEADER.pack(1, ts, frame.seq) + frame.jpeg)
-                await self.send_ws("media.frame.meta", seq=frame.seq, display=int(disp_id), scale=float(scale))
+                jpeg_payload = frame.jpeg
+                if self.secure_rects:
+                    jpeg_payload = mask_jpeg_secure_rects(
+                        jpeg_payload,
+                        list(self.secure_rects),
+                        Mapping.for_frame(frame),
+                        jpeg_quality=int(getattr(self.cfg, "jpeg_quality", 80)),
+                    )
+                await self.ws.send(HEADER.pack(1, ts, frame.seq) + jpeg_payload)
+                await self.send_ws(
+                    "media.frame.meta",
+                    seq=frame.seq,
+                    width=int(frame.width),
+                    height=int(frame.height),
+                    display=int(disp_id),
+                    scale=float(scale),
+                    captured=float(captured_ts),
+                )
             await asyncio.sleep(0.12)
 
     async def _query_element_focus_at(self, ix: int, iy: int, after_cmd: str) -> dict[str, Any] | None:
         """Resolve `ax_focus` for the UIA/Win32 control at `(ix, iy)` (essential for background clicks)."""
         specific_roles = {
             "field",
+            "document",
             "combobox",
             "button",
             "checkbox",
@@ -1271,22 +1385,39 @@ class SkydiveSessionBridge:
                     return focus
         return await asyncio.to_thread(_fallback_focus_at_point, ix, iy, after_cmd)
 
+    def _update_secure_rects_from_uia(self, raw_rects: Any) -> None:
+        parsed_rects: list[tuple[int, int, int, int]] = []
+        if isinstance(raw_rects, list):
+            for r in raw_rects:
+                if isinstance(r, (list, tuple)) and len(r) >= 4:
+                    try:
+                        rx, ry, rw, rh = int(r[0]), int(r[1]), int(r[2]), int(r[3])
+                        if rw > 0 and rh > 0:
+                            parsed_rects.append((rx, ry, rw, rh))
+                    except (TypeError, ValueError):
+                        continue
+        self.secure_rects = parsed_rects
+
     async def _query_live_state(self, target_xy: tuple[int, int] | None = None) -> dict[str, Any]:
         after_cmd = self.last_cmd_id
         params: dict[str, Any] = {"after_cmd": after_cmd} if after_cmd else {}
         out: dict[str, Any] = {}
         resp = await self.uia.request("state", timeout=3.0, lock_timeout=0.5, **params)
         if isinstance(resp, dict) and resp.get("ok") is True:
+            if "secure_rects" in resp:
+                self._update_secure_rects_from_uia(resp.get("secure_rects"))
             front = resp.get("frontmost_app")
             if isinstance(front, str) and front.strip():
                 out["frontmost_app"] = front.strip()[:120]
             focus = resp.get("ax_focus")
             if isinstance(focus, dict) and isinstance(focus.get("role"), str) and focus["role"].strip():
-                clean_focus: dict[str, Any] = {"role": focus["role"].strip()[:64]}
-                for k in ("title", "context"):
-                    val = focus.get(k)
-                    if isinstance(val, str) and val.strip():
-                        clean_focus[k] = val.strip()[:200]
+                clean_focus: dict[str, Any] = {
+                    "role": focus["role"].strip()[:64],
+                    "title": str(focus.get("title") or "").strip()[:200],
+                }
+                ctx_val = focus.get("context")
+                if isinstance(ctx_val, str) and ctx_val.strip():
+                    clean_focus["context"] = ctx_val.strip()[:200]
                 if after_cmd:
                     clean_focus["after_cmd"] = after_cmd
                 elif isinstance(focus.get("after_cmd"), str) and focus["after_cmd"]:
@@ -1319,9 +1450,16 @@ class SkydiveSessionBridge:
         held = list(self.live_executor.held.keys)
         if self.live_executor.held.button:
             held.append(f"mouse_{self.live_executor.held.button}")
+        cx, cy = cursor_position()
         extra = await self._query_live_state(target_xy=target_xy)
         try:
-            await self.send_ws("client.state", held=held, drive_consent=True, **extra)
+            await self.send_ws(
+                "client.state",
+                held=held,
+                pointer={"x": round(float(cx), 1), "y": round(float(cy), 1)},
+                drive_consent=True,
+                **extra,
+            )
         except Exception:
             pass
 
@@ -1330,8 +1468,14 @@ class SkydiveSessionBridge:
             held = list(self.live_executor.held.keys)
             if self.live_executor.held.button:
                 held.append(f"mouse_{self.live_executor.held.button}")
+            cx, cy = cursor_position()
             extra = await self._query_live_state()
-            payload: dict[str, Any] = {"held": held, "drive_consent": True, **extra}
+            payload: dict[str, Any] = {
+                "held": held,
+                "pointer": {"x": round(float(cx), 1), "y": round(float(cy), 1)},
+                "drive_consent": True,
+                **extra,
+            }
             try:
                 await self.send_ws("client.state", **payload)
             except Exception:
@@ -1351,6 +1495,8 @@ class SkydiveSessionBridge:
 
         resp = await self.uia.request("ax_query", timeout=1.8, lock_timeout=0.4)
         if isinstance(resp, dict) and resp.get("ok") is True:
+            if "secure_rects" in resp:
+                self._update_secure_rects_from_uia(resp.get("secure_rects"))
             for w_rect in resp.get("windows") or []:
                 if isinstance(w_rect, (list, tuple)) and len(w_rect) >= 4:
                     sr = scale_rect_to_frame(
@@ -1359,7 +1505,7 @@ class SkydiveSessionBridge:
                     if sr is not None:
                         scaled_windows.append([sr[0], sr[1], sr[2], sr[3]])
             for el in resp.get("elements") or []:
-                if not isinstance(el, dict):
+                if not isinstance(el, dict) or el.get("is_password") is True:
                     continue
                 try:
                     sr = scale_rect_to_frame(
@@ -1382,8 +1528,13 @@ class SkydiveSessionBridge:
                     "h": sr[3],
                     "enabled": bool(el.get("enabled", True)),
                 }
-                if isinstance(el.get("value"), str) and el["value"]:
-                    entry["value"] = el["value"][:160]
+                for opt_key, max_len in (("value", 160), ("help", 160), ("id", 120), ("dialog", 200), ("ancestor", 120)):
+                    opt_val = el.get(opt_key)
+                    if isinstance(opt_val, str) and opt_val.strip():
+                        entry[opt_key] = opt_val.strip()[:max_len]
+                layer_val = el.get("layer")
+                if isinstance(layer_val, str) and layer_val in ("menu", "popover", "sheet", "dialog"):
+                    entry["layer"] = layer_val
                 scaled_elements.append(entry)
         else:
             # Fast Win32 foreground window bounding rect fallback if FreediveUia.exe is not built yet
@@ -1522,6 +1673,13 @@ class SkydiveSessionBridge:
         return None
 
     async def handle_commands(self, cmds: list[dict[str, Any]]) -> None:
+        self.active_cmd_ids = [str(c.get("cmd_id", "")) for c in cmds if isinstance(c, dict) and c.get("cmd_id")]
+        try:
+            await self._execute_commands_batch(cmds)
+        finally:
+            self.active_cmd_ids = []
+
+    async def _execute_commands_batch(self, cmds: list[dict[str, Any]]) -> None:
         results: list[dict[str, Any]] = []
         frame: Frame | None = self.ring.newest()
         for item in cmds:
@@ -1668,34 +1826,51 @@ class SkydiveSessionBridge:
                 if self.brain_proc is not None and self.brain_proc.poll() is not None:
                     log_err(f"Patched brain exited with code {self.brain_proc.returncode}; restarting")
                     self.brain_proc = None
-                self.brain_proc = self.brain_proc or start_bundled_brain(self.port)
+                    self.owner_token = None
+                if self.brain_proc is None:
+                    proc, actual_port, token = start_bundled_brain(self.preferred_port)
+                    self.brain_proc = proc
+                    self.port = actual_port
+                    self.ws_url = f"ws://127.0.0.1:{self.port}/v1/session"
+                    self.owner_token = token
                 await self.uia.ensure_started()
 
                 displays_payload = [
                     {
                         "id": int(d.display_id),
-                        "x": int(d.x),
-                        "y": int(d.y),
-                        "width": int(d.width_pt),
-                        "height": int(d.height_pt),
+                        "width_pt": int(d.width_pt),
+                        "height_pt": int(d.height_pt),
                         "scale": float(d.scale),
+                        "origin": [int(d.x), int(d.y)],
                     }
                     for d in list_displays()
                 ]
                 if not displays_payload:
-                    displays_payload = [{"id": 1, "x": 0, "y": 0, "width": 1920, "height": 1080, "scale": 1.0}]
+                    displays_payload = [
+                        {"id": 1, "width_pt": 1920, "height_pt": 1080, "scale": 1.0, "origin": [0, 0]}
+                    ]
 
                 async with ws_connect(self.ws_url, max_size=16 << 20, proxy=None) as ws:
                     self.ws = ws
                     self.last_cmd_id = ""
+                    owner_fields: dict[str, Any] = {}
+                    owner_nonce = ""
+                    if self.owner_token:
+                        owner_nonce = secrets.token_hex(24)
+                        owner_fields = {
+                            "owner_nonce": owner_nonce,
+                            "owner_proof": compute_owner_proof(self.owner_token, OWNER_APP_ROLE, owner_nonce),
+                        }
                     await self.send_ws(
                         "session.create",
+                        client="Freedive.PRISM/0.3.0",
                         platform="windows",
                         mode=self.mode,
                         modes=list(VALID_MODES),
                         drive_consent=True,
-                        capabilities=["draw", "draw.visible", "ax.query"],
+                        capabilities=["draw", "draw.visible", "ax.query", "routines", "live", "voice.out"],
                         displays=displays_payload,
+                        **owner_fields,
                     )
                     pump_task = asyncio.create_task(self.frame_pump())
                     state_task = asyncio.create_task(self.state_pump())
@@ -1707,15 +1882,29 @@ class SkydiveSessionBridge:
                             kind = ev.get("type", "")
                             d = ev.get("data") or {}
                             if kind == "session.created":
+                                if self.owner_token and owner_nonce:
+                                    expected_proof = compute_owner_proof(
+                                        self.owner_token, OWNER_BRAIN_ROLE, owner_nonce
+                                    )
+                                    got_proof = str(d.get("owner_proof") or "")
+                                    if not hmac.compare_digest(got_proof, expected_proof):
+                                        raise RuntimeError("brain owner_proof mismatch on session.created")
+                                if self.saved_routines and d.get("routines") is True:
+                                    await self.send_ws("routines.set", routines=self.saved_routines)
                                 emit_ui(
                                     "connected",
                                     session=d.get("session"),
+                                    brain=d.get("brain"),
                                     provider=d.get("provider"),
                                     decider=d.get("decider"),
+                                    stt=d.get("stt"),
+                                    routines=bool(d.get("routines")),
+                                    voice_local=bool(d.get("voice_local")),
+                                    port=self.port,
                                     mode=self.mode,
                                 )
                             elif kind == "computer.label.updated":
-                                emit_ui("label", label=d.get("label", "Listening"))
+                                emit_ui("label", label=d.get("label", "Listening"), detail=d.get("detail", ""))
                             elif kind == "task.updated":
                                 emit_ui(
                                     "task",
@@ -1723,11 +1912,50 @@ class SkydiveSessionBridge:
                                     title=d.get("title", ""),
                                     state=d.get("state", ""),
                                     notes=d.get("notes") or [],
+                                    origin=d.get("origin", "user"),
+                                    **({"routine": d["routine"]} if isinstance(d.get("routine"), dict) else {}),
                                 )
+                            elif kind == "computer.safety.started":
+                                tgt = d.get("target")
+                                frame_now = self.ring.newest()
+                                if isinstance(tgt, dict) and "x" in tgt and "y" in tgt and frame_now is not None:
+                                    gx, gy = Mapping.for_frame(frame_now).to_global(float(tgt["x"]), float(tgt["y"]))
+                                    emit_ui("fly", x=gx, y=gy, ripple=False, hold_s=0.45, summary="Safety check...")
+                            elif kind == "computer.safety.finished":
+                                if d.get("withdrawn") is True:
+                                    cx, cy = cursor_position()
+                                    emit_ui("fly", x=cx + 24.0, y=cy + 20.0, ripple=False, hold_s=0.2, summary="")
                             elif kind == "say":
                                 emit_ui("say", text=d.get("text", ""))
                             elif kind == "error":
-                                emit_ui("error", code=d.get("code", ""), message=d.get("message", "Task failed"))
+                                emit_ui(
+                                    "error",
+                                    code=d.get("code", ""),
+                                    message=d.get("message", "Task failed"),
+                                    speech_fallback=bool(d.get("speech_fallback")),
+                                )
+                            elif kind == "live.state":
+                                emit_ui(
+                                    "live_state",
+                                    on=bool(d.get("on")),
+                                    provider=d.get("provider"),
+                                    fps=d.get("fps"),
+                                    error=d.get("error", ""),
+                                )
+                            elif kind == "live.transcript":
+                                emit_ui(
+                                    "live_transcript",
+                                    role=d.get("role", "agent"),
+                                    text=d.get("text", ""),
+                                    final=bool(d.get("final")),
+                                )
+                            elif kind == "live.activity":
+                                emit_ui(
+                                    "live_activity",
+                                    who=d.get("who", "agent"),
+                                    active=bool(d.get("active")),
+                                    interrupted=bool(d.get("interrupted")),
+                                )
                             elif kind == "ink.draw":
                                 frame = self.ring.newest()
                                 params = dict(d.get("params") or {})
@@ -1797,7 +2025,43 @@ class SkydiveSessionBridge:
                     if text and self.ws is not None:
                         cx, cy = cursor_position()
                         self.last_tip = (cx + 24.0, cy + 20.0)
-                        await self.send_ws("input.text.append", text=text, pointer={"x": cx, "y": cy})
+                        extra_ask: dict[str, Any] = {}
+                        if cmd.get("routine_only") is True:
+                            extra_ask["routine_only"] = True
+                        elif cmd.get("replay") is True:
+                            extra_ask["replay"] = True
+                        elif cmd.get("spoken") is True:
+                            extra_ask["spoken"] = True
+                        else:
+                            extra_ask["pointer"] = {"x": cx, "y": cy}
+                        await self.send_ws("input.text.append", text=text, **extra_ask)
+                elif op == "routines_set":
+                    routines_list = cmd.get("routines")
+                    if isinstance(routines_list, list):
+                        self.saved_routines = routines_list
+                        if self.ws is not None:
+                            await self.send_ws("routines.set", routines=routines_list)
+                elif op == "run_routine":
+                    rname = str(cmd.get("name", "")).strip()
+                    if rname and self.ws is not None:
+                        await self.send_ws("input.text.append", text=rname, routine_only=True)
+                elif op == "live_start":
+                    if self.ws is not None:
+                        prov = cmd.get("provider")
+                        payload_live: dict[str, Any] = {"speak": bool(cmd.get("speak", False))}
+                        if isinstance(prov, str) and prov.strip():
+                            payload_live["provider"] = prov.strip()
+                        await self.send_ws("live.start", **payload_live)
+                elif op == "live_stop":
+                    if self.ws is not None:
+                        await self.send_ws("live.stop")
+                elif op == "memory_set":
+                    if self.ws is not None:
+                        await self.send_ws("memory.set", text=str(cmd.get("text", ""))[:2000])
+                elif op == "answer_insert":
+                    ins_txt = str(cmd.get("text", "")).strip()
+                    if ins_txt and self.ws is not None:
+                        await self.send_ws("answer.insert", text=ins_txt[:2000])
                 elif op == "set_mode":
                     new_mode = str(cmd.get("mode", "dry-run")).strip().lower()
                     if new_mode not in VALID_MODES:

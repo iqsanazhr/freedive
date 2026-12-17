@@ -1,6 +1,10 @@
-"""User-space Windows 11 runtime patches for Freefall (v0.2.x).
+"""User-space Windows 11 runtime patches for Freefall (v0.2.x & v0.3.x).
 
 `C:\\Program Files\\Freefall` is read-only under Windows Program Files ACLs.
+When an upstream checkout exists at `D:\\freefall\\src` (or `FREEFALL_UPSTREAM_SRC`),
+`ensure_upstream_freefall_on_path()` prepends it to `sys.path` so Freedive runs
+Freefall v0.3.0+ directly in user-space with automatic fallback to Program Files.
+
 This module applies idempotent in-memory patches before `freefall` serves
 sessions or exposes MCP tools:
 
@@ -22,9 +26,38 @@ import ctypes
 from ctypes import wintypes
 from io import BytesIO
 import math
+import os
+from pathlib import Path
 import sys
 import time
 from typing import Any
+
+
+def ensure_upstream_freefall_on_path() -> str | None:
+    """Prepend `D:\\freefall\\src` (or `FREEFALL_UPSTREAM_SRC`) if available."""
+    candidates: list[Path] = []
+    env_src = os.environ.get("FREEFALL_UPSTREAM_SRC", "").strip()
+    if env_src:
+        candidates.append(Path(env_src))
+    candidates.append(Path(r"D:\freefall\src"))
+
+    for cand in candidates:
+        try:
+            init_py = cand / "freefall" / "__init__.py"
+            if init_py.is_file():
+                resolved = str(cand.resolve())
+                if resolved not in sys.path:
+                    sys.path.insert(0, resolved)
+                elif sys.path[0] != resolved:
+                    sys.path.remove(resolved)
+                    sys.path.insert(0, resolved)
+                return resolved
+        except OSError:
+            continue
+    return None
+
+
+UPSTREAM_FREEFALL_SRC = ensure_upstream_freefall_on_path()
 
 from PIL import Image
 
@@ -526,19 +559,27 @@ def _patched_brain_hit(self: Any, x: int, y: int) -> dict[str, Any] | None:
 
 
 def _patched_windows_backend_post(self: Any, e: Any) -> None:
-    """Pace UTF-16 `VK_PACKET` per character and modifier transitions for WinUI3 XAML."""
+    """Delegate to Freefall v0.3.0's native 15ms/VK_TAB pacing when available, keeping WinUI3 modifier settling."""
     import freefall.act.windows as _win_act
 
     if e.kind == "unicode":
-        text = e.text or ""
+        # Freefall v0.3.0+ implements native 15ms per-character SendInput pacing (TYPE_GAP_S = 0.015),
+        # explicit VK_RETURN / VK_TAB dispatch, and surrogate-pair grouping.
+        if hasattr(_win_act, "TYPE_GAP_S"):
+            _ORIG_WINDOWS_POST(self, e)
+            return
+
+        text = (e.text or "").replace("\r\n", "\n")
         if not text:
             return
-        for ch in text:
-            if ch == "\r":
-                continue
-            if ch == "\n":
+        for n, ch in enumerate(text):
+            if n:
+                time.sleep(0.015)
+            if ch in ("\n", "\r"):
                 self._dispatch(self._vk_inputs(0x0D, up=False) + self._vk_inputs(0x0D, up=True))
-                time.sleep(0.004)
+                continue
+            if ch == "\t":
+                self._dispatch(self._vk_inputs(0x09, up=False) + self._vk_inputs(0x09, up=True))
                 continue
             units = ch.encode("utf-16-le")
             char_inputs = []
@@ -552,7 +593,7 @@ def _patched_windows_backend_post(self: Any, e: Any) -> None:
                     )
                 )
             self._dispatch(char_inputs)
-            time.sleep(0.004)
+        time.sleep(0.004)
         return
 
     _ORIG_WINDOWS_POST(self, e)

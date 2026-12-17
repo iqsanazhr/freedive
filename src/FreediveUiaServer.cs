@@ -875,10 +875,157 @@ namespace Freedive
             return fallback != IntPtr.Zero ? fallback : fg;
         }
 
+        private static string ResolveWindowProcessBaseName(IntPtr hwnd, ref uint pid)
+        {
+            if (hwnd == IntPtr.Zero) return "";
+            if (pid == 0) GetWindowThreadProcessId(hwnd, out pid);
+            string proc = GetProcessBaseName(pid);
+            if (!string.Equals(proc, "ApplicationFrameHost", StringComparison.OrdinalIgnoreCase))
+                return proc;
+
+            // Resolve hosted UWP / Store app process inside ApplicationFrameHost
+            uint hostedPid = 0;
+            string hostedName = "";
+            uint hostPid = pid;
+            EnumChildWindows(hwnd, delegate(IntPtr child, IntPtr lParam)
+            {
+                uint cpid;
+                GetWindowThreadProcessId(child, out cpid);
+                if (cpid != 0 && cpid != hostPid && !IsFreedivePid(cpid))
+                {
+                    string cname = GetProcessBaseName(cpid);
+                    if (!string.IsNullOrEmpty(cname) &&
+                        !string.Equals(cname, "ApplicationFrameHost", StringComparison.OrdinalIgnoreCase))
+                    {
+                        hostedPid = cpid;
+                        hostedName = cname;
+                        return false;
+                    }
+                }
+                return true;
+            }, IntPtr.Zero);
+
+            if (hostedPid != 0 && !string.IsNullOrEmpty(hostedName))
+            {
+                pid = hostedPid;
+                return hostedName;
+            }
+            return proc;
+        }
+
+        private static readonly AutomationProperty OptionalIsDialogProperty = LookupOptionalProperty(30174);
+
+        private static AutomationProperty LookupOptionalProperty(int propId)
+        {
+            try
+            {
+                return AutomationProperty.LookupById(propId);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static bool IsDialogElement(AutomationElement el, ControlType ct, string className)
+        {
+            if (!string.IsNullOrEmpty(className) && string.Equals(className, "#32770", StringComparison.Ordinal))
+                return true;
+            if (el == null) return false;
+            if (OptionalIsDialogProperty != null)
+            {
+                try
+                {
+                    object val = el.GetCurrentPropertyValue(OptionalIsDialogProperty, true);
+                    if (val is bool && (bool)val) return true;
+                }
+                catch { }
+            }
+            if (ct == ControlType.Window)
+            {
+                try
+                {
+                    object wpObj;
+                    if (el.TryGetCurrentPattern(WindowPattern.Pattern, out wpObj) && wpObj != null)
+                    {
+                        if (((WindowPattern)wpObj).Current.IsModal)
+                            return true;
+                    }
+                }
+                catch { }
+            }
+            return false;
+        }
+
+        private static string DetectContainerLayer(AutomationElement el, ControlType ct, string className)
+        {
+            if (ct == ControlType.Menu || ct == ControlType.MenuBar || string.Equals(className, "#32768", StringComparison.Ordinal))
+                return "menu";
+            if (ct == ControlType.ToolTip ||
+                (!string.IsNullOrEmpty(className) &&
+                 (className.IndexOf("Popup", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                  className.IndexOf("Flyout", StringComparison.OrdinalIgnoreCase) >= 0)))
+                return "popover";
+            if (IsDialogElement(el, ct, className))
+                return "dialog";
+            return "";
+        }
+
+        private static string ReadDialogContextForElement(AutomationElement el, string fallbackWinTitle)
+        {
+            if (el == null) return fallbackWinTitle ?? "";
+            try
+            {
+                TreeWalker walker = TreeWalker.ControlViewWalker;
+                AutomationElement cur = el;
+                for (int hop = 0; hop < 6 && cur != null; hop++)
+                {
+                    if (Automation.Compare(cur, AutomationElement.RootElement)) break;
+                    ControlType ct = null;
+                    string cls = "";
+                    try { ct = cur.Current.ControlType; } catch { }
+                    try { cls = cur.Current.ClassName ?? ""; } catch { }
+                    if (IsDialogElement(cur, ct, cls))
+                    {
+                        string dlgTitle = "";
+                        try { dlgTitle = (cur.Current.Name ?? "").Trim(); } catch { }
+                        var sb = new StringBuilder();
+                        if (!string.IsNullOrEmpty(dlgTitle)) sb.Append(dlgTitle);
+                        try
+                        {
+                            AutomationElementCollection texts = cur.FindAll(
+                                TreeScope.Children,
+                                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text));
+                            if (texts != null)
+                            {
+                                for (int i = 0; i < texts.Count && i < 3; i++)
+                                {
+                                    string t = (texts[i].Current.Name ?? "").Trim();
+                                    if (!string.IsNullOrEmpty(t) && !string.Equals(t, dlgTitle, StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        if (sb.Length > 0) sb.Append(" — ");
+                                        sb.Append(t);
+                                    }
+                                }
+                            }
+                        }
+                        catch { }
+                        string combined = sb.ToString().Trim();
+                        if (!string.IsNullOrEmpty(combined))
+                            return combined.Length > 200 ? combined.Substring(0, 200) : combined;
+                    }
+                    cur = walker.GetParent(cur);
+                }
+            }
+            catch { }
+            return fallbackWinTitle ?? "";
+        }
+
         private static string MapControlRole(ControlType ct)
         {
             if (ct == null) return "element";
-            if (ct == ControlType.Edit || ct == ControlType.Document) return "field";
+            if (ct == ControlType.Edit) return "field";
+            if (ct == ControlType.Document) return "document";
             if (ct == ControlType.ComboBox) return "combobox";
             if (ct == ControlType.Button || ct == ControlType.SplitButton) return "button";
             if (ct == ControlType.CheckBox) return "checkbox";
@@ -886,7 +1033,9 @@ namespace Freedive
             if (ct == ControlType.Hyperlink) return "link";
             if (ct == ControlType.MenuItem) return "menuitem";
             if (ct == ControlType.TabItem) return "tab";
-            if (ct == ControlType.ListItem) return "listitem";
+            if (ct == ControlType.ListItem || ct == ControlType.TreeItem) return "listitem";
+            if (ct == ControlType.DataItem) return "cell";
+            if (ct == ControlType.Slider || ct == ControlType.Spinner) return "slider";
             if (ct == ControlType.Text) return "text";
             if (ct == ControlType.Window) return "window";
 
@@ -952,7 +1101,7 @@ namespace Freedive
                 else
                 {
                     winTitle = GetWindowTitle(fg);
-                    procName = GetProcessBaseName(pid);
+                    procName = ResolveWindowProcessBaseName(fg, ref pid);
                 }
             }
 
@@ -983,6 +1132,7 @@ namespace Freedive
 
             // Query FocusedElement on a bounded helper so an unresponsive foreground window never stalls op="state"
             JsonObj axFocusResult = null;
+            List<object> focusedSecureRect = null;
             var focusDone = new ManualResetEvent(false);
             string capturedWinTitle = winTitle ?? "";
             string capturedAfterCmd = afterCmd ?? "";
@@ -997,12 +1147,23 @@ namespace Freedive
                         if (!IsFreedivePid(fPid))
                         {
                             ControlType ct = focused.Current.ControlType;
+                            bool isPwd = false;
+                            try { isPwd = focused.Current.IsPassword; } catch { }
+                            if (isPwd)
+                            {
+                                int sx, sy, swRect, shRect;
+                                if (TryUnpackRect(focused.Current.BoundingRectangle, out sx, out sy, out swRect, out shRect) && swRect > 1 && shRect > 1)
+                                {
+                                    focusedSecureRect = new List<object>(1) { new List<object>(4) { sx, sy, swRect, shRect } };
+                                }
+                            }
                             string role = MapControlRole(ct);
-                            string name = focused.Current.Name ?? "";
+                            string name = isPwd ? "Password" : (focused.Current.Name ?? "");
+                            string ctx = ReadDialogContextForElement(focused, capturedWinTitle);
                             axFocusResult = new JsonObj()
                                 .Add("role", role)
                                 .Add("title", name)
-                                .Add("context", capturedWinTitle)
+                                .Add("context", ctx)
                                 .Add("after_cmd", capturedAfterCmd);
                         }
                     }
@@ -1014,9 +1175,12 @@ namespace Freedive
                 }
             });
 
-            if (focusDone.WaitOne(250) && axFocusResult != null)
+            if (focusDone.WaitOne(250))
             {
-                res.Add("ax_focus", axFocusResult);
+                if (axFocusResult != null)
+                    res.Add("ax_focus", axFocusResult);
+                if (focusedSecureRect != null)
+                    res.Add("secure_rects", focusedSecureRect);
             }
 
             return res;
@@ -1085,12 +1249,14 @@ namespace Freedive
                     string title = "";
                     string desc = "";
                     string val = "";
+                    bool isPwd = false;
                     int rx = 0, ry = 0, rw = 0, rh = 0;
 
+                    try { isPwd = cur.Current.IsPassword; } catch { }
                     try { role = MapControlRole(cur.Current.ControlType); } catch { }
-                    try { title = cur.Current.Name ?? ""; } catch { }
-                    try { desc = cur.Current.HelpText ?? ""; } catch { }
-                    val = ReadElementValueSafe(cur);
+                    try { title = isPwd ? "Password" : (cur.Current.Name ?? ""); } catch { }
+                    try { desc = isPwd ? "" : (cur.Current.HelpText ?? ""); } catch { }
+                    val = isPwd ? "" : ReadElementValueSafe(cur);
                     try { TryUnpackRect(cur.Current.BoundingRectangle, out rx, out ry, out rw, out rh); } catch { }
 
                     var node = new JsonObj()
@@ -1161,18 +1327,26 @@ namespace Freedive
         {
             public AutomationElement Element;
             public int Depth;
+            public string Layer;
+            public string DialogText;
+            public string AncestorName;
         }
 
         private static JsonObj HandleAxQuery(string id)
         {
             Stopwatch sw = Stopwatch.StartNew();
             var windowsList = new List<object>();
-            var elementsList = new List<object>();
+            var layerElementsList = new List<object>();
+            var normalElementsList = new List<object>();
+            var secureRectsList = new List<object>();
 
             IntPtr fg = GetRealForegroundWindow();
             if (fg == IntPtr.Zero || !IsWindow(fg) || IsFreediveWindow(fg))
             {
-                return MakeOk(id).Add("windows", windowsList).Add("elements", elementsList);
+                return MakeOk(id)
+                    .Add("windows", windowsList)
+                    .Add("elements", normalElementsList)
+                    .Add("secure_rects", secureRectsList);
             }
 
             RECT wr;
@@ -1190,7 +1364,7 @@ namespace Freedive
             const int MaxActionable = 80;
             const int MaxVisited = 420;
             const int MaxDepth = 8;
-            const long TimeBudgetMs = 65;
+            const long TimeBudgetMs = 75;
 
             try
             {
@@ -1200,6 +1374,10 @@ namespace Freedive
                 cacheReq.Add(AutomationElement.BoundingRectangleProperty);
                 cacheReq.Add(AutomationElement.IsEnabledProperty);
                 cacheReq.Add(AutomationElement.IsOffscreenProperty);
+                cacheReq.Add(AutomationElement.IsPasswordProperty);
+                cacheReq.Add(AutomationElement.AutomationIdProperty);
+                cacheReq.Add(AutomationElement.HelpTextProperty);
+                cacheReq.Add(AutomationElement.ClassNameProperty);
                 cacheReq.TreeFilter = Automation.ControlViewCondition;
                 cacheReq.TreeScope = TreeScope.Element;
 
@@ -1208,15 +1386,23 @@ namespace Freedive
                     AutomationElement rootEl = AutomationElement.FromHandle(fg);
                     if (rootEl != null)
                     {
+                        string rootCls = GetWindowClass(fg);
+                        string rootTitle = GetWindowTitle(fg);
+                        string rootLayer = DetectContainerLayer(rootEl, ControlType.Window, rootCls);
+                        string rootDialog = rootLayer == "dialog" ? rootTitle : "";
+
                         var queue = new Queue<BfsEntry>(128);
                         var rootEntry = new BfsEntry();
                         rootEntry.Element = rootEl;
                         rootEntry.Depth = 0;
+                        rootEntry.Layer = rootLayer;
+                        rootEntry.DialogText = rootDialog;
+                        rootEntry.AncestorName = "";
                         queue.Enqueue(rootEntry);
 
                         int visited = 0;
                         while (queue.Count > 0 &&
-                               elementsList.Count < MaxActionable &&
+                               (layerElementsList.Count + normalElementsList.Count) < MaxActionable &&
                                visited < MaxVisited &&
                                (visited == 0 || sw.ElapsedMilliseconds < TimeBudgetMs))
                         {
@@ -1234,7 +1420,7 @@ namespace Freedive
                             int count = kids.Count;
                             for (int i = 0; i < count; i++)
                             {
-                                if (elementsList.Count >= MaxActionable || visited >= MaxVisited)
+                                if ((layerElementsList.Count + normalElementsList.Count) >= MaxActionable || visited >= MaxVisited)
                                 {
                                     break;
                                 }
@@ -1245,8 +1431,12 @@ namespace Freedive
 
                                 ControlType ct = null;
                                 string name = "";
+                                string autoId = "";
+                                string helpTxt = "";
+                                string clsName = "";
                                 bool enabled = true;
                                 bool offscreen = false;
+                                bool isPwd = false;
                                 int ex = 0, ey = 0, ew = 0, eh = 0;
                                 bool hasRect = false;
 
@@ -1254,22 +1444,68 @@ namespace Freedive
                                 {
                                     ct = child.Cached.ControlType;
                                     name = child.Cached.Name ?? "";
+                                    autoId = child.Cached.AutomationId ?? "";
+                                    helpTxt = child.Cached.HelpText ?? "";
+                                    clsName = child.Cached.ClassName ?? "";
                                     enabled = child.Cached.IsEnabled;
                                     offscreen = child.Cached.IsOffscreen;
+                                    isPwd = child.Cached.IsPassword;
                                     hasRect = TryUnpackRect(child.Cached.BoundingRectangle, out ex, out ey, out ew, out eh);
                                 }
                                 catch { continue; }
 
+                                // Freefall v0.3.0 privacy rule: never list password fields or anything under them;
+                                // report their bounding rectangle separately so the frame pump blacks them out.
+                                if (isPwd)
+                                {
+                                    if (!offscreen && hasRect && ew > 1 && eh > 1)
+                                    {
+                                        secureRectsList.Add(new List<object>(4) { ex, ey, ew, eh });
+                                    }
+                                    continue;
+                                }
+
+                                string childLayer = cur.Layer;
+                                string childDialog = cur.DialogText;
+                                string detectedLayer = DetectContainerLayer(child, ct, clsName);
+                                if (!string.IsNullOrEmpty(detectedLayer))
+                                {
+                                    childLayer = detectedLayer;
+                                    if (detectedLayer == "dialog" && !string.IsNullOrEmpty(name))
+                                    {
+                                        childDialog = name;
+                                    }
+                                }
+
                                 if (!offscreen && hasRect && ew > 1 && eh > 1 && IsActionableControl(ct))
                                 {
-                                    elementsList.Add(new JsonObj()
+                                    var elObj = new JsonObj()
                                         .Add("role", MapControlRole(ct))
                                         .Add("title", name)
                                         .Add("x", ex)
                                         .Add("y", ey)
                                         .Add("w", ew)
                                         .Add("h", eh)
-                                        .Add("enabled", enabled));
+                                        .Add("enabled", enabled);
+
+                                    if (!string.IsNullOrEmpty(autoId)) elObj.Add("id", autoId);
+                                    if (!string.IsNullOrEmpty(helpTxt)) elObj.Add("help", helpTxt);
+                                    if (string.IsNullOrEmpty(name) && !string.IsNullOrEmpty(cur.AncestorName))
+                                        elObj.Add("ancestor", cur.AncestorName);
+                                    if (!string.IsNullOrEmpty(childLayer)) elObj.Add("layer", childLayer);
+                                    if (!string.IsNullOrEmpty(childDialog)) elObj.Add("dialog", childDialog);
+
+                                    if (ct == ControlType.Edit || ct == ControlType.ComboBox)
+                                    {
+                                        string plainVal = ReadElementValueSafe(child);
+                                        if (!string.IsNullOrEmpty(plainVal))
+                                            elObj.Add("value", plainVal.Length > 160 ? plainVal.Substring(0, 160) : plainVal);
+                                    }
+
+                                    if (!string.IsNullOrEmpty(childLayer))
+                                        layerElementsList.Add(elObj);
+                                    else
+                                        normalElementsList.Add(elObj);
                                 }
 
                                 // Expand container nodes (and menus/lists/tabs) within budget
@@ -1278,6 +1514,11 @@ namespace Freedive
                                     var next = new BfsEntry();
                                     next.Element = child;
                                     next.Depth = cur.Depth + 1;
+                                    next.Layer = childLayer;
+                                    next.DialogText = childDialog;
+                                    next.AncestorName = (!string.IsNullOrEmpty(name) && ct != ControlType.Window)
+                                        ? name
+                                        : cur.AncestorName;
                                     queue.Enqueue(next);
                                 }
                             }
@@ -1287,9 +1528,15 @@ namespace Freedive
             }
             catch { }
 
+            // Freefall v0.3.0: open menus, popovers, and dialogs are listed first!
+            var elementsList = new List<object>(layerElementsList.Count + normalElementsList.Count);
+            for (int i = 0; i < layerElementsList.Count; i++) elementsList.Add(layerElementsList[i]);
+            for (int i = 0; i < normalElementsList.Count; i++) elementsList.Add(normalElementsList[i]);
+
             return MakeOk(id)
                 .Add("windows", windowsList)
                 .Add("elements", elementsList)
+                .Add("secure_rects", secureRectsList)
                 .Add("elapsed_ms", (int)sw.ElapsedMilliseconds);
         }
 
@@ -1642,6 +1889,12 @@ namespace Freedive
 
             if (replace && targetEl != null && text.IndexOf('\n') < 0 && text.IndexOf('\r') < 0)
             {
+                bool targetIsPwd = false;
+                try { targetIsPwd = targetEl.Current.IsPassword; } catch { }
+                if (targetIsPwd)
+                {
+                    return MakeError(id, "off_target_element");
+                }
                 try
                 {
                     object vpObj;
@@ -1854,7 +2107,7 @@ namespace Freedive
 
                 uint pid;
                 GetWindowThreadProcessId(hWnd, out pid);
-                string proc = GetProcessBaseName(pid);
+                string proc = ResolveWindowProcessBaseName(hWnd, ref pid);
 
                 // Only match File Explorer Cabinet/Explore windows, never shell desktop/tray helpers
                 if (string.Equals(proc, "explorer", StringComparison.OrdinalIgnoreCase) &&
@@ -2217,6 +2470,41 @@ namespace Freedive
             return null;
         }
 
+        internal static string ValidateExplicitUriScheme(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return null;
+            int colon = text.IndexOf(':');
+            if (colon <= 1) return null; // drive letter like C:\ or no scheme
+            for (int i = 0; i < colon; i++)
+            {
+                char c = text[i];
+                bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                          (i > 0 && ((c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'));
+                if (!ok) return null;
+            }
+            string scheme = text.Substring(0, colon).ToLowerInvariant();
+            if (scheme == "ms-settings")
+            {
+                return string.Equals(text, "ms-settings:", StringComparison.OrdinalIgnoreCase) ? null : "open_scheme_refused";
+            }
+            if (scheme != "http" && scheme != "https" && scheme != "mailto")
+            {
+                return "open_scheme_refused";
+            }
+            for (int i = 0; i < text.Length; i++)
+            {
+                char c = text[i];
+                if (c <= 32 || c == '"' || c == '<' || c == '>' || c == '\\')
+                    return "open_invalid_url";
+            }
+            Uri parsedUri;
+            if (!Uri.TryCreate(text, UriKind.Absolute, out parsedUri))
+                return "open_invalid_url";
+            if ((scheme == "http" || scheme == "https") && string.IsNullOrEmpty(parsedUri.Host))
+                return "open_invalid_url";
+            return "VALID_URI";
+        }
+
         private static JsonObj HandleOpen(string id, Dictionary<string, object> req)
         {
             string text = GetString(req, "text", "");
@@ -2226,6 +2514,25 @@ namespace Freedive
             if (string.IsNullOrEmpty(text))
             {
                 return MakeError(id, "open_not_found");
+            }
+
+            // 0. Freefall v0.3.0 safe link guard (allow http, https, mailto; refuse unsafe schemes)
+            string uriStatus = ValidateExplicitUriScheme(text);
+            if (uriStatus != null)
+            {
+                if (uriStatus != "VALID_URI")
+                    return MakeError(id, uriStatus);
+                try
+                {
+                    var psiUri = new ProcessStartInfo(text);
+                    psiUri.UseShellExecute = true;
+                    Process.Start(psiUri);
+                    return MakeOk(id).Add("switched", false).Add("resolved", text);
+                }
+                catch
+                {
+                    return MakeError(id, "open_invalid_url");
+                }
             }
 
             // 1. Check folder aliases or existing directory/file path
@@ -2352,6 +2659,19 @@ namespace Freedive
             bool uiaOk = false;
             bool clipboardOk = false;
             bool resolverOk = false;
+            bool v03SecurityOk = false;
+
+            try
+            {
+                v03SecurityOk =
+                    MapControlRole(ControlType.Edit) == "field" &&
+                    MapControlRole(ControlType.Document) == "document" &&
+                    ValidateExplicitUriScheme("https://freefall.run/docs") == "VALID_URI" &&
+                    ValidateExplicitUriScheme("mailto:test@example.com") == "VALID_URI" &&
+                    ValidateExplicitUriScheme("javascript:alert(1)") == "open_scheme_refused" &&
+                    ValidateExplicitUriScheme("file:///C:/Windows/System32/cmd.exe") == "open_scheme_refused";
+            }
+            catch { }
 
             try
             {
@@ -2393,12 +2713,13 @@ namespace Freedive
 
             Console.WriteLine(string.Format(
                 CultureInfo.InvariantCulture,
-                "SELFTEST UIA={0} CLIPBOARD={1} RESOLVER={2}",
+                "SELFTEST UIA={0} CLIPBOARD={1} RESOLVER={2} V03_SECURITY={3}",
                 uiaOk,
                 clipboardOk,
-                resolverOk));
+                resolverOk,
+                v03SecurityOk));
 
-            return (uiaOk && clipboardOk && resolverOk) ? 0 : 1;
+            return (uiaOk && clipboardOk && resolverOk && v03SecurityOk) ? 0 : 1;
         }
 
         private static JsonObj DispatchMtaOp(string id, string op, Dictionary<string, object> req)

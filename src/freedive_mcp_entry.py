@@ -118,7 +118,19 @@ class FreediveMcpBridge(Bridge):
             writer.close()
 
     async def call(self, op: str, **args):
-        port = int(os.getenv("FREEFALL_PORT", "8765"))
+        env_port = os.getenv("FREEFALL_PORT", "").strip()
+        if env_port.isdigit():
+            port = int(env_port)
+        else:
+            active_file = Path.home() / ".freefall" / "freedive-active-port.txt"
+            port = 8765
+            try:
+                if active_file.is_file():
+                    cand = active_file.read_text(encoding="utf-8").strip()
+                    if cand.isdigit() and Path(socket_path(int(cand))).is_file():
+                        port = int(cand)
+            except OSError:
+                pass
         path = Path(socket_path(port))
 
         if sys.platform != "win32":
@@ -230,12 +242,15 @@ def build(bridge: Bridge | None = None, host: str = "127.0.0.1", port: int = 876
 
     @m.tool()
     async def freefall_task_status(id: int) -> dict:
-        """Look up one task by numeric ID, including notes and completion state."""
+        """Look up one task by the numeric task_id freefall_run_task returned, as `id`: its state,
+        notes and outcome ("needs_input" when it ended on a question for the user,
+        "completed", "stopped", or null while running). Treat the id as an opaque number."""
         return await bridge.call("task_status", id=id)
 
     @m.tool()
     async def freefall_tasks() -> list[dict]:
-        """List this session's active, queued, done and stopped tasks."""
+        """List this session's active, queued, done and stopped tasks, including `outcome`
+        ("needs_input", "completed", "stopped", or null while active/queued)."""
         return await bridge.call("tasks")
 
     @m.tool()

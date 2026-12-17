@@ -98,6 +98,10 @@
   let showAliceVoiceOrb = true;
   let lightTheme = true;
   let connected = false;
+  let connectedPort = 8765;
+  let connectedDecider = "local";
+  let liveVoiceActive = false;
+  let lastRoutineCandidate = null;
   let compactMode = false;
   let autoHideOnBlur = true;
   let followPointer = true;
@@ -250,21 +254,24 @@
   function renderSteps(fpsText) {
     const hz = fpsText || "120 Hz";
     if (!taskTitle) {
-      taskTitleEl.textContent = "Session Ready";
-      btnStopKeycap.textContent = "⎋ ×2";
-      btnStopKeycap.classList.remove("running");
+      taskTitleEl.textContent = liveVoiceActive ? "Live Duplex Ready" : "Session Ready";
+      btnStopKeycap.textContent = liveVoiceActive ? "Stop" : "⎋ ×2";
+      btnStopKeycap.classList.toggle("running", liveVoiceActive);
+      const deciderShort = String(connectedDecider || "local").split(":").pop();
+      const deciderLabel = deciderShort === "local" ? "Local safety decider ready" : `Safety gate (${escapeHtml(deciderShort)})`;
+      const deciderMetric = deciderShort === "local" ? "0 ms" : "v0.3";
       telemetryRows.innerHTML = `
         <div class="t-row">
           <span class="t-left"><span class="mark-ok">✓</span>&nbsp; 120Hz GPU DirectComposition</span>
           <span class="tnum" id="fpsBadge">${hz}</span>
         </div>
         <div class="t-row">
-          <span class="t-left"><span class="mark-ok">✓</span>&nbsp; Local safety decider ready</span>
-          <span class="tnum">0 ms</span>
+          <span class="t-left"><span class="mark-ok">✓</span>&nbsp; ${deciderLabel}</span>
+          <span class="tnum">${deciderMetric}</span>
         </div>
         <div class="t-row active-step">
-          <span class="t-left">${connected ? "✓" : "●"}&nbsp; ${connected ? "Session 127.0.0.1:8765 connected" : "Linking local session bridge..."}</span>
-          <span class="tnum">${connected ? "live" : "8765"}</span>
+          <span class="t-left">${connected ? "✓" : "●"}&nbsp; ${connected ? `Session 127.0.0.1:${connectedPort} connected` : "Linking local session bridge..."}</span>
+          <span class="tnum">${connected ? "v0.3" : String(connectedPort)}</span>
         </div>`;
       return;
     }
@@ -478,8 +485,19 @@
       switch (ev.ui) {
         case "connected":
           connected = true;
+          if (typeof ev.port === "number" && ev.port > 0) connectedPort = ev.port;
+          if (typeof ev.decider === "string" && ev.decider) connectedDecider = ev.decider;
           if (ev.mode) applyModeUI(ev.mode);
-          setStatusBadge("Ready", readyDot);
+          setStatusBadge(liveVoiceActive ? "Live" : "Ready", liveVoiceActive ? "#28CD41" : readyDot);
+          renderSteps();
+          break;
+        case "live_state":
+          liveVoiceActive = Boolean(ev.on);
+          if (liveVoiceActive) {
+            setStatusBadge("Live", "#28CD41");
+          } else if (taskState !== "active") {
+            setStatusBadge("Ready", readyDot);
+          }
           renderSteps();
           break;
         case "disconnected":
@@ -511,6 +529,9 @@
             lastStepAt = performance.now();
           }
           taskState = ev.state || taskState;
+          if (ev.routine && typeof ev.routine === "object") {
+            lastRoutineCandidate = ev.routine;
+          }
           if (ev.state === "done") {
             steps.forEach((s) => {
               if (!s.done) {

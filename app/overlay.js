@@ -208,6 +208,7 @@
   let overlayInteractive = false;
   let isPopoverOpen = false;
   let lastMantaSpeed = 0;
+  let topBleedDip = 0;
 
   function checkPillHitBox(cx, cy) {
     // While the popover menu is open, keep overlay 100% click-through so it can never steal focus or flicker cursor
@@ -416,7 +417,7 @@
         badge.className = "ink-badge prism-capsule";
         badge.textContent = String(label);
         badge.style.left = `${left + (w + 8) * 0.5}px`;
-        badge.style.top = `${Math.max(10, top - 34)}px`;
+        badge.style.top = `${Math.max(topBleedDip + 10, top - 34)}px`;
         inkDomLayer.appendChild(badge);
       }
       inks.push({ nodes: badge ? [box, badge] : [box], expire, keep: Boolean(args.keep), bottomY: top + h + 8, leftX: left, rightX: left + w + 8 });
@@ -497,6 +498,10 @@
       }
       if (typeof cfg.taskbarInsetDip === "number") {
         document.documentElement.style.setProperty("--taskbar-inset", `${Math.max(0, Math.round(cfg.taskbarInsetDip))}px`);
+      }
+      if (typeof cfg.topBleedDip === "number") {
+        topBleedDip = Math.max(0, Math.round(cfg.topBleedDip));
+        document.documentElement.style.setProperty("--top-bleed", `${topBleedDip}px`);
       }
       if (typeof cfg.popoverOpen === "boolean") {
         isPopoverOpen = cfg.popoverOpen;
@@ -920,7 +925,7 @@
       const sh = speechBubble.offsetHeight || 40;
       const flipLeft = bodyAnchorX + 34 + sw > window.innerWidth - 14;
       const bx = flipLeft ? bodyAnchorX - 30 - sw : bodyAnchorX + 32;
-      const by = Math.max(12, Math.min(window.innerHeight - sh - 58, bodyAnchorY - sh * 0.5));
+      const by = Math.max(topBleedDip + 12, Math.min(window.innerHeight - sh - 58, bodyAnchorY - sh * 0.5));
       speechBubble.style.left = `${bx.toFixed(1)}px`;
       speechBubble.style.top = `${by.toFixed(1)}px`;
 

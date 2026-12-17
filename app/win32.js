@@ -34,6 +34,7 @@ let GetClientRectFn = null;
 let ClientToScreenFn = null;
 let DwmSetWindowAttributeFn = null;
 let DwmGetWindowAttributeFn = null;
+let DwmExtendFrameIntoClientAreaFn = null;
 let RtlMoveMemoryReadFn = null;
 let RtlMoveMemoryWriteFn = null;
 let WndProcProto = null;
@@ -72,8 +73,14 @@ const SWP_NOZORDER = 0x0004;
 const SWP_NOACTIVATE = 0x0010;
 const SWP_FRAMECHANGED = 0x0020;
 
+const WM_ACTIVATE = 0x0006;
+const WM_SETTEXT = 0x000C;
+const WM_SHOWWINDOW = 0x0018;
+const WM_SETTINGCHANGE = 0x001A;
 const WM_MOUSEACTIVATE = 0x0021;
 const WM_STYLECHANGING = 0x007C;
+const WM_DISPLAYCHANGE = 0x007E;
+const WM_SETICON = 0x0080;
 const WM_NCDESTROY = 0x0082;
 const WM_NCCALCSIZE = 0x0083;
 const WM_NCPAINT = 0x0085;
@@ -81,6 +88,9 @@ const WM_NCACTIVATE = 0x0086;
 const WM_NCUAHDRAWCAPTION = 0x00AE;
 const WM_NCUAHDRAWFRAME = 0x00AF;
 const WM_SYSCOMMAND = 0x0112;
+const WM_DPICHANGED = 0x02E0;
+const WM_THEMECHANGED = 0x031A;
+const WM_DWMCOMPOSITIONCHANGED = 0x031E;
 
 const SC_KEYMENU = 0xF100;
 const SC_MINIMIZE = 0xF020;
@@ -163,6 +173,12 @@ function initWin32() {
       x: "int32_t",
       y: "int32_t",
     });
+    koffiMod.struct("FREEDIVE_MARGINS", {
+      cxLeftWidth: "int32_t",
+      cxRightWidth: "int32_t",
+      cyTopHeight: "int32_t",
+      cyBottomHeight: "int32_t",
+    });
 
     WndProcProto = koffiMod.proto(
       "intptr_t __stdcall FreediveWndProc(uint64_t hWnd, uint32_t uMsg, uintptr_t wParam, intptr_t lParam)"
@@ -189,6 +205,9 @@ function initWin32() {
     );
     DwmGetWindowAttributeFn = dwmapi.func(
       "int __stdcall DwmGetWindowAttribute(uint64_t hwnd, uint32_t dwAttribute, void *pvAttribute, uint32_t cbAttribute)"
+    );
+    DwmExtendFrameIntoClientAreaFn = dwmapi.func(
+      "int __stdcall DwmExtendFrameIntoClientArea(uint64_t hwnd, const FREEDIVE_MARGINS *pMarInset)"
     );
 
     RtlMoveMemoryReadFn = kernel32.func(
@@ -295,6 +314,14 @@ function ensureWndProcSubclass(hwnd, options) {
       case WM_MOUSEACTIVATE:
         if (state.noActivate) {
           return MA_NOACTIVATE;
+        }
+        break;
+
+      case WM_SETTEXT:
+      case WM_SETICON:
+        if (state.noActivate) {
+          // DefWindowProcW(WM_SETTEXT / WM_SETICON) invokes win32kfull!xxxRedrawTitle; overlay has no title.
+          return 1;
         }
         break;
 
@@ -489,11 +516,56 @@ function getWindowDiagnostics(browserWindow) {
   }
 }
 
+/**
+ * Pure Win32 click-through toggle that replaces Electron's BrowserWindow.setIgnoreMouseEvents().
+ * Electron's C++ NativeWindowViews::SetIgnoreMouseEvents() calls DwmExtendFrameIntoClientArea({-1})
+ * on every toggle, which re-arms the Windows 11 udwm.dll 45px white top caption bar!
+ */
+function setOverlayClickThrough(browserWindow, clickThrough = true) {
+  if (!initWin32()) return false;
+  const hwnd = readHwnd(browserWindow);
+  if (!hwnd) return false;
+  try {
+    ensureWndProcSubclass(hwnd, { noActivate: true });
+    const curStyle = readU32WindowLong(hwnd, GWL_STYLE);
+    const targetStyle = computePurePopupStyle(curStyle);
+    if (curStyle !== targetStyle) {
+      writeU32WindowLong(hwnd, GWL_STYLE, targetStyle);
+    }
+    const curEx = readU32WindowLong(hwnd, GWL_EXSTYLE);
+    const targetEx = computeOverlayExStyle(curEx, Boolean(clickThrough)) | WS_EX_LAYERED;
+    if ((curEx >>> 0) !== (targetEx >>> 0)) {
+      writeU32WindowLong(hwnd, GWL_EXSTYLE, targetEx >>> 0);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Pure Win32 layered alpha setter replacing BrowserWindow.setOpacity() during screenshot cloaking,
+ * so Chromium never strips WS_EX_LAYERED or resets DWM non-client margins when returning to alpha=255.
+ */
+function setOverlayAlpha(browserWindow, alphaByte) {
+  if (!initWin32()) return false;
+  const hwnd = readHwnd(browserWindow);
+  if (!hwnd) return false;
+  try {
+    const a = Math.max(0, Math.min(255, Math.round(Number(alphaByte) || 0)));
+    const curEx = readU32WindowLong(hwnd, GWL_EXSTYLE);
+    if ((curEx & WS_EX_LAYERED) === 0) {
+      writeU32WindowLong(hwnd, GWL_EXSTYLE, (curEx | WS_EX_LAYERED) >>> 0);
+    }
+    SetLayeredWindowAttributesFn(hwnd, 0, a, 0x2);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function syncOverlayClickThroughStyle(browserWindow, clickThrough = true) {
-  return installFramelessPopupShield(browserWindow, {
-    clickThrough: Boolean(clickThrough),
-    noActivate: true,
-  }).ok === true;
+  return setOverlayClickThrough(browserWindow, clickThrough);
 }
 
 /**
@@ -569,6 +641,8 @@ module.exports = {
   setExcludeFromCapture,
   disableDwmShadowBox,
   installFramelessPopupShield,
+  setOverlayClickThrough,
+  setOverlayAlpha,
   restoreParkedExternalWindow,
   getWindowDiagnostics,
   syncOverlayClickThroughStyle,
