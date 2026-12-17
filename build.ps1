@@ -78,20 +78,30 @@ if ($LASTEXITCODE -ne 0) {
 $vSize = (Get-Item $voiceOutExe).Length
 Write-Host "Build succeeded: $voiceOutExe ($vSize bytes)"
 
-$uiaOutExe = Join-Path $binDir "SpacediveUia.exe"
-$uiaSrc    = Join-Path $root "src\SpacediveUiaServer.cs"
+$uiaOutExe   = Join-Path $binDir "SpacediveUia.exe"
+$uiaSrc      = Join-Path $root "src\SpacediveUiaServer.cs"
+$osBridgeSrc = Join-Path $root "src\SpacediveOsBridge.cs"
 
-Write-Host "Compiling SpacediveUia.exe x64 (Native COM CUIAutomation8 + SetWinEventHook + All-Window IsPassword + Post-Action Escalation)..."
+Write-Host "Compiling SpacediveUia.exe x64 (Native COM CUIAutomation8 + SetWinEventHook + All-Window IsPassword + Post-Action Escalation + v0.5 OS Symbiosis Bridge)..."
 & $csc /nologo /target:exe /platform:x64 /optimize+ `
     "/out:$uiaOutExe" `
     /r:System.dll `
     /r:System.Core.dll `
+    /r:System.Data.dll `
     /r:System.Drawing.dll `
+    /r:System.Management.dll `
     /r:System.Windows.Forms.dll `
+    /r:System.Runtime.dll `
+    /r:System.Runtime.InteropServices.WindowsRuntime.dll `
     "/r:$wpfDir\UIAutomationClient.dll" `
     "/r:$wpfDir\UIAutomationTypes.dll" `
     "/r:$wpfDir\WindowsBase.dll" `
-    $uiaSrc
+    "/r:C:\Windows\System32\WinMetadata\Windows.Foundation.winmd" `
+    "/r:C:\Windows\System32\WinMetadata\Windows.Media.winmd" `
+    "/r:C:\Windows\System32\WinMetadata\Windows.Storage.winmd" `
+    "/r:C:\Windows\System32\WinMetadata\Windows.Devices.winmd" `
+    $uiaSrc `
+    $osBridgeSrc
 
 if ($LASTEXITCODE -ne 0) {
     throw "csc.exe failed for SpacediveUia.exe with exit code $LASTEXITCODE"

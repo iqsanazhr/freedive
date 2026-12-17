@@ -1,8 +1,8 @@
-"""Spacedive Windows 11 Session Bridge (v0.4.0).
+"""Spacedive Windows 11 Session Bridge (v0.5.0).
 
 Connects the native Windows Spacedive 120Hz overlay/popover UI to Spacedive's
 patched Python brain (`spacedive_serve.py` on ws://127.0.0.1:8765/v1/session)
-and native x64 UI Automation daemon (`SpacediveUia.exe`).
+and native x64 UI Automation & OS Symbiosis daemon (`SpacediveUia.exe`).
 
 Key SOTA Architecture:
   - Demand-Driven `0%` Idle CPU Capture via `wgc_capture.SpacediveSmartBackend`
@@ -47,7 +47,7 @@ import time
 from typing import Any
 import winreg
 
-from PIL import Image, ImageChops, ImageDraw
+from PIL import Image, ImageChops, ImageDraw, ImageFont
 
 SRC_DIR = Path(__file__).resolve().parent
 if str(SRC_DIR) not in sys.path:
@@ -67,10 +67,10 @@ except ImportError:
     _capture_window_jpeg = None
 
 try:
-    from freefall.open_links import instant_link as _ff_instant_link, link_error as _ff_link_error
+    from freefall.open_links import instant_link as _ff_instant_link
 except ImportError:
     _ff_instant_link = None
-    _ff_link_error = None
+_ff_link_error = spacedive_win_patch.patched_link_error
 
 from websockets.asyncio.client import connect as ws_connect
 
@@ -665,6 +665,22 @@ def _draw_overlaps_secure_rect(phys_args: dict[str, Any], secure_rects: list[tup
     elif all(k in phys_args for k in ("x", "y", "r")):
         x, y, r = float(phys_args["x"]), float(phys_args["y"]), float(phys_args["r"])
         boxes.append((x - r, y - r, x + r, y + r))
+    elif all(k in phys_args for k in ("x1", "y1", "x2", "y2")):
+        x1, y1, x2, y2 = (
+            float(phys_args["x1"]),
+            float(phys_args["y1"]),
+            float(phys_args["x2"]),
+            float(phys_args["y2"]),
+        )
+        boxes.append((min(x1, x2) - 4.0, min(y1, y2) - 4.0, max(x1, x2) + 4.0, max(y1, y2) + 4.0))
+    elif "pts" in phys_args and isinstance(phys_args["pts"], list):
+        for pt in phys_args["pts"]:
+            if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                px, py = float(pt[0]), float(pt[1])
+                boxes.append((px - 4.0, py - 4.0, px + 4.0, py + 4.0))
+            elif isinstance(pt, dict) and "x" in pt and "y" in pt:
+                px, py = float(pt["x"]), float(pt["y"])
+                boxes.append((px - 4.0, py - 4.0, px + 4.0, py + 4.0))
     elif "x" in phys_args and "y" in phys_args:
         x, y = float(phys_args["x"]), float(phys_args["y"])
         boxes.append((x - 8.0, y - 8.0, x + 8.0, y + 8.0))
@@ -1416,7 +1432,7 @@ def open_windows_app(name: str, *, activate_existing: bool = True) -> str | None
     ext_low = Path(expanded_str).suffix.lower()
     looks_like_path = ("\\" in target) or ("/" in target) or (len(expanded_str) >= 2 and expanded_str[1] == ":")
 
-    # 2. Validate explicit URI schemes (http, https, mailto, ms-settings)
+    # 2. Validate explicit URI schemes (allowlisted Windows 11 deep-links, http/https, mailto, ms-settings)
     if low in ("settings", "windows settings", "ms-settings:"):
         try:
             os.startfile("ms-settings:")  # type: ignore[attr-defined]
@@ -1424,13 +1440,25 @@ def open_windows_app(name: str, *, activate_existing: bool = True) -> str | None
         except OSError:
             return "open_not_found"
 
-    if "://" in target or low.startswith("mailto:"):
-        if _ff_link_error is not None:
-            scheme_err = _ff_link_error(target)
-            if scheme_err is not None:
-                return scheme_err
-        elif not low.startswith(("http://", "https://", "mailto:")):
-            return "open_scheme_refused"
+    colon_idx = target.find(":")
+    has_explicit_scheme = (
+        colon_idx >= 2
+        and target[0].isalpha()
+        and all(ch.isalnum() or ch in "+-." for ch in target[:colon_idx])
+    )
+    if has_explicit_scheme:
+        if low.startswith("bingmaps:"):
+            q_part = target.partition("?")[2]
+            rewritten = "https://www.bing.com/maps" + (f"?{q_part}" if q_part else "")
+            if _ff_link_error(rewritten) is None:
+                try:
+                    os.startfile(rewritten)  # type: ignore[attr-defined]
+                    return None
+                except OSError:
+                    return "open_invalid_url"
+        scheme_err = _ff_link_error(target)
+        if scheme_err is not None:
+            return "open_scheme_refused" if "refused" in scheme_err else "open_invalid_url"
         try:
             os.startfile(target)  # type: ignore[attr-defined]
             return None
@@ -1534,6 +1562,340 @@ def open_windows_app(name: str, *, activate_existing: bool = True) -> str | None
         return None
     except OSError:
         return "open_not_found"
+
+
+_TV_INTERVAL_RE = re.compile(r"^[1-9]\d{0,2}[mhdwMHDW]?$")
+_ORDER_INPUT_KEYWORDS_RE = re.compile(
+    r"\b(?:order|qty|quantity|amount|units|lots?|price|limit|stop|take\s*profit|stop\s*loss|chat|comment|message|search|cari|jumlah|harga)\b",
+    re.I,
+)
+_TEXT_FOCUS_ROLES: frozenset[str] = frozenset(
+    {
+        "field",
+        "edit",
+        "textfield",
+        "axtextfield",
+        "axtextarea",
+        "axsearchfield",
+        "combobox",
+        "axcombobox",
+        "document",
+    }
+)
+_RULER_FONT_CACHE: Any = None
+
+
+def _get_ruler_font() -> Any:
+    global _RULER_FONT_CACHE
+    if _RULER_FONT_CACHE is not None:
+        return _RULER_FONT_CACHE
+    for cand in (
+        r"C:\Windows\Fonts\consolab.ttf",
+        r"C:\Windows\Fonts\consola.ttf",
+        r"C:\Windows\Fonts\seguisb.ttf",
+        r"C:\Windows\Fonts\segoeui.ttf",
+    ):
+        if os.path.isfile(cand):
+            with suppress(Exception):
+                _RULER_FONT_CACHE = ImageFont.truetype(cand, 12)
+                return _RULER_FONT_CACHE
+    _RULER_FONT_CACHE = ImageFont.load_default()
+    return _RULER_FONT_CACHE
+
+
+def _stamp_chart_crop_ruler(
+    raw_b64: str,
+    *,
+    oy: int,
+    ch: int,
+    mapping: Mapping,
+) -> tuple[str, list[int]]:
+    """Stamp subtle crisp horizontal `Y=...` frame-coordinate ticks along the left edge of a 1:1 HiDPI chart strip."""
+    raw_bytes = base64.b64decode(raw_b64)
+    with Image.open(BytesIO(raw_bytes)) as src_im:
+        im = src_im.convert("RGB")
+    cw, actual_h = im.size
+    ch = actual_h
+    painter = ImageDraw.Draw(im)
+    font = _get_ruler_font()
+
+    shot_h = max(1, int(mapping.shot_h))
+    height_pt = max(1.0, float(mapping.height_pt))
+    origin_y = float(mapping.origin_y)
+
+    # Compute visible frame Y range covered by [oy, oy + ch]
+    y_top_frame = max(0, int(math.floor(((oy - origin_y) / height_pt) * shot_h)))
+    y_bot_frame = min(shot_h, int(math.ceil(((oy + ch - origin_y) / height_pt) * shot_h)))
+
+    # Subtle dark left spine (2px) so ticks pop against both light and dark TradingView themes
+    painter.rectangle([0, 0, 2, ch - 1], fill=(10, 15, 26))
+
+    start_y = (y_top_frame // 25) * 25
+    for fy in range(max(0, start_y), y_bot_frame + 1, 25):
+        gy = origin_y + (float(fy) / float(shot_h)) * height_pt
+        ly = int(round(gy - oy))
+        if ly < 2 or ly >= ch - 2:
+            continue
+        is_major = (fy % 50) == 0
+        if is_major:
+            tick_len = min(20, max(10, cw // 10))
+            painter.line([(0, ly - 1), (tick_len, ly - 1)], fill=(10, 15, 26), width=1)
+            painter.line([(0, ly + 1), (tick_len, ly + 1)], fill=(10, 15, 26), width=1)
+            painter.line([(0, ly), (tick_len, ly)], fill=(56, 189, 248), width=1)
+            lbl = f"Y={fy}"
+            tx = tick_len + 3
+            ty = max(1, min(ch - 15, ly - 7))
+            pill_w = min(cw - 2, tx + 6 * len(lbl) + 6)
+            if pill_w > tx + 12:
+                painter.rectangle([tx - 2, ty - 1, pill_w, ty + 13], fill=(10, 15, 26))
+                painter.text((tx, ty), lbl, fill=(248, 250, 252), font=font)
+        else:
+            minor_len = min(10, max(6, cw // 18))
+            painter.line([(0, ly - 1), (minor_len, ly - 1)], fill=(10, 15, 26), width=1)
+            painter.line([(0, ly), (minor_len, ly)], fill=(148, 163, 184), width=1)
+
+    buf = BytesIO()
+    im.save(buf, format="JPEG", quality=92, subsampling=0)
+    return base64.b64encode(buf.getvalue()).decode("ascii"), [y_top_frame, y_bot_frame]
+
+
+def _extract_capcut_text_preview(raw_content: Any) -> str:
+    if not isinstance(raw_content, str) or not raw_content.strip():
+        return ""
+    s = raw_content.strip()
+    if s.startswith("{"):
+        with suppress(Exception):
+            obj = json.loads(s)
+            if isinstance(obj, dict) and isinstance(obj.get("text"), str):
+                return spacedive_win_patch.sanitize_untrusted_uia_text(obj["text"], max_len=100)
+    return spacedive_win_patch.sanitize_untrusted_uia_text(s, max_len=100)
+
+
+_CAPCUT_DRAFTS_CACHE: dict[tuple[int, int, str, int], dict[str, Any]] = {}
+
+
+def _fast_clean_draft_str(val: Any, max_len: int = 80) -> str:
+    if not isinstance(val, str) or not val:
+        return ""
+    s = " ".join(val.replace("<<<", " ").replace(">>>", " ").split())
+    return "".join(ch for ch in s if ch.isprintable())[:max_len]
+
+
+def _inspect_capcut_drafts(target: str = "", limit: int = 15) -> dict[str, Any]:
+    """Read-only `<8ms` inspector for CapCut Desktop v9.5.0 `root_meta_info.json` + `draft_content.json`."""
+    t0 = time.perf_counter()
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    draft_root = Path(local_app) / "CapCut" / "User Data" / "Projects" / "com.lveditor.draft"
+    root_meta_file = draft_root / "root_meta_info.json"
+    try:
+        root_stat = root_meta_file.stat()
+    except OSError:
+        return {
+            "ok": True,
+            "domain": "canvas",
+            "action": "capcut_drafts",
+            "installed": False,
+            "draft_root": str(draft_root),
+            "drafts": [],
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+
+    try:
+        meta_obj = json.loads(root_meta_file.read_bytes())
+    except Exception as exc:
+        return {
+            "ok": False,
+            "domain": "canvas",
+            "action": "capcut_drafts",
+            "error": f"capcut_meta_read_error: {exc}",
+        }
+
+    all_store = [
+        item
+        for item in (meta_obj.get("all_draft_store") or [])
+        if isinstance(item, dict) and not item.get("tm_draft_removed")
+    ]
+    all_store.sort(key=lambda x: int(x.get("tm_draft_modified") or 0), reverse=True)
+    cap = max(1, min(50, int(limit or 15)))
+    q = (target or "").strip().lower()
+
+    chosen_meta: dict[str, Any] | None = None
+    if q:
+        chosen_meta = next(
+            (
+                e
+                for e in all_store
+                if str(e.get("draft_name") or "").strip().lower() == q
+                or str(e.get("draft_id") or "").strip().lower() == q
+            ),
+            None,
+        )
+        if chosen_meta is None:
+            chosen_meta = next(
+                (
+                    e
+                    for e in all_store
+                    if q in str(e.get("draft_name") or "").strip().lower()
+                    or q in str(e.get("draft_fold_path") or "").strip().lower()
+                ),
+                None,
+            )
+    elif all_store:
+        chosen_meta = all_store[0]
+
+    content_file: Path | None = None
+    content_mtime_ns = 0
+    fold_str = ""
+    if chosen_meta is not None:
+        fold_str = str(chosen_meta.get("draft_fold_path") or "")
+        raw_jf = str(chosen_meta.get("draft_json_file") or "").strip()
+        for cand_str in (
+            raw_jf,
+            os.path.join(fold_str, "draft_content.json") if fold_str else "",
+            os.path.join(fold_str, "draft_info.json") if fold_str else "",
+        ):
+            if not cand_str:
+                continue
+            try:
+                st_c = os.stat(cand_str)
+                content_file = Path(cand_str)
+                content_mtime_ns = int(st_c.st_mtime_ns)
+                break
+            except OSError:
+                continue
+
+    cache_key = (int(root_stat.st_mtime_ns), content_mtime_ns, q, cap)
+    cached = _CAPCUT_DRAFTS_CACHE.get(cache_key)
+    if cached is not None:
+        out_cached = dict(cached)
+        out_cached["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+        return out_cached
+
+    draft_list: list[dict[str, Any]] = []
+    for entry in all_store[:cap]:
+        dur_us = int(entry.get("tm_duration") or 0)
+        draft_list.append(
+            {
+                "draft_id": str(entry.get("draft_id") or ""),
+                "name": _fast_clean_draft_str(entry.get("draft_name") or "Untitled", max_len=80),
+                "duration_s": round(dur_us / 1_000_000.0, 3),
+                "modified_us": int(entry.get("tm_draft_modified") or 0),
+                "folder": str(entry.get("draft_fold_path") or ""),
+            }
+        )
+
+    active_detail: dict[str, Any] | None = None
+    if chosen_meta is not None:
+        active_detail = {
+            "draft_id": str(chosen_meta.get("draft_id") or ""),
+            "name": _fast_clean_draft_str(chosen_meta.get("draft_name") or "Untitled", max_len=80),
+            "folder": fold_str,
+            "content_file": str(content_file) if content_file else "",
+        }
+        if content_file is not None:
+            with suppress(Exception):
+                c_obj = json.loads(content_file.read_bytes())
+                canvas_cfg = c_obj.get("canvas_config") if isinstance(c_obj.get("canvas_config"), dict) else {}
+                dur_us_c = int(c_obj.get("duration") or chosen_meta.get("tm_duration") or 0)
+                tracks_raw = [tr for tr in (c_obj.get("tracks") or []) if isinstance(tr, dict)]
+                track_counts: dict[str, int] = {}
+                tracks_summary: list[dict[str, Any]] = []
+                total_segments = 0
+                for t_idx, tr in enumerate(tracks_raw[:24]):
+                    t_type = str(tr.get("type") or "unknown")
+                    segs = tr.get("segments") if isinstance(tr.get("segments"), list) else []
+                    track_counts[t_type] = track_counts.get(t_type, 0) + 1
+                    total_segments += len(segs)
+                    end_us = 0
+                    if segs:
+                        last_sg = segs[-1]
+                        if isinstance(last_sg, dict) and isinstance(last_sg.get("target_timerange"), dict):
+                            ttr = last_sg["target_timerange"]
+                            end_us = int(ttr.get("start", 0)) + int(ttr.get("duration", 0))
+                    tracks_summary.append(
+                        {
+                            "index": t_idx,
+                            "type": t_type,
+                            "segments": len(segs),
+                            "span_s": round(end_us / 1_000_000.0, 3),
+                        }
+                    )
+                mats = c_obj.get("materials") if isinstance(c_obj.get("materials"), dict) else {}
+                texts_list = mats.get("texts") if isinstance(mats.get("texts"), list) else []
+                texts_preview = [
+                    tp
+                    for tp in (_extract_capcut_text_preview(tx.get("content")) for tx in texts_list[:16] if isinstance(tx, dict))
+                    if tp
+                ][:12]
+                active_detail.update(
+                    {
+                        "resolution": [int(canvas_cfg.get("width") or 0), int(canvas_cfg.get("height") or 0)],
+                        "ratio": str(canvas_cfg.get("ratio") or ""),
+                        "fps": float(c_obj.get("fps") or 30.0),
+                        "duration_us": dur_us_c,
+                        "duration_s": round(dur_us_c / 1_000_000.0, 3),
+                        "track_counts": track_counts,
+                        "total_tracks": len(tracks_raw),
+                        "total_segments": total_segments,
+                        "tracks": tracks_summary,
+                        "materials_counts": {
+                            "videos": len(mats.get("videos") or []) if isinstance(mats.get("videos"), list) else 0,
+                            "audios": len(mats.get("audios") or []) if isinstance(mats.get("audios"), list) else 0,
+                            "texts": len(texts_list),
+                            "effects": len(mats.get("video_effects") or []) if isinstance(mats.get("video_effects"), list) else 0,
+                        },
+                        "texts_preview": texts_preview,
+                    }
+                )
+
+    result_payload = {
+        "ok": True,
+        "domain": "canvas",
+        "action": "capcut_drafts",
+        "installed": True,
+        "draft_root": str(draft_root),
+        "total_drafts": len(all_store),
+        "drafts": draft_list,
+        "active_draft": active_detail,
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+    }
+    if len(_CAPCUT_DRAFTS_CACHE) >= 8:
+        _CAPCUT_DRAFTS_CACHE.clear()
+    _CAPCUT_DRAFTS_CACHE[cache_key] = result_payload
+    return result_payload
+
+
+def _fallback_bg_stroke(hwnd_hint: int, pts: list[tuple[float, float]]) -> str | None:
+    """Non-cursor background `WM_LBUTTONDOWN` -> `WM_MOUSEMOVE` -> `WM_LBUTTONUP` stroke with guaranteed release."""
+    if not pts:
+        return None
+    u32, _ = _win32_apis()
+    sx0, sy0 = int(round(pts[0][0])), int(round(pts[0][1]))
+    hwnd = _deepest_hwnd_at(u32, sx0, sy0)
+    if not hwnd and hwnd_hint > 0 and u32.IsWindow(hwnd_hint):
+        hwnd = int(hwnd_hint)
+    if not hwnd:
+        return "no_target_app"
+    WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP = 0x0200, 0x0201, 0x0202
+    MK_LBUTTON = 0x0001
+    p0 = wintypes.POINT(sx0, sy0)
+    u32.ScreenToClient(hwnd, ctypes.byref(p0))
+    last_lp = _pack_lparam_xy(p0.x, p0.y)
+    u32.PostMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, last_lp)
+    try:
+        stride = max(1, len(pts) // 96)
+        for idx in range(1, len(pts), stride):
+            pt = wintypes.POINT(int(round(pts[idx][0])), int(round(pts[idx][1])))
+            u32.ScreenToClient(hwnd, ctypes.byref(pt))
+            last_lp = _pack_lparam_xy(pt.x, pt.y)
+            u32.PostMessageW(hwnd, WM_MOUSEMOVE, MK_LBUTTON, last_lp)
+        pe = wintypes.POINT(int(round(pts[-1][0])), int(round(pts[-1][1])))
+        u32.ScreenToClient(hwnd, ctypes.byref(pe))
+        last_lp = _pack_lparam_xy(pe.x, pe.y)
+        u32.PostMessageW(hwnd, WM_MOUSEMOVE, MK_LBUTTON, last_lp)
+    finally:
+        u32.PostMessageW(hwnd, WM_LBUTTONUP, 0, last_lp)
+    return None
 
 
 def _set_clipboard_png_fallback(png_b64: str) -> str | None:
@@ -3274,6 +3636,56 @@ class SpacediveSessionBridge:
                 results.append({"cmd_id": cmd_id, "ok": True, "at": self.clock.now()})
                 continue
 
+            # 1b. Live 120Hz `draw_path` & TradingView 2-Click `two_point` DSL verbs
+            if parsed.verb == "draw_path":
+                dp_res = await self._exec_canvas_draw_path(
+                    str(parsed.args.get("path") or ""),
+                    frame=frame,
+                    mode=self.mode,
+                    already_locked=True,
+                )
+                posted_at = self.clock.now()
+                dp_err = None if dp_res.get("ok") is True else str(dp_res.get("error") or "draw_path_failed")
+                if cmd_id:
+                    self.last_cmd_id = cmd_id
+                if dp_err is None and self.mode in ("drive", "background"):
+                    should_push_state = True
+                results.append(
+                    {
+                        "cmd_id": cmd_id,
+                        "ok": dp_err is None,
+                        **({"error": dp_err} if dp_err else {}),
+                        "at": posted_at,
+                    }
+                )
+                continue
+
+            if parsed.verb == "two_point":
+                tp_val = f"{parsed.args['x1']},{parsed.args['y1']},{parsed.args['x2']},{parsed.args['y2']}"
+                tp_tool = str(parsed.args.get("tool") or "")
+                tp_res = await self._exec_canvas_two_point(
+                    tp_val,
+                    target=tp_tool,
+                    frame=frame,
+                    mode=self.mode,
+                    already_locked=True,
+                )
+                posted_at = self.clock.now()
+                tp_err = None if tp_res.get("ok") is True else str(tp_res.get("error") or "two_point_failed")
+                if cmd_id:
+                    self.last_cmd_id = cmd_id
+                if tp_err is None and self.mode in ("drive", "background"):
+                    should_push_state = True
+                results.append(
+                    {
+                        "cmd_id": cmd_id,
+                        "ok": tp_err is None,
+                        **({"error": tp_err} if tp_err else {}),
+                        "at": posted_at,
+                    }
+                )
+                continue
+
             # 2. Resolve target coordinates in global physical screen space
             tgt = item.get("target")
             if not (isinstance(tgt, dict) and "x" in tgt and "y" in tgt) and isinstance(parsed.args, dict):
@@ -3404,6 +3816,928 @@ class SpacediveSessionBridge:
         if should_push_state:
             asyncio.create_task(self._push_client_state_now(target_xy=async_state_target))
 
+    # ------------- v0.5 Windows 11 OS Symbiosis, Office Synergy & 120Hz Canvas Engine
+    async def _ensure_recent_frame(self, max_age_s: float = 0.6) -> Frame | None:
+        self.wake_capture(12.0)
+        frame = self.ring.newest()
+        if (
+            self.capturer is not None
+            and (frame is None or (self.clock.now() - frame.t) > max_age_s)
+        ):
+            with suppress(Exception):
+                fresh = await asyncio.to_thread(self.capturer.capture_once)
+                if fresh is not None:
+                    frame = fresh
+                else:
+                    frame = self.ring.newest()
+                await self._send_frame_if_new(frame)
+        return frame
+
+    async def _is_text_or_order_input_focused(self) -> tuple[bool, str]:
+        """Return `(True, desc)` if current UIA/Win32 keyboard focus is inside a text, search, or order input."""
+        st = await self._query_live_state()
+        focus = st.get("ax_focus") if isinstance(st, dict) else None
+        if not isinstance(focus, dict):
+            return False, ""
+        role = str(focus.get("role") or "").strip().lower()
+        title = str(focus.get("title") or "").strip()
+        ctx = str(focus.get("context") or "").strip()
+        if role in _TEXT_FOCUS_ROLES or _ORDER_INPUT_KEYWORDS_RE.search(f"{title} {ctx}"):
+            return True, f"{role}:{title or ctx}"[:80]
+        return False, ""
+
+    def _send_physical_left_click_once(self, gx: float, gy: float, hold_s: float = 0.026) -> None:
+        """Click physical `(gx, gy)` with `OUR_TAG` and guaranteed `MOUSEEVENTF_LEFTUP` in `try/finally`."""
+        import freefall.act.windows as _win_act
+
+        down_sent = False
+        try:
+            self.live_backend._dispatch(
+                [
+                    *self.live_backend._move_inputs(gx, gy),
+                    _win_act._mouse_input(_win_act.MOUSEEVENTF_LEFTDOWN),
+                ]
+            )
+            down_sent = True
+            self.live_executor.held.button = "left"
+            self.live_executor.pointer = (gx, gy)
+            self._last_synthetic_xy = (gx, gy)
+            time.sleep(max(0.010, float(hold_s)))
+        finally:
+            if down_sent:
+                with suppress(OSError):
+                    self.live_backend._dispatch([_win_act._mouse_input(_win_act.MOUSEEVENTF_LEFTUP)])
+                self.live_executor.held.button = None
+                self.live_executor.pressed_at = None
+
+    async def _press_chord_live(self, combo_str: str, frame: Frame | None = None) -> str | None:
+        from freefall.act.keys import parse_combo
+
+        keys = parse_combo(combo_str)
+        if not keys:
+            return f"invalid_key_combo:{combo_str}"
+        f_eff = frame or self.ring.newest()
+        if f_eff is None:
+            f_eff = Frame(jpeg=b"", width=1920, height=1200, t=self.clock.now())
+        cmd = Command("press", {"keys": keys}, f"press {combo_str}", 0)
+        try:
+            res = await self.live_executor.execute(cmd, f_eff)
+            return res.error
+        except OSError:
+            return "uipi_elevated_window"
+
+    async def _exec_canvas_draw_path(
+        self,
+        raw_value: str,
+        *,
+        frame: Frame | None = None,
+        mode: str | None = None,
+        already_locked: bool = False,
+    ) -> dict[str, Any]:
+        """120Hz (`8.33ms`) Live Vector/Spline Cursor Drawing (`drive`) or non-destructive overlay preview (`guide`/`dry-run`)."""
+        eff_mode = str(mode or self.mode or "drive").strip().lower()
+        try:
+            frame_strokes = spacedive_win_patch.parse_canvas_strokes(raw_value)
+        except ValueError as exc:
+            return {"ok": False, "domain": "canvas", "action": "draw_path", "error": f"bad_draw_path: {exc}"}
+
+        f_eff = frame or await self._ensure_recent_frame()
+        if f_eff is None:
+            disp = self.capturer.display if self.capturer is not None else pick_display(self.cfg.display)
+            mapping = Mapping(1920, 1200, disp.x, disp.y, disp.width_pt, disp.height_pt, disp.display_id)
+        else:
+            mapping = Mapping.for_frame(f_eff)
+
+        phys_strokes: list[list[tuple[float, float]]] = [
+            [mapping.to_global(float(px), float(py)) for px, py in st]
+            for st in frame_strokes
+        ]
+        speed_px = 1320.0 / max(0.35, min(2.0, float(self.speed_scale)))
+        resampled = spacedive_win_patch.resample_strokes_120hz(
+            phys_strokes,
+            speed_px_per_s=speed_px,
+            hz=120.0,
+            max_total_samples=spacedive_win_patch.MAX_CANVAS_SAMPLES,
+        )
+        if not resampled:
+            return {"ok": False, "domain": "canvas", "action": "draw_path", "error": "empty_strokes"}
+
+        for st in resampled:
+            if _draw_overlaps_secure_rect({"pts": [[p[0], p[1]] for p in st]}, self.secure_rects):
+                return {"ok": False, "domain": "canvas", "action": "draw_path", "error": "draw_secure_field"}
+
+        total_samples = sum(len(st) for st in resampled)
+        first_pt = resampled[0][0]
+
+        # Non-destructive overlay `stroke` preview in `guide` or `dry-run` mode
+        if eff_mode in ("guide", "dry-run"):
+            emit_ui("fly", x=round(first_pt[0], 1), y=round(first_pt[1], 1), ripple=False, hold_s=2.6, summary="Preview vector path")
+            self.last_tip = (first_pt[0], first_pt[1])
+            for st in resampled:
+                stride = max(1, len(st) // 180)
+                preview_pts = [[round(st[i][0], 1), round(st[i][1], 1)] for i in range(0, len(st), stride)]
+                end_pt = [round(st[-1][0], 1), round(st[-1][1], 1)]
+                if preview_pts[-1] != end_pt:
+                    preview_pts.append(end_pt)
+                if len(preview_pts) == 1:
+                    preview_pts.append([round(end_pt[0] + 1.0, 1), round(end_pt[1] + 1.0, 1)])
+                emit_ui("draw", verb="stroke", args={"pts": preview_pts, "color": "#38BDF8"}, ttl_s=5.0)
+            return {
+                "ok": True,
+                "domain": "canvas",
+                "action": "draw_path",
+                "mode": eff_mode,
+                "preview": True,
+                "strokes": len(resampled),
+                "samples": total_samples,
+            }
+
+        if eff_mode == "background":
+            for st in resampled:
+                if self.killswitch.stopped:
+                    return {"ok": False, "domain": "canvas", "action": "draw_path", "error": "stopped by kill switch"}
+                bg_err = await asyncio.to_thread(_fallback_bg_stroke, self.bg_target_hwnd, st)
+                if bg_err is not None:
+                    return {"ok": False, "domain": "canvas", "action": "draw_path", "error": bg_err}
+            emit_ui("os_toast", icon="canvas", title="Canvas Path (Background)", detail=f"{len(resampled)} stroke(s) • {total_samples} pts")
+            return {
+                "ok": True,
+                "domain": "canvas",
+                "action": "draw_path",
+                "mode": "background",
+                "strokes": len(resampled),
+                "samples": total_samples,
+            }
+
+        # Live `drive` 120Hz (`8.33ms`) streaming with guaranteed `<8.5ms` `try/finally` `MOUSEEVENTF_LEFTUP`
+        if _is_foreground_high_il_or_secure_desktop():
+            self._apply_high_il_guard(True)
+            return {"ok": False, "domain": "canvas", "action": "draw_path", "error": "uipi_elevated_window"}
+
+        async def _run_drive_strokes() -> dict[str, Any]:
+            import freefall.act.windows as _win_act
+
+            dt_120hz = 1.0 / 120.0
+            completed_strokes = 0
+            streamed_samples = 0
+            for s_idx, st in enumerate(resampled):
+                if self.killswitch.stopped:
+                    return {"ok": False, "domain": "canvas", "action": "draw_path", "error": "stopped by kill switch", "strokes_done": completed_strokes}
+                sx0, sy0 = st[0]
+                x_cur, y_cur = _safe_cursor_position() or self.last_tip
+                dur = self._flight_dur(x_cur, y_cur, sx0, sy0)
+                emit_ui("fly", x=round(sx0, 1), y=round(sy0, 1), ripple=False, hold_s=0.65, summary=f"Stroke {s_idx + 1}/{len(resampled)}")
+                self.last_tip = (sx0, sy0)
+                glided = await self._glide_physical_cursor(sx0, sy0, dur)
+                if not glided:
+                    err_g = "uipi_elevated_window" if self._last_uipi_error else "stopped by kill switch"
+                    return {"ok": False, "domain": "canvas", "action": "draw_path", "error": err_g, "strokes_done": completed_strokes}
+
+                if not await self._interruptible_sleep(0.020):
+                    return {"ok": False, "domain": "canvas", "action": "draw_path", "error": "stopped by kill switch", "strokes_done": completed_strokes}
+
+                self._actively_driving_cursor = True
+                button_down = False
+                abort_err: str | None = None
+                try:
+                    if self.killswitch.stopped or self._check_uipi_cursor_takeover() is None:
+                        abort_err = "uipi_elevated_window" if self._last_uipi_error else "stopped by kill switch"
+                    else:
+                        self.live_backend._dispatch(
+                            [
+                                *self.live_backend._move_inputs(sx0, sy0),
+                                _win_act._mouse_input(_win_act.MOUSEEVENTF_LEFTDOWN),
+                            ]
+                        )
+                        button_down = True
+                        self.live_executor.held.button = "left"
+                        self.live_executor.pointer = (sx0, sy0)
+                        self._last_synthetic_xy = (sx0, sy0)
+                        streamed_samples += 1
+
+                        t_stroke0 = time.perf_counter()
+                        for p_idx in range(1, len(st)):
+                            if self.killswitch.stopped:
+                                abort_err = "stopped by kill switch"
+                                break
+                            if self._check_uipi_cursor_takeover() is None:
+                                abort_err = "uipi_elevated_window" if self._last_uipi_error else "stopped by mouse takeover"
+                                break
+                            target_t = t_stroke0 + p_idx * dt_120hz
+                            rem = target_t - time.perf_counter()
+                            if rem > 0:
+                                await asyncio.sleep(min(rem, dt_120hz))
+                                if self.killswitch.stopped:
+                                    abort_err = "stopped by kill switch"
+                                    break
+                                if self._check_uipi_cursor_takeover() is None:
+                                    abort_err = "uipi_elevated_window" if self._last_uipi_error else "stopped by mouse takeover"
+                                    break
+                            px, py = st[p_idx]
+                            self.live_backend._dispatch(self.live_backend._move_inputs(px, py))
+                            self.live_executor.pointer = (px, py)
+                            self._last_synthetic_xy = (px, py)
+                            self.last_tip = (px, py)
+                            streamed_samples += 1
+                            if p_idx == len(st) - 1 or (p_idx % 4) == 0:
+                                emit_ui("fly", x=round(px, 1), y=round(py, 1), ripple=False, hold_s=0.30, summary="Drawing 120Hz...")
+
+                        if abort_err is None:
+                            await asyncio.sleep(0.010)
+                except OSError:
+                    abort_err = "uipi_elevated_window"
+                finally:
+                    if button_down:
+                        with suppress(OSError):
+                            self.live_backend._dispatch([_win_act._mouse_input(_win_act.MOUSEEVENTF_LEFTUP)])
+                        self.live_executor.held.button = None
+                        self.live_executor.pressed_at = None
+                    self._actively_driving_cursor = False
+
+                if abort_err is not None:
+                    return {
+                        "ok": False,
+                        "domain": "canvas",
+                        "action": "draw_path",
+                        "error": abort_err,
+                        "strokes_done": completed_strokes,
+                        "samples_done": streamed_samples,
+                    }
+
+                completed_strokes += 1
+                if s_idx + 1 < len(resampled):
+                    if not await self._interruptible_sleep(0.018):
+                        return {
+                            "ok": False,
+                            "domain": "canvas",
+                            "action": "draw_path",
+                            "error": "stopped by kill switch",
+                            "strokes_done": completed_strokes,
+                        }
+
+            emit_ui(
+                "os_toast",
+                icon="canvas",
+                title="120Hz Vector Path",
+                detail=f"{completed_strokes} stroke(s) • {streamed_samples} samples",
+            )
+            return {
+                "ok": True,
+                "domain": "canvas",
+                "action": "draw_path",
+                "mode": "drive",
+                "strokes": completed_strokes,
+                "samples": streamed_samples,
+            }
+
+        if already_locked:
+            return await _run_drive_strokes()
+        async with self._cmd_lock:
+            return await _run_drive_strokes()
+
+    async def _exec_canvas_two_point(
+        self,
+        raw_value: str,
+        *,
+        target: str = "",
+        frame: Frame | None = None,
+        mode: str | None = None,
+        already_locked: bool = False,
+    ) -> dict[str, Any]:
+        """TradingView 2-Click CAD Tool Placement: `click (X1,Y1)` -> 120Hz hover glide (NO drag!) -> `45ms` settle -> `click (X2,Y2)`."""
+        eff_mode = str(mode or self.mode or "drive").strip().lower()
+        try:
+            x1, y1, x2, y2, inline_tool = spacedive_win_patch.parse_two_point_coords(raw_value)
+        except ValueError as exc:
+            return {"ok": False, "domain": "canvas", "action": "two_point", "error": f"bad_two_point: {exc}"}
+
+        tool_name = (target or inline_tool or "").strip().lower()
+        f_eff = frame or await self._ensure_recent_frame()
+        if f_eff is None:
+            disp = self.capturer.display if self.capturer is not None else pick_display(self.cfg.display)
+            mapping = Mapping(1920, 1200, disp.x, disp.y, disp.width_pt, disp.height_pt, disp.display_id)
+        else:
+            mapping = Mapping.for_frame(f_eff)
+
+        gx1, gy1 = mapping.to_global(float(x1), float(y1))
+        gx2, gy2 = mapping.to_global(float(x2), float(y2))
+        if _draw_overlaps_secure_rect({"x1": gx1, "y1": gy1, "x2": gx2, "y2": gy2}, self.secure_rects):
+            return {"ok": False, "domain": "canvas", "action": "two_point", "error": "draw_secure_field"}
+
+        if eff_mode in ("guide", "dry-run"):
+            emit_ui("fly", x=round(gx2, 1), y=round(gy2, 1), ripple=False, hold_s=2.4, summary="Preview 2-point CAD")
+            self.last_tip = (gx2, gy2)
+            if tool_name in ("", "rectangle", "rect", "box", "zone") and abs(gx2 - gx1) >= 8 and abs(gy2 - gy1) >= 8:
+                emit_ui(
+                    "draw",
+                    verb="highlight",
+                    args={
+                        "x": round(min(gx1, gx2), 1),
+                        "y": round(min(gy1, gy2), 1),
+                        "w": round(abs(gx2 - gx1), 1),
+                        "h": round(abs(gy2 - gy1), 1),
+                        "label": tool_name or "zone",
+                    },
+                    ttl_s=4.8,
+                )
+            else:
+                emit_ui(
+                    "draw",
+                    verb="arrow",
+                    args={"x1": round(gx1, 1), "y1": round(gy1, 1), "x2": round(gx2, 1), "y2": round(gy2, 1)},
+                    ttl_s=4.8,
+                )
+            return {
+                "ok": True,
+                "domain": "canvas",
+                "action": "two_point",
+                "mode": eff_mode,
+                "preview": True,
+                "tool": tool_name or "current",
+                "p1_phys": [round(gx1, 1), round(gy1, 1)],
+                "p2_phys": [round(gx2, 1), round(gy2, 1)],
+            }
+
+        if eff_mode == "background":
+            err1 = await asyncio.to_thread(_fallback_bg_click, int(round(gx1)), int(round(gy1)), "left", 1)
+            if err1:
+                return {"ok": False, "domain": "canvas", "action": "two_point", "error": err1}
+            if not await self._interruptible_sleep(0.060):
+                return {"ok": False, "domain": "canvas", "action": "two_point", "error": "stopped by kill switch"}
+            err2 = await asyncio.to_thread(_fallback_bg_click, int(round(gx2)), int(round(gy2)), "left", 1)
+            if err2:
+                return {"ok": False, "domain": "canvas", "action": "two_point", "error": err2}
+            return {
+                "ok": True,
+                "domain": "canvas",
+                "action": "two_point",
+                "mode": "background",
+                "p1_phys": [round(gx1, 1), round(gy1, 1)],
+                "p2_phys": [round(gx2, 1), round(gy2, 1)],
+            }
+
+        if _is_foreground_high_il_or_secure_desktop():
+            self._apply_high_il_guard(True)
+            return {"ok": False, "domain": "canvas", "action": "two_point", "error": "uipi_elevated_window"}
+
+        tool_hotkey_map = {
+            "trendline": "option+t",
+            "trend_line": "option+t",
+            "alt+t": "option+t",
+            "fib": "option+f",
+            "fibonacci": "option+f",
+            "alt+f": "option+f",
+            "hline": "option+h",
+            "horizontal_line": "option+h",
+            "alt+h": "option+h",
+            "hray": "option+j",
+            "horizontal_ray": "option+j",
+            "alt+j": "option+j",
+            "vline": "option+v",
+            "vertical_line": "option+v",
+            "alt+v": "option+v",
+        }
+
+        async def _run_two_point_drive() -> dict[str, Any]:
+            chord = tool_hotkey_map.get(tool_name)
+            if chord:
+                in_input, focus_desc = await self._is_text_or_order_input_focused()
+                if in_input:
+                    return {
+                        "ok": False,
+                        "domain": "canvas",
+                        "action": "two_point",
+                        "error": f"focus_in_input_field:{focus_desc}",
+                    }
+                k_err = await self._press_chord_live(chord, f_eff)
+                if k_err:
+                    return {"ok": False, "domain": "canvas", "action": "two_point", "error": k_err}
+                if not await self._interruptible_sleep(0.050):
+                    return {"ok": False, "domain": "canvas", "action": "two_point", "error": "stopped by kill switch"}
+
+            # Click 1: Anchor point `(gx1, gy1)`
+            x0, y0 = _safe_cursor_position() or self.last_tip
+            dur1 = self._flight_dur(x0, y0, gx1, gy1)
+            emit_ui("fly", x=round(gx1, 1), y=round(gy1, 1), ripple=True, hold_s=0.45, summary="CAD Anchor 1")
+            self.last_tip = (gx1, gy1)
+            if not await self._glide_physical_cursor(gx1, gy1, dur1):
+                err_g1 = "uipi_elevated_window" if self._last_uipi_error else "stopped by kill switch"
+                return {"ok": False, "domain": "canvas", "action": "two_point", "error": err_g1}
+            if not await self._interruptible_sleep(0.032):
+                return {"ok": False, "domain": "canvas", "action": "two_point", "error": "stopped by kill switch"}
+            try:
+                await asyncio.to_thread(self._send_physical_left_click_once, gx1, gy1, 0.026)
+            except OSError:
+                return {"ok": False, "domain": "canvas", "action": "two_point", "error": "uipi_elevated_window"}
+
+            if not await self._interruptible_sleep(0.045):
+                return {"ok": False, "domain": "canvas", "action": "two_point", "error": "stopped by kill switch"}
+
+            # 120Hz Hover Glide to `(gx2, gy2)` with ZERO mouse buttons held down (no chart pan!)
+            dur2 = max(0.10, self._flight_dur(gx1, gy1, gx2, gy2))
+            emit_ui("fly", x=round(gx2, 1), y=round(gy2, 1), ripple=True, hold_s=0.75, summary="CAD Anchor 2")
+            self.last_tip = (gx2, gy2)
+            if not await self._glide_physical_cursor(gx2, gy2, dur2):
+                err_g2 = "uipi_elevated_window" if self._last_uipi_error else "stopped by kill switch"
+                return {"ok": False, "domain": "canvas", "action": "two_point", "error": err_g2}
+
+            # 45ms settle so TradingView crosshair/magnet locks exact bar & price
+            if not await self._interruptible_sleep(0.045):
+                return {"ok": False, "domain": "canvas", "action": "two_point", "error": "stopped by kill switch"}
+
+            # Click 2: Commit second corner `(gx2, gy2)`
+            try:
+                await asyncio.to_thread(self._send_physical_left_click_once, gx2, gy2, 0.026)
+            except OSError:
+                return {"ok": False, "domain": "canvas", "action": "two_point", "error": "uipi_elevated_window"}
+
+            emit_ui(
+                "os_toast",
+                icon="canvas",
+                title="2-Point CAD Placed",
+                detail=f"({x1},{y1}) → ({x2},{y2})" + (f" • {tool_name}" if tool_name else ""),
+            )
+            return {
+                "ok": True,
+                "domain": "canvas",
+                "action": "two_point",
+                "mode": "drive",
+                "tool": tool_name or "current",
+                "p1_phys": [round(gx1, 1), round(gy1, 1)],
+                "p2_phys": [round(gx2, 1), round(gy2, 1)],
+            }
+
+        if already_locked:
+            return await _run_two_point_drive()
+        async with self._cmd_lock:
+            return await _run_two_point_drive()
+
+    async def _exec_canvas_tv_timeframe(self, raw_interval: str, eff_mode: str) -> dict[str, Any]:
+        interval = (raw_interval or "").strip()
+        if not _TV_INTERVAL_RE.fullmatch(interval):
+            return {
+                "ok": False,
+                "domain": "canvas",
+                "action": "tv_timeframe",
+                "error": f"invalid_tv_timeframe:{interval!r} (expected ^[1-9]\\d{{0,2}}[mhdwMHDW]?$)",
+            }
+        norm_iv = interval.upper()
+        if eff_mode in ("guide", "dry-run"):
+            return {"ok": True, "domain": "canvas", "action": "tv_timeframe", "mode": eff_mode, "dry_run": True, "interval": norm_iv}
+
+        in_input, focus_desc = await self._is_text_or_order_input_focused()
+        if in_input:
+            return {
+                "ok": False,
+                "domain": "canvas",
+                "action": "tv_timeframe",
+                "error": f"tv_focus_in_input_field:{focus_desc}",
+            }
+        if _is_foreground_high_il_or_secure_desktop():
+            self._apply_high_il_guard(True)
+            return {"ok": False, "domain": "canvas", "action": "tv_timeframe", "error": "uipi_elevated_window"}
+
+        f_eff = self.ring.newest() or Frame(jpeg=b"", width=1920, height=1200, t=self.clock.now())
+        async with self._cmd_lock:
+            type_cmd = Command("type", {"text": norm_iv}, f'type "{norm_iv}"', 0)
+            t_res = await self.live_executor.execute(type_cmd, f_eff)
+            if t_res.error:
+                return {"ok": False, "domain": "canvas", "action": "tv_timeframe", "error": t_res.error}
+            if not await self._interruptible_sleep(0.035):
+                return {"ok": False, "domain": "canvas", "action": "tv_timeframe", "error": "stopped by kill switch"}
+            k_err = await self._press_chord_live("return", f_eff)
+            if k_err:
+                return {"ok": False, "domain": "canvas", "action": "tv_timeframe", "error": k_err}
+
+        emit_ui("os_toast", icon="canvas", title="TradingView Timeframe", detail=norm_iv)
+        return {"ok": True, "domain": "canvas", "action": "tv_timeframe", "interval": norm_iv}
+
+    async def _exec_canvas_chart_crop(self, value: str, amount: float) -> dict[str, Any]:
+        """Crop `1:1` native `2880x1800` right-edge Price-Axis strip with fail-closed masking & `Y=` frame ruler ticks."""
+        frame = await self._ensure_recent_frame(max_age_s=0.35)
+        disp = (frame.display if (frame is not None and frame.display is not None) else None) or (
+            self.capturer.display if self.capturer is not None else pick_display(self.cfg.display)
+        )
+        dx, dy, dw, dh = int(disp.x), int(disp.y), int(disp.width_pt), int(disp.height_pt)
+        disp_bounds = (dx, dy, dw, dh)
+        if frame is None:
+            mapping = Mapping(1920, 1200, dx, dy, dw, dh, disp.display_id)
+            frame_w, frame_h = 1920, 1200
+        else:
+            mapping = Mapping.for_frame(frame)
+            frame_w, frame_h = int(frame.width), int(frame.height)
+
+        clean_val = (value or "").strip()
+        if clean_val:
+            toks = [t for t in re.split(r"[\s,]+", clean_val) if t]
+            if len(toks) != 4:
+                return {"ok": False, "domain": "canvas", "action": "chart_crop", "error": 'chart_crop value expects "X,Y,W,H" in frame px'}
+            try:
+                fx, fy, fw, fh = float(toks[0]), float(toks[1]), float(toks[2]), float(toks[3])
+            except ValueError:
+                return {"ok": False, "domain": "canvas", "action": "chart_crop", "error": "invalid chart_crop coordinates"}
+            gx0, gy0 = mapping.to_global(fx, fy)
+            gw0, gh0 = mapping.scale_delta(fw, fh)
+            cw = max(64, min(dw, int(round(abs(gw0)))))
+            ch = max(64, min(dh, int(round(abs(gh0)))))
+            ox = max(dx, min(dx + dw - cw, int(round(gx0))))
+            oy = max(dy, min(dy + dh - ch, int(round(gy0))))
+        else:
+            strip_w = int(round(amount)) if amount and amount >= 64 else 240
+            cw = max(64, min(min(640, dw), strip_w))
+            # Use foreground window bounds if large chart window is active, else full display bounds
+            u32, k32 = _win32_apis()
+            fg = int(self.bg_target_hwnd) if (self.mode == "background" and self.bg_target_hwnd > 0) else int(u32.GetForegroundWindow() or 0)
+            win_box: tuple[int, int, int, int] | None = None
+            if fg and u32.IsWindowVisible(fg) and not u32.IsIconic(fg):
+                _, pname, fpath = _hwnd_proc_info(u32, k32, fg)
+                if not _is_spacedive_own_process(pname, fpath):
+                    rc = wintypes.RECT()
+                    if u32.GetWindowRect(fg, ctypes.byref(rc)):
+                        wx = max(dx, int(rc.left))
+                        wy = max(dy, int(rc.top))
+                        wx2 = min(dx + dw, int(rc.right))
+                        wy2 = min(dy + dh, int(rc.bottom))
+                        if (wx2 - wx) >= 480 and (wy2 - wy) >= 320:
+                            win_box = (wx, wy, wx2 - wx, wy2 - wy)
+            if win_box is not None:
+                wx, wy, ww, wh = win_box
+                cw = min(cw, ww)
+                ch = max(64, wh)
+                ox = max(dx, min(dx + dw - cw, wx + ww - cw))
+                oy = max(dy, min(dy + dh - ch, wy))
+            else:
+                ch = max(64, dh)
+                ox = dx + dw - cw
+                oy = dy
+
+        cx_phys = ox + cw * 0.5
+        cy_phys = oy + ch * 0.5
+        grabbed: tuple[int, int, int, int, str] | None = None
+        if self.smart_backend is not None and hasattr(self.smart_backend, "grab_native_patch"):
+            grabbed = await asyncio.to_thread(
+                self.smart_backend.grab_native_patch,
+                cx_phys,
+                cy_phys,
+                cw,
+                ch,
+                92,
+                disp_bounds,
+                list(self.secure_rects),
+            )
+        if grabbed is None:
+            grabbed = await asyncio.to_thread(
+                _grab_native_crop_jpeg,
+                cx_phys,
+                cy_phys,
+                cw,
+                ch,
+                disp_bounds,
+                list(self.secure_rects),
+                92,
+            )
+        if grabbed is None:
+            return {"ok": False, "domain": "canvas", "action": "chart_crop", "error": "chart_crop_capture_failed"}
+
+        act_ox, act_oy, act_cw, act_ch, raw_b64 = grabbed
+        stamped_b64, frame_y_range = await asyncio.to_thread(
+            _stamp_chart_crop_ruler,
+            raw_b64,
+            oy=act_oy,
+            ch=act_ch,
+            mapping=mapping,
+        )
+        return {
+            "ok": True,
+            "domain": "canvas",
+            "action": "chart_crop",
+            "origin_phys": [act_ox, act_oy],
+            "size_phys": [act_cw, act_ch],
+            "display_phys": [dw, dh],
+            "frame_size": [frame_w, frame_h],
+            "frame_y_range": frame_y_range,
+            "major_tick_frame_px": 50,
+            "minor_tick_frame_px": 25,
+            "phys_per_frame_y": round(float(mapping.height_pt) / max(1.0, float(mapping.shot_h)), 4),
+            "jpeg_b64": stamped_b64,
+        }
+
+    async def _exec_canvas_capcut_action(
+        self,
+        target: str,
+        value: str,
+        amount: float,
+        eff_mode: str,
+    ) -> dict[str, Any]:
+        act_key = (target or value or "").strip().lower().replace("-", "_").replace(" ", "_")
+        if not act_key:
+            return {"ok": False, "domain": "canvas", "action": "capcut_action", "error": "missing_capcut_action_target"}
+
+        # 120Hz Timeline Playhead Scrub (`value="X1,Y,X2"` or `"X1,Y1,X2,Y2"`)
+        if act_key == "scrub":
+            toks = [t for t in re.split(r"[\s,]+", (value or "").strip()) if t]
+            if len(toks) not in (3, 4):
+                return {"ok": False, "domain": "canvas", "action": "capcut_action", "error": 'scrub expects value="X1,Y,X2"'}
+            try:
+                fx1 = float(toks[0])
+                fy1 = float(toks[1])
+                fx2 = float(toks[2])
+                fy2 = float(toks[3]) if len(toks) == 4 else fy1
+            except ValueError:
+                return {"ok": False, "domain": "canvas", "action": "capcut_action", "error": "invalid scrub coordinates"}
+            scrub_svg = f"M {fx1:.1f} {fy1:.1f} L {fx2:.1f} {fy2:.1f}"
+            res_sc = await self._exec_canvas_draw_path(scrub_svg, mode=eff_mode)
+            res_sc["action"] = "capcut_action"
+            res_sc["capcut_op"] = "scrub"
+            return res_sc
+
+        chord_map: dict[str, tuple[str, str]] = {
+            "play_pause": ("space", "Play / Pause"),
+            "play": ("space", "Play / Pause"),
+            "pause": ("space", "Play / Pause"),
+            "toggle": ("space", "Play / Pause"),
+            "split": ("control+b", "Split Clip (Ctrl+B)"),
+            "split_all": ("control+shift+b", "Split All Tracks (Ctrl+Shift+B)"),
+            "ripple_trim_left": ("q", "Ripple Trim Left (Q)"),
+            "trim_left": ("q", "Ripple Trim Left (Q)"),
+            "ripple_trim_right": ("w", "Ripple Trim Right (W)"),
+            "trim_right": ("w", "Ripple Trim Right (W)"),
+            "prev_cut": ("up", "Previous Cut Point"),
+            "next_cut": ("down", "Next Cut Point"),
+            "zoom_in": ("control+=", "Timeline Zoom In"),
+            "zoom_out": ("control+-", "Timeline Zoom Out"),
+            "zoom_fit": ("shift+z", "Zoom to Fit Timeline"),
+            "marker": ("m", "Add Marker (M)"),
+            "undo": ("control+z", "Undo (Ctrl+Z)"),
+            "redo": ("control+shift+z", "Redo (Ctrl+Shift+Z)"),
+        }
+
+        if act_key in ("step_frame", "next_frame", "prev_frame"):
+            v_low = (value or "").strip().lower()
+            is_left = (
+                act_key == "prev_frame"
+                or v_low in ("left", "prev", "back", "backward", "-1")
+                or (amount != -1.0 and amount < 0)
+            )
+            key_name = "left" if is_left else "right"
+            steps = max(1, min(60, int(round(abs(amount))))) if (amount != -1.0 and amount != 0.0) else 1
+            if eff_mode in ("guide", "dry-run"):
+                return {
+                    "ok": True,
+                    "domain": "canvas",
+                    "action": "capcut_action",
+                    "capcut_op": act_key,
+                    "dry_run": True,
+                    "key": key_name,
+                    "steps": steps,
+                }
+            async with self._cmd_lock:
+                for idx in range(steps):
+                    if self.killswitch.stopped:
+                        return {"ok": False, "domain": "canvas", "action": "capcut_action", "error": "stopped by kill switch"}
+                    err_k = await self._press_chord_live(key_name)
+                    if err_k:
+                        return {"ok": False, "domain": "canvas", "action": "capcut_action", "error": err_k}
+                    if idx + 1 < steps:
+                        await asyncio.sleep(0.018)
+            emit_ui("os_toast", icon="canvas", title="CapCut Step Frame", detail=f"{'←' if is_left else '→'} {steps} frame(s)")
+            return {"ok": True, "domain": "canvas", "action": "capcut_action", "capcut_op": act_key, "key": key_name, "steps": steps}
+
+        if act_key not in chord_map:
+            return {"ok": False, "domain": "canvas", "action": "capcut_action", "error": f"unsupported_capcut_action:{act_key}"}
+
+        chord, label_txt = chord_map[act_key]
+        if eff_mode in ("guide", "dry-run"):
+            return {
+                "ok": True,
+                "domain": "canvas",
+                "action": "capcut_action",
+                "capcut_op": act_key,
+                "dry_run": True,
+                "chord": chord,
+            }
+
+        # Guard single-key shortcuts (`space`, `q`, `w`, `m`) from accidentally typing into a text box
+        if "+" not in chord and chord in ("space", "q", "w", "m"):
+            in_input, focus_desc = await self._is_text_or_order_input_focused()
+            if in_input:
+                return {
+                    "ok": False,
+                    "domain": "canvas",
+                    "action": "capcut_action",
+                    "error": f"capcut_focus_in_text_input:{focus_desc}",
+                }
+
+        async with self._cmd_lock:
+            err_c = await self._press_chord_live(chord)
+        if err_c:
+            return {"ok": False, "domain": "canvas", "action": "capcut_action", "error": err_c}
+        emit_ui("os_toast", icon="canvas", title="CapCut NLE", detail=label_txt)
+        return {"ok": True, "domain": "canvas", "action": "capcut_action", "capcut_op": act_key, "chord": chord}
+
+    def _maybe_emit_os_toast(
+        self,
+        domain: str,
+        action: str,
+        target: str,
+        target2: str,
+        value: str,
+        amount: float,
+        resp: dict[str, Any],
+    ) -> None:
+        """Emit 120Hz click-through Liquid Glass `#osToastPill` feedback on active OS mutations."""
+        if resp.get("ok") is False or action in ("status", "snapshot", "list", "catalog", "search", "explorer_selected"):
+            return
+
+        if domain == "media" and action in ("play", "pause", "toggle", "next", "prev"):
+            title_track = str(resp.get("title") or "").strip()
+            artist = str(resp.get("artist") or "").strip()
+            pb_status = str(resp.get("status") or resp.get("playback_status") or action.capitalize()).strip()
+            detail = f"{title_track} — {artist}" if (title_track and artist) else (title_track or target or pb_status)
+            hdr = {
+                "play": "Playing",
+                "pause": "Paused",
+                "toggle": pb_status or "Media",
+                "next": "Next Track",
+                "prev": "Previous Track",
+            }.get(action, "Media")
+            emit_ui("os_toast", icon="media", title=hdr[:40], detail=detail[:72])
+
+        elif domain == "system":
+            if action == "volume":
+                lvl = resp.get("volume", resp.get("level", amount if amount >= 0 else None))
+                muted = bool(resp.get("muted", False))
+                lbl_t = f"{target.title()} Volume" if target else "Volume"
+                if isinstance(lvl, (int, float)) and 0 <= float(lvl) <= 100:
+                    num_lvl = int(round(float(lvl)))
+                    emit_ui(
+                        "os_toast",
+                        icon="mute" if (muted or num_lvl == 0) else "volume",
+                        title=lbl_t[:40],
+                        detail=f"{num_lvl}%",
+                        level=num_lvl,
+                    )
+                else:
+                    emit_ui("os_toast", icon="volume", title=lbl_t[:40], detail=str(value or "Updated")[:40])
+            elif action == "mute":
+                is_muted = resp.get("muted")
+                if is_muted is None:
+                    is_muted = value.strip().lower() != "off"
+                lbl_t = f"{target.title()} Audio" if target else "System Audio"
+                emit_ui(
+                    "os_toast",
+                    icon="mute" if is_muted else "volume",
+                    title=lbl_t[:40],
+                    detail="Muted" if is_muted else "Unmuted",
+                )
+            elif action == "brightness":
+                lvl = resp.get("brightness", resp.get("level", amount if amount >= 0 else None))
+                if isinstance(lvl, (int, float)) and 0 <= float(lvl) <= 100:
+                    num_b = int(round(float(lvl)))
+                    emit_ui("os_toast", icon="brightness", title="Brightness", detail=f"{num_b}%", level=num_b)
+                else:
+                    emit_ui("os_toast", icon="brightness", title="Brightness", detail=str(value or "Updated")[:40])
+            elif action == "theme":
+                th = str(resp.get("theme") or value or "").strip().lower()
+                emit_ui(
+                    "os_toast",
+                    icon="theme",
+                    title="Dark Mode" if th == "dark" else ("Light Mode" if th == "light" else "Windows Theme"),
+                    detail="Enabled",
+                )
+            elif action == "settings":
+                emit_ui("os_toast", icon="app", title="Windows Settings", detail=str(resp.get("uri") or target or "ms-settings:")[:64])
+
+        elif domain == "window":
+            if action == "snap":
+                win_lbl = str(resp.get("title") or resp.get("app") or target or "Active Window")[:36]
+                emit_ui("os_toast", icon="window", title="Window Snap", detail=f"{win_lbl} → {value or 'snap'}"[:72])
+            elif action == "split":
+                emit_ui("os_toast", icon="window", title="Split Screen", detail=f"{target}  |  {target2}"[:72])
+            elif action == "pin":
+                pinned = resp.get("pinned", value.strip().lower() != "off")
+                emit_ui("os_toast", icon="window", title="Always on Top", detail="Pinned" if pinned else "Unpinned")
+            elif action == "focus_mode":
+                restored = value.strip().lower() == "restore"
+                emit_ui("os_toast", icon="window", title="Focus Mode", detail="Windows Restored" if restored else "Background Windows Minimized")
+            elif action == "close":
+                emit_ui("os_toast", icon="window", title="Window Closed", detail=str(target or "Foreground")[:48])
+
+        elif domain == "office" and action in ("write", "undo"):
+            app_lbl = str(resp.get("app") or "Office").strip()
+            addr = str(resp.get("address") or resp.get("selection") or target or "").strip()
+            det = ("Preview • " if resp.get("preview") else "") + (addr or action.capitalize())
+            emit_ui("os_toast", icon="office", title=f"{app_lbl} {action.capitalize()}"[:40], detail=det[:64])
+
+    async def handle_os_call(self, d: dict[str, Any]) -> None:
+        """Execute WebSocket `os.call` across `canvas` (Python 120Hz) and 7 native C# `SpacediveOsBridge` domains."""
+        req_id = str(d.get("req_id", ""))
+        if not req_id or self.ws is None:
+            return
+        domain = str(d.get("domain") or "").strip().lower()
+        action = str(d.get("action") or "status").strip().lower()
+        target = str(d.get("target") or "").strip()
+        target2 = str(d.get("target2") or "").strip()
+        value = str(d.get("value") or "")
+        amount = float(d.get("amount", -1.0))
+        limit = int(d.get("limit", 15))
+        eff_mode = str(d.get("mode") or self.mode or "background").strip().lower()
+
+        res: dict[str, Any]
+        try:
+            if domain == "canvas":
+                if action == "draw_path":
+                    res = await self._exec_canvas_draw_path(value, mode=eff_mode)
+                elif action == "two_point":
+                    res = await self._exec_canvas_two_point(value, target=target, mode=eff_mode)
+                elif action == "tv_timeframe":
+                    res = await self._exec_canvas_tv_timeframe(value or target, eff_mode)
+                elif action == "chart_crop":
+                    res = await self._exec_canvas_chart_crop(value, amount)
+                elif action == "capcut_drafts":
+                    res = await asyncio.to_thread(_inspect_capcut_drafts, target, limit)
+                elif action == "capcut_action":
+                    res = await self._exec_canvas_capcut_action(target, value, amount, eff_mode)
+                else:
+                    res = {"ok": False, "domain": "canvas", "action": action, "error": f"unknown_canvas_action:{action}"}
+            else:
+                is_office_preview = domain == "office" and action == "write" and eff_mode in ("guide", "dry-run")
+                uia_action = "read" if is_office_preview else action
+                uia_target = (target or "selection") if is_office_preview else target
+                uia_timeout = 0.85 if (domain == "context" and action == "snapshot") else 4.5
+                uia_resp = await self.uia.request(
+                    "os",
+                    timeout=uia_timeout,
+                    domain=domain,
+                    action=uia_action,
+                    target=uia_target,
+                    target2=target2,
+                    value="" if is_office_preview else value,
+                    amount=amount,
+                    limit=limit,
+                    mode=eff_mode,
+                )
+                if isinstance(uia_resp, dict):
+                    res = {k: v for k, v in uia_resp.items() if k != "id"}
+                else:
+                    res = {"ok": False, "domain": domain, "action": action, "error": "uia_os_unavailable"}
+
+                # Resilient Python fallbacks for `system.settings` & `app.open_uri` if daemon returned unknown_op
+                if res.get("ok") is False and res.get("error") in ("unknown_op", "uia_os_unavailable"):
+                    if domain == "system" and action == "settings":
+                        uri = spacedive_win_patch.resolve_settings_uri(target)
+                        if uri is not None:
+                            err_s = await asyncio.to_thread(open_windows_app, uri, activate_existing=True)
+                            res = {"ok": err_s is None, "domain": "system", "action": "settings", "uri": uri, **({"error": err_s} if err_s else {})}
+                    elif domain == "app" and action in ("open_uri", "launch"):
+                        err_a = await asyncio.to_thread(open_windows_app, target, activate_existing=(eff_mode != "background"))
+                        res = {"ok": err_a is None, "domain": "app", "action": action, "target": target, **({"error": err_a} if err_a else {})}
+
+                if is_office_preview and res.get("ok") is True:
+                    res["action"] = "write"
+                    res["dry_run"] = True
+                    res["preview"] = True
+                    res["proposed_value"] = value
+
+                # Office 120Hz Manta + Liquid Glass `highlight` Synergy (`rect_phys`)
+                if domain == "office" and isinstance(res.get("rect_phys"), dict):
+                    rp = res["rect_phys"]
+                    with suppress(KeyError, TypeError, ValueError):
+                        rx = float(rp["x"])
+                        ry = float(rp["y"])
+                        rw = max(16.0, float(rp["w"]))
+                        rh = max(16.0, float(rp["h"]))
+                        rcx = float(rp.get("cx", rx + rw * 0.5))
+                        rcy = float(rp.get("cy", ry + rh * 0.5))
+                        hl_args: dict[str, Any] = {
+                            "x": round(rx, 1),
+                            "y": round(ry, 1),
+                            "w": round(rw, 1),
+                            "h": round(rh, 1),
+                        }
+                        lbl_cell = str(res.get("address") or res.get("selection") or target or "").strip()[:40]
+                        if lbl_cell:
+                            hl_args["label"] = ("Preview " + lbl_cell) if is_office_preview else lbl_cell
+                        if not _draw_overlaps_secure_rect(hl_args, self.secure_rects):
+                            emit_ui(
+                                "fly",
+                                x=round(rcx, 1),
+                                y=round(rcy, 1),
+                                ripple=(action == "write" and not is_office_preview),
+                                hold_s=1.8,
+                                summary=f"{res.get('app') or 'Office'} • {lbl_cell or action}",
+                            )
+                            self.last_tip = (rcx, rcy)
+                            emit_ui("draw", verb="highlight", args=hl_args, ttl_s=3.6)
+
+                self._maybe_emit_os_toast(domain, action, target, target2, value, amount, res)
+        except Exception as exc:
+            log_err(f"handle_os_call({domain}.{action}) error: {exc}")
+            res = {"ok": False, "domain": domain, "action": action, "error": f"os_bridge_exception: {exc}"}
+
+        with suppress(Exception):
+            await self.send_ws("os.result", req_id=req_id, result=res)
+
     async def _handle_voice_partial(self, partial_text: str) -> None:
         """Speculative Voice Pre-Warming while the user is still speaking (`>= 2` words)."""
         clean = (partial_text or "").strip()
@@ -3488,12 +4822,21 @@ class SpacediveSessionBridge:
                         }
                     await self.send_ws(
                         "session.create",
-                        client="Spacedive/0.4.0",
+                        client="Spacedive/0.5.0",
                         platform="windows",
                         mode=self.mode,
                         modes=list(VALID_MODES),
                         drive_consent=bool(self.user_consented_drive),
-                        capabilities=["draw", "ax.query", "ax.elements.win", "native.crop", "routines", "live", "voice.out"],
+                        capabilities=[
+                            "draw",
+                            "ax.query",
+                            "ax.elements.win",
+                            "native.crop",
+                            "os.call",
+                            "routines",
+                            "live",
+                            "voice.out",
+                        ],
                         displays=displays_payload,
                         **owner_fields,
                     )
@@ -3636,6 +4979,8 @@ class SpacediveSessionBridge:
                                 asyncio.create_task(self.handle_ax_query(str(d.get("query_id", ""))))
                             elif kind == "native.crop":
                                 asyncio.create_task(self.handle_native_crop(dict(d)))
+                            elif kind == "os.call":
+                                asyncio.create_task(self.handle_os_call(dict(d)))
                     finally:
                         pump_task.cancel()
                         state_task.cancel()

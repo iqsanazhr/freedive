@@ -373,6 +373,48 @@ namespace Spacedive
             void DoDefaultAction();
         }
 
+        [ComImport, Guid("4042c624-389c-4afc-a630-9df854a541fc"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        internal interface IUIAutomationTreeWalker
+        {
+            IUIAutomationElement GetParentElement(IUIAutomationElement element);
+            IUIAutomationElement GetFirstChildElement(IUIAutomationElement element);
+            IUIAutomationElement GetLastChildElement(IUIAutomationElement element);
+            IUIAutomationElement GetNextSiblingElement(IUIAutomationElement element);
+            IUIAutomationElement GetPreviousSiblingElement(IUIAutomationElement element);
+            IUIAutomationElement NormalizeElement(IUIAutomationElement element);
+            IUIAutomationElement GetParentElementBuildCache(IUIAutomationElement element, IUIAutomationCacheRequest cacheRequest);
+        }
+
+        [ComImport, Guid("a543cc6a-f4ae-494b-8239-c814481187a8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        internal interface IUIAutomationTextRange
+        {
+            [PreserveSig] int Clone(out IUIAutomationTextRange clonedRange);
+            [PreserveSig] int Compare(IUIAutomationTextRange range, out int areSame);
+            [PreserveSig] int CompareEndpoints(int srcEndPoint, IUIAutomationTextRange range, int targetEndPoint, out int compValue);
+            [PreserveSig] int ExpandToEnclosingUnit(int textUnit);
+            [PreserveSig] int FindAttribute(int attr, [In, MarshalAs(UnmanagedType.Struct)] object val, int backward, out IUIAutomationTextRange found);
+            [PreserveSig] int FindText([In, MarshalAs(UnmanagedType.BStr)] string text, int backward, int ignoreCase, out IUIAutomationTextRange found);
+            [PreserveSig] int GetAttributeValue(int attr, [MarshalAs(UnmanagedType.Struct)] out object value);
+            [PreserveSig] int GetBoundingRectangles(out IntPtr boundingRects);
+            [PreserveSig] int GetEnclosingElement(out IUIAutomationElement enclosingElement);
+            [PreserveSig] int GetText(int maxLength, [MarshalAs(UnmanagedType.BStr)] out string text);
+        }
+
+        [ComImport, Guid("ce4ae76a-e717-4c98-81ea-47371d028eb6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        internal interface IUIAutomationTextRangeArray
+        {
+            [PreserveSig] int get_Length(out int length);
+            [PreserveSig] int GetElement(int index, out IUIAutomationTextRange element);
+        }
+
+        [ComImport, Guid("32eba289-3583-42c9-9c59-3b6d9a1e9b6a"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        internal interface IUIAutomationTextPattern
+        {
+            [PreserveSig] int RangeFromPoint(tagPOINT pt, out IUIAutomationTextRange range);
+            [PreserveSig] int RangeFromChild(IUIAutomationElement child, out IUIAutomationTextRange range);
+            [PreserveSig] int GetSelection(out IUIAutomationTextRangeArray ranges);
+        }
+
         [ComImport, Guid("d22108aa-8ac5-49a5-837b-37bbb3d7591e"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
         internal interface IUIAutomationElement
         {
@@ -499,11 +541,13 @@ namespace Spacedive
         internal const int UIA_IsOffscreenPropertyId = 30022;
         internal const int UIA_IsInvokePatternAvailablePropertyId = 30031;
         internal const int UIA_IsSelectionItemPatternAvailablePropertyId = 30036;
+        internal const int UIA_IsTextPatternAvailablePropertyId = 30040;
         internal const int UIA_IsTogglePatternAvailablePropertyId = 30041;
         internal const int UIA_ValueValuePropertyId = 30045;
         internal const int UIA_IsDialogPropertyId = 30174;
 
         // UIA Pattern IDs
+        internal const int UIA_TextPatternId = 10014;
         internal const int UIA_LegacyIAccessiblePatternId = 10018;
 
         // UIA TreeScope
@@ -559,7 +603,7 @@ namespace Spacedive
         }
     }
 
-    internal static class SpacediveUiaProgram
+    internal static partial class SpacediveUiaProgram
     {
         // Valid 2x2 RGBA PNG for in-memory base64 decode selftest
         private const string SelfTestPngB64 =
@@ -964,9 +1008,14 @@ namespace Spacedive
         {
             try
             {
-                string baseDir = AppDomain.CurrentDomain.BaseDirectory;
-                string root = Path.GetFullPath(Path.Combine(baseDir, ".."));
-                return root.TrimEnd('\\', '/') + "\\";
+                string baseDir = (AppDomain.CurrentDomain.BaseDirectory ?? "").TrimEnd('\\', '/');
+                string leaf = Path.GetFileName(baseDir) ?? "";
+                if (string.Equals(leaf, "bin", StringComparison.OrdinalIgnoreCase))
+                {
+                    string root = Path.GetFullPath(Path.Combine(baseDir, ".."));
+                    return root.TrimEnd('\\', '/') + "\\";
+                }
+                return @"D:\hermes\spacedive\";
             }
             catch
             {
@@ -1198,9 +1247,11 @@ namespace Spacedive
                 focusReq.AddProperty(NativeUiaCom.UIA_ProcessIdPropertyId);
                 focusReq.AddProperty(NativeUiaCom.UIA_ControlTypePropertyId);
                 focusReq.AddProperty(NativeUiaCom.UIA_NamePropertyId);
+                focusReq.AddProperty(NativeUiaCom.UIA_HelpTextPropertyId);
                 focusReq.AddProperty(NativeUiaCom.UIA_ClassNamePropertyId);
                 focusReq.AddProperty(NativeUiaCom.UIA_IsPasswordPropertyId);
                 focusReq.AddProperty(NativeUiaCom.UIA_BoundingRectanglePropertyId);
+                focusReq.AddProperty(NativeUiaCom.UIA_IsTextPatternAvailablePropertyId);
                 focusReq.TreeFilter = ctrlFilter;
                 focusReq.TreeScope = NativeUiaCom.TreeScope_Element;
                 focusReq.AutomationElementMode = NativeUiaCom.AutomationElementMode_Full;
@@ -1284,7 +1335,7 @@ namespace Spacedive
                             }
                         }
                     }
-                    ScanAllVisiblePasswordRects(IntPtr.Zero, null);
+                    // Do not block newly spawned MtaWorker in cold all-window UIA scan before servicing WorkQueue
                 }
                 catch { }
 
@@ -1367,9 +1418,10 @@ namespace Spacedive
 
         private static int GetOpTimeoutMs(string op)
         {
-            if (op == "state") return 550;
-            if (op == "ax_query") return 1150;
-            if (op == "find_window" || op == "selected_text" || op == "ping") return 600;
+            if (op == "state") return 1400;
+            if (op == "ax_query") return 1600;
+            if (op == "find_window" || op == "selected_text" || op == "ping") return 750;
+            if (op == "os" || op == "office") return 2400;
             return 1900;
         }
 
@@ -2160,8 +2212,13 @@ namespace Spacedive
         // ------------------------------------------------------------------
         private static List<object> ScanAllVisiblePasswordRects(IntPtr preScannedHwnd, List<int[]> preScannedRects)
         {
+            const int GWL_EXSTYLE_IDX = -20;
+            const uint WS_EX_TRANSPARENT_FLAG = 0x00000020u;
+            const uint WS_EX_LAYERED_FLAG = 0x00080000u;
+
             long nowMs = NowMs();
             var visibleWindows = new List<KeyValuePair<IntPtr, RECT>>(16);
+            var opaqueOccluders = new List<RECT>(8);
 
             EnumWindows(delegate(IntPtr hWnd, IntPtr lParam)
             {
@@ -2176,7 +2233,37 @@ namespace Spacedive
                 RECT r;
                 if (!GetWindowRect(hWnd, out r) || (r.Right - r.Left) < 20 || (r.Bottom - r.Top) < 16)
                     return true;
+
+                // Inset by 14px to exclude DWM invisible resize gutters when checking 100% Z-order occlusion
+                int visL = r.Left + 14;
+                int visT = r.Top + 14;
+                int visR = r.Right - 14;
+                int visB = r.Bottom - 14;
+                if (visR > visL && visB > visT)
+                {
+                    for (int i = 0; i < opaqueOccluders.Count; i++)
+                    {
+                        RECT occ = opaqueOccluders[i];
+                        if (visL >= occ.Left && visT >= occ.Top && visR <= occ.Right && visB <= occ.Bottom)
+                        {
+                            // 100% occluded behind a higher Z-order opaque window -> 0 pixels visible on screen
+                            return true;
+                        }
+                    }
+                }
+
                 visibleWindows.Add(new KeyValuePair<IntPtr, RECT>(hWnd, r));
+
+                uint exStyle = (uint)GetWindowLongW(hWnd, GWL_EXSTYLE_IDX);
+                if ((exStyle & (WS_EX_LAYERED_FLAG | WS_EX_TRANSPARENT_FLAG)) == 0 && visR > visL && visB > visT)
+                {
+                    var occRect = new RECT();
+                    occRect.Left = visL;
+                    occRect.Top = visT;
+                    occRect.Right = visR;
+                    occRect.Bottom = visB;
+                    opaqueOccluders.Add(occRect);
+                }
                 return true;
             }, IntPtr.Zero);
 
@@ -2614,10 +2701,90 @@ namespace Spacedive
             if (depth < 0) depth = 0;
             if (depth > 16) depth = 16;
 
-            try
+            NativeUiaCom.IUIAutomation uia = GetNativeUia();
+            if (uia != null && TlsFocusCacheReq != null)
             {
-                AutomationElement root = AutomationElement.RootElement;
-                AutomationElement cur = AutomationElement.FromPoint(new System.Windows.Point(x, y));
+                try
+                {
+                    var pt = new NativeUiaCom.tagPOINT();
+                    pt.x = (int)Math.Round(x);
+                    pt.y = (int)Math.Round(y);
+                    NativeUiaCom.IUIAutomationElement cur = uia.ElementFromPointBuildCache(pt, TlsFocusCacheReq);
+                    if (cur != null && IsSpacedivePid((uint)cur.CachedProcessId))
+                    {
+                        NativeUiaCom.SafeRelease(cur);
+                        IntPtr under = FindDeepestWindowAtPoint(pt.x, pt.y);
+                        cur = under != IntPtr.Zero ? uia.ElementFromHandleBuildCache(under, TlsFocusCacheReq) : null;
+                    }
+
+                    var walker = uia.ControlViewWalker as NativeUiaCom.IUIAutomationTreeWalker;
+                    int steps = 0;
+                    while (cur != null && steps <= depth)
+                    {
+                        try
+                        {
+                            int ctId = cur.CachedControlType;
+                            if (steps > 0 && ctId == NativeUiaCom.UIA_PaneControlTypeId && cur.CachedProcessId == 0)
+                                break;
+
+                            bool isPwd = cur.CachedIsPassword != 0;
+                            string role = MapControlRoleId(ctId, false);
+                            string title = isPwd ? "Password" : (cur.CachedName ?? "");
+                            string desc = isPwd ? "" : (cur.CachedHelpText ?? "");
+                            string val = "";
+                            if (!isPwd && (ctId == NativeUiaCom.UIA_EditControlTypeId || ctId == NativeUiaCom.UIA_ComboBoxControlTypeId))
+                            {
+                                try
+                                {
+                                    object rv = cur.GetCurrentPropertyValue(NativeUiaCom.UIA_ValueValuePropertyId);
+                                    val = rv as string ?? "";
+                                    if (val.Length > 160) val = val.Substring(0, 160);
+                                }
+                                catch { }
+                            }
+                            int rx = 0, ry = 0, rw = 0, rh = 0;
+                            TryUnpackTagRect(cur.CachedBoundingRectangle, out rx, out ry, out rw, out rh);
+
+                            chain.Add(new JsonObj()
+                                .Add("role", role)
+                                .Add("title", title)
+                                .Add("description", desc)
+                                .Add("value", val)
+                                .Add("x", rx)
+                                .Add("y", ry)
+                                .Add("w", rw)
+                                .Add("h", rh));
+
+                            if (steps == depth || walker == null)
+                                break;
+
+                            NativeUiaCom.IUIAutomationElement parent = null;
+                            try { parent = walker.GetParentElementBuildCache(cur, TlsFocusCacheReq); } catch { }
+                            NativeUiaCom.SafeRelease(cur);
+                            cur = parent;
+                            steps++;
+                            continue;
+                        }
+                        finally
+                        {
+                            if (steps == depth || walker == null)
+                            {
+                                NativeUiaCom.SafeRelease(cur);
+                                cur = null;
+                            }
+                        }
+                    }
+                    NativeUiaCom.SafeRelease(cur);
+                }
+                catch { }
+            }
+
+            if (chain.Count == 0 && uia == null)
+            {
+                try
+                {
+                    AutomationElement root = AutomationElement.RootElement;
+                    AutomationElement cur = AutomationElement.FromPoint(new System.Windows.Point(x, y));
                 if (cur != null && IsSpacedivePid((uint)cur.Current.ProcessId))
                 {
                     IntPtr under = FindDeepestWindowAtPoint((int)Math.Round(x), (int)Math.Round(y));
@@ -2664,8 +2831,9 @@ namespace Spacedive
                     cur = parent;
                     steps++;
                 }
+                }
+                catch { }
             }
-            catch { }
 
             if (chain.Count == 0)
             {
@@ -4816,46 +4984,149 @@ namespace Spacedive
             return null;
         }
 
+        private static string TryReadNativeTextPatternSelection(NativeUiaCom.IUIAutomationElement el)
+        {
+            if (el == null) return null;
+            try
+            {
+                if (el.CachedIsPassword != 0) return "";
+            }
+            catch { }
+
+            object patObj = null;
+            NativeUiaCom.IUIAutomationTextRangeArray ranges = null;
+            try
+            {
+                patObj = el.GetCurrentPattern(NativeUiaCom.UIA_TextPatternId);
+                var tp = patObj as NativeUiaCom.IUIAutomationTextPattern;
+                if (tp == null) return null;
+                if (tp.GetSelection(out ranges) != 0 || ranges == null) return null;
+                int len = 0;
+                if (ranges.get_Length(out len) != 0 || len <= 0) return "";
+
+                var sb = new StringBuilder();
+                int cap = Math.Min(len, 16);
+                for (int i = 0; i < cap; i++)
+                {
+                    NativeUiaCom.IUIAutomationTextRange rng = null;
+                    try
+                    {
+                        if (ranges.GetElement(i, out rng) == 0 && rng != null)
+                        {
+                            string piece;
+                            if (rng.GetText(4096, out piece) == 0 && !string.IsNullOrEmpty(piece))
+                            {
+                                if (sb.Length > 0) sb.Append('\n');
+                                sb.Append(piece);
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        NativeUiaCom.SafeRelease(rng);
+                    }
+                }
+                if (sb.Length > 4000) sb.Length = 4000;
+                return sb.ToString();
+            }
+            catch
+            {
+                return null;
+            }
+            finally
+            {
+                NativeUiaCom.SafeRelease(ranges);
+                NativeUiaCom.SafeRelease(patObj);
+            }
+        }
+
         private static JsonObj HandleSelectedText(string id, Dictionary<string, object> req)
         {
             string selected = "";
             try
             {
-                if (HasNumber(req, "x") && HasNumber(req, "y"))
+                NativeUiaCom.IUIAutomation uia = GetNativeUia();
+                if (uia != null && TlsFocusCacheReq != null)
                 {
-                    double x = GetDouble(req, "x", 0.0);
-                    double y = GetDouble(req, "y", 0.0);
-                    AutomationElement hit = AutomationElement.FromPoint(new System.Windows.Point(x, y));
-                    if (hit != null && !IsSpacedivePid((uint)hit.Current.ProcessId))
+                    if (HasNumber(req, "x") && HasNumber(req, "y"))
                     {
-                        string s = TryReadTextPatternSelection(hit);
-                        if (!string.IsNullOrEmpty(s)) selected = s;
-                    }
-                }
-
-                if (string.IsNullOrEmpty(selected))
-                {
-                    IntPtr fg = GetRealForegroundWindow();
-                    if (fg != IntPtr.Zero && !IsHungAppWindow(fg))
-                    {
-                        AutomationElement focused = AutomationElement.FocusedElement;
-                        if (focused != null && !IsSpacedivePid((uint)focused.Current.ProcessId))
+                        var pt = new NativeUiaCom.tagPOINT();
+                        pt.x = (int)Math.Round(GetDouble(req, "x", 0.0));
+                        pt.y = (int)Math.Round(GetDouble(req, "y", 0.0));
+                        NativeUiaCom.IUIAutomationElement nhit = null;
+                        try
                         {
-                            string s = TryReadTextPatternSelection(focused);
-                            if (s != null)
+                            nhit = uia.ElementFromPointBuildCache(pt, TlsFocusCacheReq);
+                            if (nhit != null && nhit.CachedIsPassword == 0 && !IsSpacedivePid((uint)nhit.CachedProcessId))
                             {
-                                selected = s;
-                            }
-                            else
-                            {
-                                TreeWalker walker = TreeWalker.ControlViewWalker;
-                                AutomationElement parent = walker.GetParent(focused);
-                                if (parent != null && !Automation.Compare(parent, AutomationElement.RootElement))
+                                object tpAvail = nhit.GetCachedPropertyValue(NativeUiaCom.UIA_IsTextPatternAvailablePropertyId);
+                                if (tpAvail is bool && (bool)tpAvail)
                                 {
-                                    string ps = TryReadTextPatternSelection(parent);
-                                    if (!string.IsNullOrEmpty(ps)) selected = ps;
+                                    string s = TryReadNativeTextPatternSelection(nhit);
+                                    if (!string.IsNullOrEmpty(s)) selected = s;
                                 }
                             }
+                        }
+                        catch { }
+                        finally { NativeUiaCom.SafeRelease(nhit); }
+                    }
+
+                    if (string.IsNullOrEmpty(selected))
+                    {
+                        IntPtr fg = GetRealForegroundWindow();
+                        if (fg != IntPtr.Zero && !IsHungAppWindow(fg))
+                        {
+                            NativeUiaCom.IUIAutomationElement nfocus = null;
+                            try
+                            {
+                                nfocus = uia.GetFocusedElementBuildCache(TlsFocusCacheReq);
+                                if (nfocus != null && nfocus.CachedIsPassword == 0 && !IsSpacedivePid((uint)nfocus.CachedProcessId))
+                                {
+                                    string s = null;
+                                    object tpAvail = nfocus.GetCachedPropertyValue(NativeUiaCom.UIA_IsTextPatternAvailablePropertyId);
+                                    if (tpAvail is bool && (bool)tpAvail)
+                                        s = TryReadNativeTextPatternSelection(nfocus);
+                                    if (s != null)
+                                    {
+                                        selected = s;
+                                    }
+                                    else
+                                    {
+                                        var walker = uia.ControlViewWalker as NativeUiaCom.IUIAutomationTreeWalker;
+                                        if (walker != null)
+                                        {
+                                            NativeUiaCom.IUIAutomationElement parent = null;
+                                            try
+                                            {
+                                                parent = walker.GetParentElementBuildCache(nfocus, TlsFocusCacheReq);
+                                                if (parent != null && parent.CachedIsPassword == 0)
+                                                {
+                                                    string ps = TryReadNativeTextPatternSelection(parent);
+                                                    if (!string.IsNullOrEmpty(ps)) selected = ps;
+                                                }
+                                            }
+                                            catch { }
+                                            finally { NativeUiaCom.SafeRelease(parent); }
+                                        }
+                                    }
+                                }
+                            }
+                            catch { }
+                            finally { NativeUiaCom.SafeRelease(nfocus); }
+                        }
+                    }
+                }
+                else
+                {
+                    if (HasNumber(req, "x") && HasNumber(req, "y"))
+                    {
+                        double x = GetDouble(req, "x", 0.0);
+                        double y = GetDouble(req, "y", 0.0);
+                        AutomationElement hit = AutomationElement.FromPoint(new System.Windows.Point(x, y));
+                        if (hit != null && !IsSpacedivePid((uint)hit.Current.ProcessId))
+                        {
+                            string s = TryReadTextPatternSelection(hit);
+                            if (!string.IsNullOrEmpty(s)) selected = s;
                         }
                     }
                 }
@@ -5533,59 +5804,29 @@ namespace Spacedive
             }
 
             string regPath = LookupRegistryAppPaths(q);
-            if (!string.IsNullOrEmpty(regPath))
+            if (!string.IsNullOrEmpty(regPath) &&
+                regPath.IndexOf(@"\WindowsApps\", StringComparison.OrdinalIgnoreCase) < 0)
+            {
                 return regPath;
+            }
 
             string lnkPath = LookupStartMenuShortcut(q);
             if (!string.IsNullOrEmpty(lnkPath))
                 return lnkPath;
+
+            SpacediveOsBridge.AppsFolderEntry appEntry = SpacediveOsBridge.LookupBestAppsFolderEntry(q);
+            if (appEntry != null && !string.IsNullOrEmpty(appEntry.Aumid))
+                return @"shell:AppsFolder\" + appEntry.Aumid;
+
+            if (!string.IsNullOrEmpty(regPath))
+                return regPath;
 
             return null;
         }
 
         internal static string ValidateExplicitUriScheme(string text)
         {
-            if (string.IsNullOrEmpty(text)) return null;
-            int colon = text.IndexOf(':');
-            if (colon <= 1) return null; // drive letter like C:\ or no scheme
-            for (int i = 0; i < colon; i++)
-            {
-                char c = text[i];
-                bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                          (i > 0 && ((c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'));
-                if (!ok) return null;
-            }
-            string scheme = text.Substring(0, colon).ToLowerInvariant();
-            if (scheme == "ms-settings")
-            {
-                if (string.Equals(text, "ms-settings:", StringComparison.OrdinalIgnoreCase))
-                    return "VALID_URI";
-                // Allow simple ms-settings:page-slug without spaces/slashes/quotes
-                string rest = text.Substring(colon + 1);
-                for (int i = 0; i < rest.Length; i++)
-                {
-                    char c = rest[i];
-                    bool okSlug = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_';
-                    if (!okSlug) return "open_scheme_refused";
-                }
-                return "VALID_URI";
-            }
-            if (scheme != "http" && scheme != "https" && scheme != "mailto")
-            {
-                return "open_scheme_refused";
-            }
-            for (int i = 0; i < text.Length; i++)
-            {
-                char c = text[i];
-                if (c <= 32 || c == '"' || c == '<' || c == '>' || c == '\\')
-                    return "open_invalid_url";
-            }
-            Uri parsedUri;
-            if (!Uri.TryCreate(text, UriKind.Absolute, out parsedUri))
-                return "open_invalid_url";
-            if ((scheme == "http" || scheme == "https") && string.IsNullOrEmpty(parsedUri.Host))
-                return "open_invalid_url";
-            return "VALID_URI";
+            return SpacediveOsBridge.ValidateUriForUiaServer(text);
         }
 
         private static JsonObj HandleOpen(string id, Dictionary<string, object> req)
@@ -5593,6 +5834,7 @@ namespace Spacedive
             string text = GetString(req, "text", "");
             if (string.IsNullOrEmpty(text)) text = GetString(req, "target", "");
             if (string.IsNullOrEmpty(text)) text = GetString(req, "name", "");
+            string mode = GetString(req, "mode", "").Trim().ToLowerInvariant();
             text = (text ?? "").Trim().Trim('"');
             if (string.IsNullOrEmpty(text))
             {
@@ -5605,23 +5847,17 @@ namespace Spacedive
                 return MakeError(id, "open_path_refused");
             }
 
-            // 1. Validated URI guard (allow http, https, mailto, ms-settings:; refuse file://, javascript:, etc.)
+            // 1. Validated hardened URI allowlist (spotify:, vscode:, ms-settings:, tradingview:, http/https, mailto, etc.)
             string uriStatus = ValidateExplicitUriScheme(text);
             if (uriStatus != null)
             {
                 if (uriStatus != "VALID_URI")
                     return MakeError(id, uriStatus);
-                try
-                {
-                    var psiUri = new ProcessStartInfo(text);
-                    psiUri.UseShellExecute = true;
-                    using (Process p = Process.Start(psiUri)) { }
-                    return MakeOk(id).Add("switched", false).Add("resolved", text);
-                }
-                catch
-                {
-                    return MakeError(id, "open_invalid_url");
-                }
+                string uriErr;
+                IntPtr focusedHwnd;
+                if (!SpacediveOsBridge.DispatchAllowedUri(text, mode, out uriErr, out focusedHwnd))
+                    return MakeError(id, uriErr ?? "open_invalid_url");
+                return MakeOk(id).Add("switched", focusedHwnd != IntPtr.Zero).Add("resolved", text);
             }
 
             // 2. Existing local directories & folder aliases ONLY (never raw files!)
@@ -5652,15 +5888,30 @@ namespace Spacedive
             IntPtr existingHwnd = FindExistingMatchingWindow(text, out matchedTitle);
             if (existingHwnd != IntPtr.Zero)
             {
-                ForceForegroundWindow(existingHwnd);
+                if (mode != "background")
+                    ForceForegroundWindow(existingHwnd);
                 return MakeOk(id).Add("switched", true).Add("resolved", matchedTitle);
             }
 
-            // 4. Resolve allowlisted app aliases, Registry App Paths, Start Menu .lnk shortcuts
+            // 4. Resolve allowlisted app aliases, Registry App Paths, Start Menu .lnk, or shell:AppsFolder\<AUMID>
             string resolved = ResolveAppTarget(text);
             if (string.IsNullOrEmpty(resolved))
             {
                 return MakeError(id, "open_not_found");
+            }
+
+            if (resolved.StartsWith(@"shell:AppsFolder\", StringComparison.OrdinalIgnoreCase))
+            {
+                string aumid = resolved.Substring(@"shell:AppsFolder\".Length);
+                SpacediveOsBridge.AppsFolderEntry entry = SpacediveOsBridge.LookupBestAppsFolderEntry(aumid) ??
+                                                          SpacediveOsBridge.LookupBestAppsFolderEntry(text);
+                uint actPid;
+                string actErr;
+                bool isPkg = (entry != null) ? entry.IsPackaged : (aumid.IndexOf('!') > 0);
+                string disp = (entry != null) ? entry.Name : text;
+                if (!SpacediveOsBridge.ActivateAppsFolderAumid(aumid, isPkg, disp, mode, out actPid, out actErr))
+                    return MakeError(id, "open_not_found");
+                return MakeOk(id).Add("switched", false).Add("resolved", resolved).Add("pid", (int)actPid);
             }
 
             try
@@ -5785,12 +6036,21 @@ namespace Spacedive
                 batReq["text"] = "evil.bat";
                 JsonObj batRes = HandleOpen("t_bat", batReq);
 
+                // CRITICAL: Evaluate WPF System.Windows.Automation.ControlType on MTA worker (NEVER on [STAThread] Main!)
+                // Initializing WPF UIAutomation on [STAThread] creates an STA UIA HWND that deadlocks cross-thread UIAutomationCore calls while Main blocks in WaitOne!
+                JsonObj ctrlCheck = RunOnMtaWorker("selftest_roles", delegate()
+                {
+                    bool rolesOk =
+                        MapControlRole(ControlType.Edit) == "field" &&
+                        MapControlRole(ControlType.Document) == "document" &&
+                        IsActionableControl(ControlType.Document) &&
+                        IsActionableControl(ControlType.Slider) &&
+                        IsActionableControl(ControlType.Spinner);
+                    return new JsonObj().Add("ok", rolesOk);
+                }, 2000);
+
                 v03SecurityOk =
-                    MapControlRole(ControlType.Edit) == "field" &&
-                    MapControlRole(ControlType.Document) == "document" &&
-                    IsActionableControl(ControlType.Document) &&
-                    IsActionableControl(ControlType.Slider) &&
-                    IsActionableControl(ControlType.Spinner) &&
+                    GetJsonBoolField(ctrlCheck, "ok") &&
                     ValidateExplicitUriScheme("https://spacedive.dev/docs") == "VALID_URI" &&
                     ValidateExplicitUriScheme("mailto:test@example.com") == "VALID_URI" &&
                     ValidateExplicitUriScheme("ms-settings:") == "VALID_URI" &&
@@ -5812,8 +6072,15 @@ namespace Spacedive
                     bool rootValid = (nativeUia != null) || (AutomationElement.RootElement != null);
                     JsonObj st = HandleState("st", null);
                     JsonObj stCached = HandleState("st2", null);
-                    JsonObj ax = HandleAxQuery("ax", null);
-                    JsonObj sel = HandleSelectedText("sel", null);
+
+                    var axReq = new Dictionary<string, object>();
+                    axReq["hwnd"] = -1L;
+
+                    JsonObj ax = HandleAxQuery("ax", axReq);
+                    var selReq = new Dictionary<string, object>();
+                    selReq["x"] = 8.0;
+                    selReq["y"] = 8.0;
+                    JsonObj sel = HandleSelectedText("sel", selReq);
                     List<object> chain = QueryElementChainAt(64.0, 64.0, 2);
                     bool stateFieldsOk =
                         GetJsonBoolField(st, "ok") &&
@@ -5827,7 +6094,7 @@ namespace Spacedive
                         GetJsonBoolField(sel, "ok");
                     bool ok = rootValid && stateFieldsOk && chain != null;
                     return new JsonObj().Add("ok", ok);
-                }, 2500);
+                }, 5500);
                 uiaOk = GetJsonBoolField(uiaCheck, "ok");
             }
             catch { }
@@ -5853,15 +6120,27 @@ namespace Spacedive
             }
             catch { }
 
+            bool osBridgeOk = false;
+            try
+            {
+                JsonObj osCheck = RunOnMtaWorker("selftest_os", delegate()
+                {
+                    return new JsonObj().Add("ok", SpacediveOsBridge.RunSelfTest());
+                }, 4000);
+                osBridgeOk = GetJsonBoolField(osCheck, "ok");
+            }
+            catch { }
+
             Console.WriteLine(string.Format(
                 CultureInfo.InvariantCulture,
-                "SELFTEST UIA={0} CLIPBOARD={1} RESOLVER={2} V03_SECURITY={3}",
+                "SELFTEST UIA={0} CLIPBOARD={1} RESOLVER={2} V03_SECURITY={3} OS_BRIDGE={4}",
                 uiaOk,
                 clipboardOk,
                 resolverOk,
-                v03SecurityOk));
+                v03SecurityOk,
+                osBridgeOk));
 
-            return (uiaOk && clipboardOk && resolverOk && v03SecurityOk) ? 0 : 1;
+            return (uiaOk && clipboardOk && resolverOk && v03SecurityOk && osBridgeOk) ? 0 : 1;
         }
 
         private static JsonObj DispatchMtaOp(string id, string op, Dictionary<string, object> req)
@@ -5888,6 +6167,12 @@ namespace Spacedive
                     return HandleFindWindow(id, req);
                 case "open":
                     return HandleOpen(id, req);
+                case "os":
+                    return SpacediveOsBridge.HandleOs(id, req);
+                case "office":
+                    if (req == null) req = new Dictionary<string, object>();
+                    req["domain"] = "office";
+                    return SpacediveOsBridge.HandleOs(id, req);
                 case "ping":
                     return MakeOk(id).Add("pong", true).Add("ui_gen", Interlocked.Read(ref UiGeneration));
                 default:
@@ -5909,6 +6194,7 @@ namespace Spacedive
             }
 
             EnsureWinEventHookStarted();
+            SpacediveOsBridge.StartBackgroundWarmup();
 
             lock (WorkerLock)
             {

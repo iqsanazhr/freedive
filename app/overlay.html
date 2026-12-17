@@ -196,6 +196,173 @@
     }
 
     /* Companion HUD Pill (Compositor-only transform/opacity, zero per-frame layout reflow!) */
+    #osToastPill {
+      position: fixed;
+      left: 50%;
+      bottom: calc(var(--taskbar-inset, 48px) + 62px);
+      min-height: 44px;
+      min-width: 196px;
+      max-width: 344px;
+      padding: 7px 16px 7px 9px;
+      border-radius: 999px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      z-index: 36;
+      pointer-events: none;
+      opacity: 0;
+      transform: translate3d(-50%, 6px, 0) scale(0.95);
+      transform-origin: center bottom;
+      transition:
+        opacity 180ms var(--ease-out),
+        transform 180ms var(--ease-out);
+      will-change: transform, opacity;
+    }
+    #osToastPill.visible {
+      opacity: 1;
+      transform: translate3d(-50%, 0, 0) scale(1);
+      pointer-events: none;
+    }
+    #osToastPill.has-meter {
+      min-width: 226px;
+    }
+    .os-toast-icon-wrap {
+      width: 28px;
+      height: 28px;
+      border-radius: 50%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      pointer-events: none;
+      background: rgba(0, 113, 227, 0.10);
+      color: #0071E3;
+      box-shadow: inset 0 0 0 0.5px rgba(0, 113, 227, 0.16);
+    }
+    body.dark-theme .os-toast-icon-wrap {
+      background: rgba(56, 189, 248, 0.16);
+      color: #38BDF8;
+      box-shadow: inset 0 0 0 0.5px rgba(56, 189, 248, 0.24);
+    }
+    #osToastPill.is-muted .os-toast-icon-wrap {
+      background: rgba(255, 59, 48, 0.11);
+      color: #FF3B30;
+      box-shadow: inset 0 0 0 0.5px rgba(255, 59, 48, 0.20);
+    }
+    body.dark-theme #osToastPill.is-muted .os-toast-icon-wrap {
+      background: rgba(255, 69, 58, 0.18);
+      color: #FF453A;
+      box-shadow: inset 0 0 0 0.5px rgba(255, 69, 58, 0.28);
+    }
+    #osToastPill.is-warm .os-toast-icon-wrap {
+      background: rgba(245, 158, 11, 0.13);
+      color: #D97706;
+      box-shadow: inset 0 0 0 0.5px rgba(245, 158, 11, 0.22);
+    }
+    body.dark-theme #osToastPill.is-warm .os-toast-icon-wrap {
+      background: rgba(251, 191, 36, 0.18);
+      color: #FBBF24;
+      box-shadow: inset 0 0 0 0.5px rgba(251, 191, 36, 0.26);
+    }
+    .os-toast-icon-svg {
+      width: 16px;
+      height: 16px;
+      display: block;
+      flex-shrink: 0;
+      pointer-events: none;
+    }
+    .os-toast-body {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      pointer-events: none;
+    }
+    .os-toast-head {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 1.5px;
+      min-width: 0;
+      pointer-events: none;
+    }
+    #osToastPill.has-meter .os-toast-head {
+      flex-direction: row;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .os-toast-title {
+      font-size: 12.2px;
+      font-weight: 610;
+      letter-spacing: -0.012em;
+      line-height: 1.24;
+      color: inherit;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-width: 268px;
+      pointer-events: none;
+    }
+    .os-toast-detail {
+      display: none;
+      font-size: 11px;
+      font-weight: 490;
+      letter-spacing: -0.006em;
+      line-height: 1.22;
+      color: rgba(60, 60, 67, 0.62);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-width: 268px;
+      pointer-events: none;
+    }
+    .os-toast-detail.visible {
+      display: inline-block;
+    }
+    #osToastPill.has-meter .os-toast-detail {
+      font-size: 11.2px;
+      font-weight: 590;
+      flex-shrink: 0;
+    }
+    body.dark-theme .os-toast-detail {
+      color: rgba(235, 235, 245, 0.58);
+    }
+    .os-toast-meter-wrap {
+      display: none;
+      width: 100%;
+      height: 4.5px;
+      margin-top: 5.5px;
+      border-radius: 999px;
+      background: rgba(0, 0, 0, 0.085);
+      overflow: hidden;
+      pointer-events: none;
+    }
+    body.dark-theme .os-toast-meter-wrap {
+      background: rgba(255, 255, 255, 0.14);
+    }
+    #osToastPill.has-meter .os-toast-meter-wrap {
+      display: block;
+    }
+    .os-toast-meter-fill {
+      width: 100%;
+      height: 100%;
+      border-radius: 999px;
+      background: linear-gradient(90deg, #0071E3 0%, #00C7BE 100%);
+      transform-origin: left center;
+      transform: scaleX(0);
+      transition: transform 140ms var(--ease-out);
+      will-change: transform;
+      pointer-events: none;
+    }
+    #osToastPill.is-warm .os-toast-meter-fill {
+      background: linear-gradient(90deg, #F59E0B 0%, #FBBF24 100%);
+    }
+    #osToastPill.is-muted .os-toast-meter-fill {
+      background: rgba(142, 142, 147, 0.55);
+    }
+
     #hudPill {
       position: fixed;
       left: 50%;
@@ -527,8 +694,13 @@
       .ghost-btn,
       #speechBubble,
       .alice-caption-card,
-      #miniDockPill {
+      #miniDockPill,
+      #osToastPill,
+      .os-toast-meter-fill {
         transition-duration: 0ms !important;
+      }
+      #osToastPill {
+        transform: translate3d(-50%, 0, 0) scale(1);
       }
     }
   </style>
@@ -554,6 +726,21 @@
   <canvas id="overlayCanvas"></canvas>
 
   <div id="speechBubble" class="prism-capsule"></div>
+
+  <div id="osToastPill" class="prism-capsule" role="status" aria-live="polite" aria-atomic="true">
+    <div id="osToastIconWrap" class="os-toast-icon-wrap" aria-hidden="true">
+      <svg id="osToastIconSvg" class="os-toast-icon-svg" width="16" height="16" viewBox="0 0 20 20" fill="none"></svg>
+    </div>
+    <div class="os-toast-body">
+      <div class="os-toast-head">
+        <span id="osToastTitle" class="os-toast-title">Spacedive OS</span>
+        <span id="osToastDetail" class="os-toast-detail tnum"></span>
+      </div>
+      <div id="osToastMeterWrap" class="os-toast-meter-wrap">
+        <div id="osToastMeterFill" class="os-toast-meter-fill"></div>
+      </div>
+    </div>
+  </div>
 
   <div id="hudPill" class="prism-capsule">
     <span id="hudDot" class="hud-dot"></span>

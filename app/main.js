@@ -735,6 +735,20 @@ function handleBridgeMessage(msg) {
       args: convertDrawArgsToDip(msg.args),
       ttl_s: msg.ttl_ms ? Number(msg.ttl_ms) / 1000 : 4.8,
     };
+  } else if (msg.ui === "os_toast") {
+    const rawLevel =
+      typeof msg.level === "number" && Number.isFinite(msg.level) && msg.level >= 0
+        ? Math.max(0, Math.min(100, msg.level))
+        : undefined;
+    msg = {
+      ...msg,
+      icon: typeof msg.icon === "string" ? msg.icon.trim() : "",
+      title: String(msg.title || msg.summary || msg.label || msg.message || "Spacedive OS").trim(),
+      detail: msg.title
+        ? String(msg.detail ?? msg.subtitle ?? msg.message ?? "").trim()
+        : String(msg.detail ?? msg.subtitle ?? "").trim(),
+      level: rawLevel,
+    };
   }
   broadcastEvent(msg);
 }

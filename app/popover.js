@@ -475,7 +475,7 @@
       const deciderShort = String(connectedDecider || "local").split(":").pop();
       const deciderLabel =
         deciderShort === "local" ? "Local safety decider ready" : `Safety gate (${escapeHtml(deciderShort)})`;
-      const deciderMetric = deciderShort === "local" ? "0 ms" : "v0.4";
+      const deciderMetric = deciderShort === "local" ? "0 ms" : "v0.5";
       telemetryRows.innerHTML = `
         <div class="t-row">
           <span class="t-left"><span class="mark-ok">✓</span>&nbsp; 120Hz GPU DirectComposition</span>
@@ -489,7 +489,7 @@
           <span class="t-left">${connected ? "✓" : "●"}&nbsp; ${
         connected ? `Session 127.0.0.1:${connectedPort} connected` : "Linking local session bridge..."
       }</span>
-          <span class="tnum">${connected ? "v0.4" : String(connectedPort)}</span>
+          <span class="tnum">${connected ? "v0.5" : String(connectedPort)}</span>
         </div>`;
       return;
     }
@@ -530,13 +530,14 @@
       .join("");
   }
 
-  function recordStep(summary) {
+  function recordStep(summary, instantDoneMs) {
     const now = performance.now();
     if (steps.length > 0 && !steps[steps.length - 1].done) {
       steps[steps.length - 1].done = true;
       steps[steps.length - 1].ms = Math.max(12, now - lastStepAt);
     }
-    steps.push({ summary, done: false, ms: 0 });
+    const isDone = typeof instantDoneMs === "number" && Number.isFinite(instantDoneMs) && instantDoneMs > 0;
+    steps.push({ summary, done: isDone, ms: isDone ? instantDoneMs : 0 });
     if (steps.length > 8) steps.shift();
     lastStepAt = now;
     renderSteps();
@@ -830,6 +831,31 @@
           break;
         case "step":
           if (ev.summary) recordStep(ev.summary);
+          break;
+        case "os_toast":
+          if (popoverVisible) {
+            const rawTitle = String(ev.title || ev.summary || ev.label || ev.message || "Spacedive OS").trim();
+            let detail = ev.title
+              ? String(ev.detail ?? ev.subtitle ?? ev.message ?? "").trim()
+              : String(ev.detail ?? ev.subtitle ?? "").trim();
+            const hasLevel = typeof ev.level === "number" && Number.isFinite(ev.level) && ev.level >= 0;
+            if (!detail && hasLevel && !rawTitle.includes("%")) {
+              detail = `${Math.round(Math.max(0, Math.min(100, ev.level)))}%`;
+            }
+            const stepSummary = detail ? `${rawTitle} • ${detail}` : rawTitle;
+            if (!taskTitle) {
+              taskTitle = "OS Symbiosis • v0.5";
+              taskState = "done";
+              taskStartSec = performance.now() / 1000;
+            }
+            const stepMs =
+              typeof ev.elapsed_ms === "number" && ev.elapsed_ms > 0
+                ? ev.elapsed_ms
+                : typeof ev.ms === "number" && ev.ms > 0
+                  ? ev.ms
+                  : 12;
+            recordStep(stepSummary, taskState === "active" ? undefined : stepMs);
+          }
           break;
         case "fly":
           setStatusBadge("Diving", "#0071E3");

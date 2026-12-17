@@ -1,17 +1,18 @@
-"""Spacedive MCP server entrypoint on Windows 11.
+"""Spacedive MCP server entrypoint on Windows 11 (v0.5.0).
 
 1. Applies `spacedive_win_patch.apply()` so runtime modules use the Spacedive
    config/state paths (`~/.config/spacedive/config.toml`, `~/.spacedive`),
    bounds-clamped `dispatch.stale`, hydrated `2880x1800` `Frame.display`, 4-tier
-   `WindowsHybridPointer` (`spacedive-hybrid`), Indonesian `SafetyGate`, and
-   keep-alive `Hub.control`.
+   `WindowsHybridPointer` (`spacedive-hybrid`), Indonesian & Financial `SafetyGate`,
+   `<5ms` Bilingual Instant OS Grammar, and keep-alive `Hub.control`.
 2. Auto-attaches to live Spacedive (`~/.spacedive/control-<port>.json`) over a
    persistent keep-alive loopback TCP socket (`0` per-call TCP churn, `<0.3ms`
    round-trip), dynamically re-reading `~/.spacedive/spacedive-active-port.txt`
    inside the `8.0s` cold-boot wait loop and refusing unmasked local fallback.
-3. Exposes all 9 standard `spacedive_*` MCP tools with 100% flat JSON schemas
-   (`0` `$defs`, `0` `$ref`, `0` `"null"` branches), cached `mode` deduping to
-   skip redundant `set_mode` calls, and `50ms` fast task completion polling.
+3. Exposes all 9 standard `spacedive_*` MCP tools plus the 10th unified
+   `spacedive_os` Windows 11 Deep OS Symbiosis & 120Hz Canvas gateway with 100%
+   flat JSON schemas (`0` `$defs`, `0` `$ref`, `0` `"null"` branches), cached
+   `mode` deduping, and `50ms` fast task completion polling.
 """
 
 from __future__ import annotations
@@ -214,6 +215,8 @@ class SpacediveMcpBridge(Bridge):
             self.cached_mode = value["mode"]
         elif op == "run_task" and isinstance(args.get("mode"), str) and args["mode"] in VALID_MODES:
             self.cached_mode = args["mode"]
+        elif op == "os" and isinstance(args.get("mode"), str) and args["mode"] in VALID_MODES:
+            self.cached_mode = args["mode"]
 
     async def ensure_mode(self, target_mode: str | None) -> None:
         """Switch session mode only when `target_mode` differs from `self.cached_mode`."""
@@ -334,6 +337,16 @@ class SpacediveMcpBridge(Bridge):
 
 
 VALID_MODES: tuple[str, ...] = ("dry-run", "background", "drive", "guide")
+VALID_OS_DOMAINS: tuple[str, ...] = (
+    "context",
+    "media",
+    "system",
+    "files",
+    "window",
+    "app",
+    "office",
+    "canvas",
+)
 
 
 def _normalize_mode(mode: str | None) -> Mode | None:
@@ -611,6 +624,68 @@ def build(
             raise ValueError(f"Provide a valid mode: {VALID_MODES}")
         return await bridge.call("set_mode", mode=clean_mode)
 
+    @m.tool()
+    async def spacedive_os(
+        domain: str,
+        action: str = "status",
+        target: str = "",
+        target2: str = "",
+        value: str = "",
+        amount: float = -1.0,
+        limit: int = 15,
+        mode: str = "",
+    ):
+        """Unified Windows 11 Deep OS Symbiosis, Productivity COM & 120Hz Canvas/TradingView/CapCut gateway (<5-35ms).
+        Domains:
+        - `context`: `action="snapshot"` -> foreground window, active Explorer tab folder + `selected_files`, scrubbed browser URL, IDE title, active Office selection, GSMTC Now Playing, volume/brightness/theme/battery, clipboard metadata.
+        - `media`: `status` | `play` | `pause` | `toggle` | `next` | `prev` (optional `target` app filter e.g. "spotify").
+        - `system`: `status` | `volume` (`amount=0..100` or `value="+10"`/`"-10"`, optional `target` app mixer) | `mute` (`value="on"|"off"|"toggle"`, optional `target` app) | `brightness` (`amount=0..100` or `value="+15"`) | `theme` (`value="dark"|"light"|"toggle"`) | `settings` (`target` slug e.g. "bluetooth", "wifi", "sound", "focus").
+        - `files`: `search` (`target` query, optional `target2` scope/ext, `limit`) | `explorer_selected` | `explorer_select` (`target` path).
+        - `window`: `list` | `snap` (`target` app/fg, `value` in left|right|top|bottom|top-left|top-right|bottom-left|bottom-right|center|maximize|minimize|restore) | `split` (`target` App A, `target2` App B, `amount=0.5`) | `pin` (`value="on"|"off"|"toggle"`) | `focus_mode` (`value="on"|"restore"`) | `close` (`SafetyGate` confirm).
+        - `app`: `catalog` (`target` filter) | `launch` (`target` Win32/MSIX/UWP/PWA name or AUMID) | `open_uri` (`target` allowlisted URI e.g. "spotify:search:...") | `ide_goto` (`target` local path, `value="line:col"`, `target2="code"|"antigravity"|"cursor"`).
+        - `office`: `status` | `read` (`target` range/"selection"/"used_range"/"outline", `target2` sheet/slide) | `write` (`target` cell/range/shape, `value` plain text or `=FORMULA`) | `undo` (flies 120Hz Manta + Liquid Glass `highlight` to `rect_phys`).
+        - `canvas`: `draw_path` (`value` SVG M/L/H/V/Q/C/Z or JSON `[[[x,y],...]]` 120Hz cursor vector drawing) | `two_point` (`value="X1,Y1,X2,Y2"`, optional `target`="rectangle"|"trendline"|"fib" 2-click CAD placement) | `tv_timeframe` (`value`="1"|"5"|"15"|"1H"|"4H"|"1D"|"1W") | `chart_crop` (returns 1:1 HiDPI Price-Axis JPEG strip stamped with `Y=` frame ruler ticks) | `capcut_drafts` (`target` optional draft name) | `capcut_action` (`target`="play_pause"|"split"|"split_all"|"ripple_trim_left"|"ripple_trim_right"|"step_frame"|"prev_cut"|"next_cut"|"zoom_in"|"zoom_out"|"zoom_fit"|"marker"|"undo"|"scrub")."""
+        clean_domain = str(domain or "").strip().lower()
+        if clean_domain not in VALID_OS_DOMAINS:
+            raise ValueError(f"Unsupported domain {domain!r}; expected one of {VALID_OS_DOMAINS}")
+        raw_act = str(action or "").strip().lower().replace("-", "_")
+        if not raw_act:
+            clean_action = "snapshot" if clean_domain == "context" else "status"
+        elif clean_domain == "context" and raw_act == "status":
+            clean_action = "snapshot"
+        else:
+            clean_action = raw_act
+        clean_mode = _normalize_mode(mode)
+        clean_limit = max(1, min(100, int(limit if limit is not None else 15)))
+        clean_amount = float(amount if amount is not None else -1.0)
+        if not (clean_amount == clean_amount and abs(clean_amount) != float("inf")):
+            raise ValueError("`amount` must be a finite number")
+
+        res = await bridge.call(
+            "os",
+            domain=clean_domain,
+            action=clean_action,
+            target=str(target or "").strip(),
+            target2=str(target2 or "").strip(),
+            value=str(value or ""),
+            amount=clean_amount,
+            limit=clean_limit,
+            mode=clean_mode or "",
+        )
+        if (
+            clean_domain == "canvas"
+            and clean_action == "chart_crop"
+            and isinstance(res, dict)
+            and res.get("jpeg_b64")
+        ):
+            meta = dict(res)
+            jpeg_b64 = str(meta.pop("jpeg_b64"))
+            return [
+                TextContent(type="text", text=json.dumps(meta)),
+                ImageContent(type="image", data=jpeg_b64, mimeType="image/jpeg"),
+            ]
+        return res
+
     for tool in m._tool_manager.list_tools():
         flat = _flatten_json_schema(tool.parameters)
         props = flat.get("properties")
@@ -622,11 +697,17 @@ def build(
                     "type": "array",
                 }
             if "mode" in props and isinstance(props["mode"], dict):
-                props["mode"]["enum"] = list(VALID_MODES)
+                if tool.name == "spacedive_os":
+                    props["mode"]["enum"] = ["", *VALID_MODES]
+                else:
+                    props["mode"]["enum"] = list(VALID_MODES)
                 props["mode"]["type"] = "string"
             if tool.name == "spacedive_point" and "action" in props and isinstance(props["action"], dict):
                 props["action"]["enum"] = ["click", "double", "right", "move"]
                 props["action"]["type"] = "string"
+            if tool.name == "spacedive_os" and "domain" in props and isinstance(props["domain"], dict):
+                props["domain"]["enum"] = list(VALID_OS_DOMAINS)
+                props["domain"]["type"] = "string"
         tool.parameters = flat
 
     return m

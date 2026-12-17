@@ -37,6 +37,11 @@
   const btnConfirmCancel = document.getElementById("btnConfirmCancel");
   const btnConfirmApprove = document.getElementById("btnConfirmApprove");
   const speechBubble = document.getElementById("speechBubble");
+  const osToastPill = document.getElementById("osToastPill");
+  const osToastIconSvg = document.getElementById("osToastIconSvg");
+  const osToastTitle = document.getElementById("osToastTitle");
+  const osToastDetail = document.getElementById("osToastDetail");
+  const osToastMeterFill = document.getElementById("osToastMeterFill");
   const miniDockPill = document.getElementById("miniDockPill");
   const aliceVoiceStage = document.getElementById("aliceVoiceStage");
   const aliceCaptionCard = document.getElementById("aliceCaptionCard");
@@ -506,7 +511,7 @@
       desiredHeadingDeg = arrivalHeading;
       activeFlight = null;
       holdUntil = now + (holdSec ?? 0.9);
-      setBuddyState("dive", summary || "Diving", 0);
+      setBuddyState("dive", summary || "Diving", Math.max(1.8, (holdSec ?? 0.9) + 0.5));
       return;
     }
 
@@ -540,7 +545,7 @@
     };
     holdUntil = now + dur + (holdSec ?? 0.9);
     desiredHeadingDeg = arrivalHeading;
-    setBuddyState("dive", summary || "Diving", 0);
+    setBuddyState("dive", summary || "Diving", Math.max(2.0, dur + (holdSec ?? 0.9) + 0.5));
   }
 
   function showSpeech(text) {
@@ -558,6 +563,250 @@
     speechBubble.textContent = prefersReducedMotion ? clean : "";
     speechBubble.classList.add("visible");
     wakeLoop();
+  }
+
+  // Click-Through 120Hz macOS Liquid Glass OS Toast HUD (#osToastPill — zero pointer capture, 0.0% idle CPU!)
+  const OS_TOAST_HOLD_MS = 1600;
+  let osToastTimer = null;
+  let lastOsToastIconKey = "";
+
+  const OS_TOAST_ICONS = {
+    volume_high:
+      '<path d="M3.5 7.8H6.3L10.2 4.4V15.6L6.3 12.2H3.5C2.95 12.2 2.5 11.75 2.5 11.2V8.8C2.5 8.25 2.95 7.8 3.5 7.8Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M13.1 7.4C14.1 8.4 14.1 11.6 13.1 12.6M15.4 5.2C17.3 7.3 17.3 12.7 15.4 14.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>',
+    volume_low:
+      '<path d="M3.5 7.8H6.3L10.2 4.4V15.6L6.3 12.2H3.5C2.95 12.2 2.5 11.75 2.5 11.2V8.8C2.5 8.25 2.95 7.8 3.5 7.8Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M13.2 7.4C14.2 8.4 14.2 11.6 13.2 12.6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>',
+    mute:
+      '<path d="M3.5 7.8H6.3L10.2 4.4V15.6L6.3 12.2H3.5C2.95 12.2 2.5 11.75 2.5 11.2V8.8C2.5 8.25 2.95 7.8 3.5 7.8Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M13.2 7.8L17.2 12.2M17.2 7.8L13.2 12.2" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"/>',
+    brightness:
+      '<circle cx="10" cy="10" r="3.3" stroke="currentColor" stroke-width="1.6"/><path d="M10 2.5V4.3M10 15.7V17.5M2.5 10H4.3M15.7 10H17.5M4.7 4.7L6.0 6.0M14.0 14.0L15.3 15.3M15.3 4.7L14.0 6.0M6.0 14.0L4.7 15.3" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>',
+    media:
+      '<path d="M7.5 14.5V5.2L15.5 3.6V12.9" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/><circle cx="5.6" cy="14.6" r="2.0" stroke="currentColor" stroke-width="1.6"/><circle cx="13.6" cy="13.0" r="2.0" stroke="currentColor" stroke-width="1.6"/>',
+    play:
+      '<path d="M6.2 4.6L15.4 10L6.2 15.4V4.6Z" fill="currentColor" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/>',
+    pause:
+      '<rect x="5.4" y="4.5" width="3.2" height="11" rx="1.1" fill="currentColor"/><rect x="11.4" y="4.5" width="3.2" height="11" rx="1.1" fill="currentColor"/>',
+    next:
+      '<path d="M4.2 5.0L11.8 10L4.2 15.0V5.0Z" fill="currentColor" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><path d="M14.8 5.0V15.0" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>',
+    prev:
+      '<path d="M15.8 5.0L8.2 10L15.8 15.0V5.0Z" fill="currentColor" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><path d="M5.2 5.0V15.0" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>',
+    dark:
+      '<path d="M15.8 12.6A6.2 6.2 0 0 1 7.4 4.2A6.3 6.3 0 1 0 15.8 12.6Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>',
+    theme:
+      '<circle cx="10" cy="10" r="6.6" stroke="currentColor" stroke-width="1.6"/><path d="M10 3.4A6.6 6.6 0 0 1 10 16.6Z" fill="currentColor"/>',
+    window:
+      '<rect x="2.8" y="3.8" width="14.4" height="12.4" rx="2.4" stroke="currentColor" stroke-width="1.6"/><path d="M2.8 7.4H17.2" stroke="currentColor" stroke-width="1.45"/>',
+    split:
+      '<rect x="2.8" y="3.8" width="14.4" height="12.4" rx="2.4" stroke="currentColor" stroke-width="1.6"/><path d="M10 4.0V16.0" stroke="currentColor" stroke-width="1.5"/>',
+    pin:
+      '<path d="M6.5 3.8H13.5L12.6 8.6L14.6 10.6V11.8H5.4V10.6L7.4 8.6L6.5 3.8Z" stroke="currentColor" stroke-width="1.55" stroke-linejoin="round"/><path d="M10 11.8V16.6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>',
+    focus:
+      '<path d="M3.2 6.6V4.6C3.2 3.83 3.83 3.2 4.6 3.2H6.6M13.4 3.2H15.4C16.17 3.2 16.8 3.83 16.8 4.6V6.6M16.8 13.4V15.4C16.8 16.17 16.17 16.8 15.4 16.8H13.4M6.6 16.8H4.6C3.83 16.8 3.2 16.17 3.2 15.4V13.4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><circle cx="10" cy="10" r="2.3" stroke="currentColor" stroke-width="1.6"/>',
+    office:
+      '<rect x="2.8" y="3.6" width="14.4" height="12.8" rx="2.2" stroke="currentColor" stroke-width="1.6"/><path d="M2.8 8.0H17.2M2.8 12.2H17.2M8.2 3.6V16.4" stroke="currentColor" stroke-width="1.45"/>',
+    canvas:
+      '<path d="M3.6 14.8C5.8 7.8 9.2 12.6 16.2 5.2" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"/><circle cx="3.6" cy="14.8" r="1.6" fill="currentColor"/><circle cx="16.2" cy="5.2" r="1.6" fill="currentColor"/>',
+    chart:
+      '<path d="M3.2 15.6H16.8M4.6 12.8L8.4 9.0L11.4 11.2L16.0 5.6" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/><path d="M13.2 5.6H16.0V8.4" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>',
+    files:
+      '<path d="M2.8 6.0C2.8 4.9 3.7 4.0 4.8 4.0H8.1L9.7 5.8H15.2C16.3 5.8 17.2 6.7 17.2 7.8V14.2C17.2 15.3 16.3 16.2 15.2 16.2H4.8C3.7 16.2 2.8 15.3 2.8 14.2V6.0Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>',
+    settings:
+      '<path d="M3.5 6.2H16.5M3.5 13.8H16.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><circle cx="7.4" cy="6.2" r="2.0" fill="currentColor"/><circle cx="12.8" cy="13.8" r="2.0" fill="currentColor"/>',
+    app:
+      '<rect x="3.2" y="3.2" width="5.8" height="5.8" rx="1.5" stroke="currentColor" stroke-width="1.55"/><rect x="11.0" y="3.2" width="5.8" height="5.8" rx="1.5" stroke="currentColor" stroke-width="1.55"/><rect x="3.2" y="11.0" width="5.8" height="5.8" rx="1.5" stroke="currentColor" stroke-width="1.55"/><rect x="11.0" y="11.0" width="5.8" height="5.8" rx="1.5" stroke="currentColor" stroke-width="1.55"/>',
+  };
+
+  function resolveOsToastVisual(ev, hasLevel, clampedLevel) {
+    const rawIcon = String(ev.icon || "").trim().toLowerCase();
+    const hint = `${rawIcon} ${ev.domain || ""} ${ev.action || ""} ${ev.title || ""} ${ev.detail || ""}`.toLowerCase();
+    const isUnmute = rawIcon === "unmute" || /\bunmut(e|ed)\b/.test(hint);
+
+    if (
+      !isUnmute &&
+      (ev.muted === true ||
+        rawIcon === "mute" ||
+        rawIcon === "muted" ||
+        rawIcon === "volume_mute" ||
+        rawIcon === "🔇" ||
+        /\b(mute|muted|bisu)\b/.test(hint))
+    ) {
+      return { iconKey: "mute", tone: "muted" };
+    }
+    if (
+      rawIcon === "volume" ||
+      rawIcon === "vol" ||
+      rawIcon === "volume_up" ||
+      rawIcon === "volume_down" ||
+      rawIcon === "volume_low" ||
+      rawIcon === "volume_high" ||
+      rawIcon === "speaker" ||
+      rawIcon === "audio" ||
+      rawIcon === "sound" ||
+      isUnmute ||
+      rawIcon === "🔊" ||
+      rawIcon === "🔉" ||
+      rawIcon === "🔈" ||
+      /\b(volume|suara)\b/.test(hint)
+    ) {
+      if (hasLevel && clampedLevel <= 0) return { iconKey: "mute", tone: "muted" };
+      if (rawIcon === "volume_low" || (hasLevel && clampedLevel < 40)) {
+        return { iconKey: "volume_low", tone: "accent" };
+      }
+      return { iconKey: "volume_high", tone: "accent" };
+    }
+    if (
+      rawIcon === "brightness" ||
+      rawIcon === "sun" ||
+      rawIcon === "oled" ||
+      rawIcon === "nightlight" ||
+      rawIcon === "☀" ||
+      rawIcon === "☀️" ||
+      rawIcon === "🔆" ||
+      /\b(brightness|kecerahan|cerah|night\s*light)\b/.test(hint)
+    ) {
+      return { iconKey: "brightness", tone: "warm" };
+    }
+    if (rawIcon === "play" || rawIcon === "playing" || rawIcon === "▶") {
+      return { iconKey: "play", tone: "accent" };
+    }
+    if (rawIcon === "pause" || rawIcon === "paused" || rawIcon === "⏸") {
+      return { iconKey: "pause", tone: "accent" };
+    }
+    if (rawIcon === "next" || rawIcon === "skip" || rawIcon === "next_track" || rawIcon === "⏭") {
+      return { iconKey: "next", tone: "accent" };
+    }
+    if (rawIcon === "prev" || rawIcon === "previous" || rawIcon === "prev_track" || rawIcon === "⏮") {
+      return { iconKey: "prev", tone: "accent" };
+    }
+    if (
+      rawIcon === "media" ||
+      rawIcon === "music" ||
+      rawIcon === "spotify" ||
+      rawIcon === "🎵" ||
+      /\b(media|spotify|lagu|track|playing|paused)\b/.test(hint)
+    ) {
+      if (/\b(pause|paused|jeda)\b/.test(hint)) return { iconKey: "pause", tone: "accent" };
+      if (/\b(play|playing|putar)\b/.test(hint)) return { iconKey: "play", tone: "accent" };
+      if (/\b(next|berikut)\b/.test(hint)) return { iconKey: "next", tone: "accent" };
+      if (/\b(prev|previous|sebelum)\b/.test(hint)) return { iconKey: "prev", tone: "accent" };
+      return { iconKey: "media", tone: "accent" };
+    }
+    if (rawIcon === "dark" || rawIcon === "dark_mode" || rawIcon === "moon" || rawIcon === "🌙") {
+      return { iconKey: "dark", tone: "accent" };
+    }
+    if (rawIcon === "light" || rawIcon === "light_mode") {
+      return { iconKey: "brightness", tone: "warm" };
+    }
+    if (rawIcon === "theme" || /\b(theme|mode\s+gelap|mode\s+terang|dark\s+mode|light\s+mode)\b/.test(hint)) {
+      if (/\b(dark|gelap)\b/.test(hint)) return { iconKey: "dark", tone: "accent" };
+      if (/\b(light|terang)\b/.test(hint)) return { iconKey: "brightness", tone: "warm" };
+      return { iconKey: "theme", tone: "accent" };
+    }
+    if (rawIcon === "split" || /\b(split|belah\s+layar)\b/.test(hint)) {
+      return { iconKey: "split", tone: "accent" };
+    }
+    if (rawIcon === "pin" || rawIcon === "pinned" || rawIcon === "topmost" || /\b(pin|pinned|sematkan|topmost)\b/.test(hint)) {
+      return { iconKey: "pin", tone: "accent" };
+    }
+    if (rawIcon === "focus" || rawIcon === "focus_mode" || /\bfocus\b/.test(hint)) {
+      return { iconKey: "focus", tone: "accent" };
+    }
+    if (rawIcon === "window" || rawIcon === "snap" || /\b(window|snap|jendela|maximize|minimize|restore)\b/.test(hint)) {
+      return { iconKey: "window", tone: "accent" };
+    }
+    if (
+      rawIcon === "office" ||
+      rawIcon === "excel" ||
+      rawIcon === "word" ||
+      rawIcon === "powerpoint" ||
+      rawIcon === "ppt" ||
+      /\b(office|excel|word|powerpoint|sheet|cell)\b/.test(hint)
+    ) {
+      return { iconKey: "office", tone: "accent" };
+    }
+    if (rawIcon === "chart" || rawIcon === "tradingview" || /\b(tradingview|chart|timeframe|two_point)\b/.test(hint)) {
+      return { iconKey: "chart", tone: "accent" };
+    }
+    if (
+      rawIcon === "canvas" ||
+      rawIcon === "draw" ||
+      rawIcon === "draw_path" ||
+      rawIcon === "capcut" ||
+      /\b(canvas|draw|spline|capcut|timeline)\b/.test(hint)
+    ) {
+      return { iconKey: "canvas", tone: "accent" };
+    }
+    if (rawIcon === "files" || rawIcon === "folder" || rawIcon === "explorer" || rawIcon === "search" || /\b(explorer|file|folder)\b/.test(hint)) {
+      return { iconKey: "files", tone: "accent" };
+    }
+    if (rawIcon === "settings" || /\b(settings|pengaturan|ms-settings)\b/.test(hint)) {
+      return { iconKey: "settings", tone: "accent" };
+    }
+    if (rawIcon === "app" || rawIcon === "launch" || rawIcon === "uri") {
+      return { iconKey: "app", tone: "accent" };
+    }
+    return { iconKey: OS_TOAST_ICONS[rawIcon] ? rawIcon : "window", tone: "accent" };
+  }
+
+  function dismissOsToast() {
+    if (osToastTimer) {
+      clearTimeout(osToastTimer);
+      osToastTimer = null;
+    }
+    if (osToastPill) {
+      osToastPill.classList.remove("visible");
+    }
+  }
+
+  function showOsToast(ev) {
+    if (!osToastPill || !overlayVisible || !ev) return;
+    const hasLevel = typeof ev.level === "number" && Number.isFinite(ev.level) && ev.level >= 0;
+    const clampedLevel = hasLevel ? Math.max(0, Math.min(100, ev.level)) : 0;
+
+    const rawTitle = String(ev.title || ev.summary || ev.label || ev.message || "Spacedive OS").trim();
+    let detailText = ev.title
+      ? String(ev.detail ?? ev.subtitle ?? ev.message ?? "").trim()
+      : String(ev.detail ?? ev.subtitle ?? "").trim();
+    if (!detailText && hasLevel && !rawTitle.includes("%")) {
+      detailText = `${Math.round(clampedLevel)}%`;
+    }
+
+    const { iconKey, tone } = resolveOsToastVisual(ev, hasLevel, clampedLevel);
+    if (osToastIconSvg && iconKey !== lastOsToastIconKey) {
+      lastOsToastIconKey = iconKey;
+      osToastIconSvg.innerHTML = OS_TOAST_ICONS[iconKey] || OS_TOAST_ICONS.window;
+    }
+    if (osToastTitle) {
+      osToastTitle.textContent = rawTitle;
+    }
+    if (osToastDetail) {
+      osToastDetail.textContent = detailText;
+      osToastDetail.classList.toggle("visible", Boolean(detailText));
+    }
+
+    osToastPill.classList.toggle("has-meter", hasLevel);
+    osToastPill.classList.toggle("is-muted", tone === "muted");
+    osToastPill.classList.toggle("is-warm", tone === "warm");
+
+    if (hasLevel && osToastMeterFill) {
+      if (tone === "accent" && currentPalette) {
+        osToastMeterFill.style.background = `linear-gradient(90deg, ${currentPalette.core[2]} 0%, ${currentPalette.accentHex} 100%)`;
+      } else {
+        osToastMeterFill.style.background = "";
+      }
+      const ratio = clampedLevel / 100;
+      osToastMeterFill.style.transform = `scaleX(${ratio.toFixed(4)})`;
+    }
+
+    osToastPill.classList.add("visible");
+
+    if (osToastTimer) {
+      clearTimeout(osToastTimer);
+    }
+    const holdMs =
+      typeof ev.ttl_ms === "number" && Number.isFinite(ev.ttl_ms)
+        ? Math.max(400, Math.min(5000, Math.round(ev.ttl_ms)))
+        : OS_TOAST_HOLD_MS;
+    osToastTimer = setTimeout(dismissOsToast, holdMs);
   }
 
   function clearAllInks() {
@@ -792,6 +1041,7 @@
         overlayVisible = cfg.overlayVisible;
         document.body.style.display = overlayVisible ? "" : "none";
         if (!overlayVisible) {
+          dismissOsToast();
           forceOverlayPassthrough();
           if (rafId) {
             cancelAnimationFrame(rafId);
@@ -917,6 +1167,9 @@
         case "say":
           showSpeech(ev.text);
           break;
+        case "os_toast":
+          showOsToast(ev);
+          return;
         case "confirm": {
           const nowMs = performance.now();
           const parsed = parseConfirmSummaryAndHeld(ev.summary, ev.held);

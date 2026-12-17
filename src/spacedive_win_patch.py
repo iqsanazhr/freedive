@@ -1,4 +1,4 @@
-"""User-space Windows 11 runtime patches for Spacedive (v0.4.0).
+"""User-space Windows 11 runtime patches for Spacedive (v0.5.0).
 
 The underlying Python runtime lives in read-only Windows Program Files or an
 engine source checkout (`SPACEDIVE_ENGINE_SRC`, falling back to `D:\\freefall\\src`).
@@ -12,7 +12,7 @@ sessions or exposes MCP tools:
    legacy fallback, `~/.spacedive/control-<port>.json`, `~/.spacedive` `data_dir`,
    `SPACEDIVE_*` environment overrides, `MissingKey` Spacedive remediation).
 2. Bounds-clamped 17x17 RGB stale-target crop comparison (`mean_diff >= 24.0`)
-   with `READS_ITS_FRAME` (`"inspect"`) exemption.
+   with `READS_ITS_FRAME` (`"inspect"`, `"draw_path"`) exemption.
 3. `_WinTableHolder`: full `ElementStore`-compatible `.for_frame()` and
    `.wait_for(..., timeout=0.3)` enforcing `tbl.frame_seq >= seq` and clearing stale
    tables on window changes or timeouts.
@@ -21,11 +21,12 @@ sessions or exposes MCP tools:
 5. 4-Layer `WindowsHybridPointer` (`name = "spacedive-hybrid"`: Tier 1 UIA `<15ms`
    -> Tier 1.5 text-only choice -> Tier 2 `mixed_omni_som.build_mixed_som` Set-of-Mark
    `#N` overlay -> strictly gated Tier 3 `native.crop` 1:1 HiDPI `640x400` patch).
-6. Prompt-injection fencing (`<<<UNTRUSTED UIA DATA>>>`), comprehensive Indonesian
-   `LocalDecider` risk & back-out lexicon, `HybridWindowsSafetyDecider` routing
-   unmapped raw pixel clicks (`under == ""`) and `open` to `cfg.decider`,
-   `GLOBAL_COMBOS["windows"]` hotkey protection, graceful `_win32_exit_with_app`,
-   persistent keep-alive `Hub.control`, and `SemanticSkillStore` `<200ms` replay.
+6. Prompt-injection fencing (`<<<UNTRUSTED UIA DATA>>>`), hardened Windows URI
+   allowlist (`open_links.link_error`), 120Hz `draw_path` & `two_point` DSL verbs,
+   `<5ms` Bilingual (`ID` + `EN`) Instant OS Grammar, `1.2s` TTL fenced Live Windows 11
+   OS Context hint, comprehensive Indonesian & Financial `SafetyGate` (`>= 0.95`
+   mandatory confirm on buy/sell/order/close/overwrite), persistent keep-alive
+   `Hub.control` (`op="os"` -> `"os.call"`), and `SemanticSkillStore` `<200ms` replay.
 """
 
 from __future__ import annotations
@@ -46,6 +47,8 @@ import sys
 import threading
 import time
 from typing import Any, Sequence
+from urllib.parse import unquote as _url_unquote, urlsplit as _urlsplit
+import uuid
 
 
 def ensure_engine_src_on_path() -> str | None:
@@ -98,11 +101,14 @@ import freefall.brain as _brain_pkg
 import freefall.brain.loop as _loop_mod
 import freefall.brain.prompt as _prompt_mod
 import freefall.cli as _cli_mod
+import freefall.commands as _commands_mod
 import freefall.config as _config_mod
 import freefall.decide as _decide_pkg
 import freefall.decide.local as _local_decide_mod
 import freefall.instant as _instant_mod
 import freefall.live.resolve as _resolve_mod
+import freefall.open_links as _open_links_mod
+import freefall.safety.gate as _gate_mod
 import freefall.server as _server_pkg
 import freefall.server.dispatch as _dispatch_mod
 import freefall.server.session as _session_mod
@@ -133,9 +139,11 @@ UNTRUSTED_UIA_OPEN = "<<<UNTRUSTED UIA DATA>>>"
 UNTRUSTED_UIA_CLOSE = "<<<END UNTRUSTED UIA DATA>>>"
 
 WINDOWS_OPEN_COMMAND_LINE = (
-    'open "Name"               (open an app, folder, or https/mailto link, or switch to an app: '
-    'open "Notepad", open "Chrome", open "Downloads", open "https://example.com")\n'
+    'open "Name"               (open an app, folder, or allowlisted URI/link, or switch to an app: '
+    'open "Notepad", open "Spotify", open "Downloads", open "spotify:search:hindia", open "ms-settings:bluetooth")\n'
     "copy X Y W H              (copy that part of the screenshot to the clipboard as a picture; paste it with press ctrl+v)\n"
+    'draw_path "M X Y ..."     (draw smooth 120Hz vector SVG M/L/H/V/Q/C/Z or JSON [[[x,y],...]] strokes on canvas)\n'
+    "two_point X1 Y1 X2 Y2     (2-click CAD placement: click X1 Y1, hover-glide 120Hz without dragging to X2 Y2, click X2 Y2)\n"
 )
 
 _WINDOWS_START_LINE = (
@@ -184,8 +192,14 @@ _ORIG_WINDOWS_POST: Any = None
 _ORIG_EXEC_POST_EVENTS = _exec_mod.Executor._post_events
 _ORIG_SESSION_POINTER = _session_mod.Session.pointer
 _ORIG_SESSION_RECEIVE = _session_mod.Session.receive
+_ORIG_SESSION_RUN_INSTANT = _session_mod.Session.run_instant
 _ORIG_INSTANT_MATCH = _instant_mod.match
 _ORIG_INSTANT_PLAN = _instant_mod.plan
+_ORIG_OPEN_LINK_ERROR = _open_links_mod.link_error
+_ORIG_PARSE_LINE = _commands_mod.parse_line
+_ORIG_GRID_TO_FRAME = _commands_mod.grid_to_frame
+_ORIG_FORMAT_COMMAND = _commands_mod.format_command
+_ORIG_LOCAL_RISKY_PATTERN = _local_decide_mod.RISKY.pattern
 
 SPACEDIVE_STATE_DIR = Path.home() / ".spacedive"
 SPACEDIVE_CONFIG_PATH = Path.home() / ".config" / "spacedive" / "config.toml"
@@ -286,10 +300,458 @@ def _patched_instant_plan(
     height: int,
     pointer: tuple[int, int] | None = None,
 ) -> list[str]:
+    if getattr(intent, "kind", "") == "os":
+        parsed_os = parse_instant_os_intent(intent)
+        if parsed_os is not None:
+            dom = parsed_os.get("domain", "os")
+            act = parsed_os.get("action", "status")
+            tgt = parsed_os.get("target", "")
+            val = parsed_os.get("value", "")
+            return [f'note "os:{dom}.{act} {tgt} {val}"'.strip()]
     try:
         return _ORIG_INSTANT_PLAN(intent, width, height, pointer=pointer)
     except _instant_mod.InstantError as exc:
         raise _instant_mod.InstantError(str(exc).replace("Freefall", "Spacedive")) from None
+
+
+# --------------------- Hardened Windows URI Allowlist & 44 Build 26300 Settings
+ALLOWED_WINDOWS_URI_SCHEMES: frozenset[str] = frozenset(
+    {
+        "http",
+        "https",
+        "mailto",
+        "microsoft-edge",
+        "spotify",
+        "vscode",
+        "antigravity-ide",
+        "cursor",
+        "windsurf",
+        "tradingview",
+        "figma",
+        "ms-settings",
+        "ms-clock",
+        "ms-todo",
+        "ms-screenclip",
+        "ms-screensketch",
+        "calculator",
+        "ms-calculator",
+        "msnweather",
+        "bingweather",
+        "ms-photos",
+        "ms-media-player",
+        "ms-windows-store",
+        "microsoft.windows.camera",
+        "ms-phone",
+        "whatsapp",
+        "tg",
+        "discord",
+        "msteams",
+        "ms-outlook",
+    }
+)
+
+BLOCKED_WINDOWS_URI_SCHEMES: frozenset[str] = frozenset(
+    {
+        "ms-msdt",
+        "search-ms",
+        "search",
+        "ms-appinstaller",
+        "ms-officecmd",
+        "onenote-cmd",
+        "ms-whiteboard-cmd",
+        "x-cmdpal",
+        "file",
+        "ftp",
+        "mk",
+        "res",
+        "javascript",
+        "vbscript",
+        "data",
+        "telnet",
+        "rlogin",
+        "tn3270",
+        "ldap",
+        "steam",
+        "capcut",
+        "vm",
+        "vmrc",
+        "vms",
+    }
+)
+
+_DANGEROUS_LOCAL_EXTS: frozenset[str] = frozenset(
+    {
+        ".bat",
+        ".cmd",
+        ".ps1",
+        ".psm1",
+        ".psd1",
+        ".vbs",
+        ".vbe",
+        ".js",
+        ".jse",
+        ".wsf",
+        ".wsh",
+        ".hta",
+        ".reg",
+        ".msi",
+        ".msp",
+        ".exe",
+        ".scr",
+        ".com",
+        ".pif",
+        ".cpl",
+        ".msc",
+        ".jar",
+        ".dll",
+        ".sys",
+        ".lnk",
+        ".url",
+        ".chm",
+    }
+)
+
+_URI_FORBIDDEN_CHARS_RE = re.compile(r'[\x00-\x20\x7f"<>\\\'`|^{}]|%(?![0-9a-fA-F]{2})')
+_URI_ENCODED_BREAKOUT_RE = re.compile(r"%(?:00|0a|0d|22|5c)", re.I)
+_URI_FLAG_TOKEN_RE = re.compile(r"(?:^|[:/?&#=+])--[A-Za-z0-9_-]*|(?:%20|\+)--[A-Za-z0-9_-]", re.I)
+_SPOTIFY_URI_RE = re.compile(
+    r"^spotify:(?:search:[A-Za-z0-9%._+\-:]+|"
+    r"(?:track|album|artist|playlist|episode|show):[A-Za-z0-9]+(?:\?context=spotify:[A-Za-z0-9:]+)?|"
+    r"collection(?::(?:tracks|albums|artists|playlists|podcasts))?|home)?$",
+    re.I,
+)
+_IDE_FILE_URI_RE = re.compile(
+    r"^(?:vscode|antigravity-ide|cursor|windsurf)://file/[A-Za-z]:/[^?#\"'<>\\|]+$",
+    re.I,
+)
+_MS_SETTINGS_URI_RE = re.compile(r"^ms-settings:[A-Za-z0-9_-]*$", re.I)
+_MS_CLOCK_URI_RE = re.compile(r"^ms-clock:(?:focus|timer|alarm|stopwatch)?$", re.I)
+_MS_TODO_URI_RE = re.compile(r"^ms-todo:(?:myday|important|planned|tasks)?$", re.I)
+_EMPTY_PAYLOAD_SCHEMES: frozenset[str] = frozenset(
+    {
+        "calculator",
+        "ms-calculator",
+        "ms-screenclip",
+        "ms-screensketch",
+        "msnweather",
+        "bingweather",
+        "ms-photos",
+        "ms-media-player",
+        "ms-windows-store",
+        "microsoft.windows.camera",
+        "ms-phone",
+    }
+)
+
+# 44 Binary-verified Windows 11 Build 26300 `ms-settings:` bilingual slug map
+SETTINGS_SLUG_MAP: dict[str, str] = {
+    # 1. Connectivity (9)
+    "bluetooth": "ms-settings:bluetooth",
+    "devices": "ms-settings:connecteddevices",
+    "connecteddevices": "ms-settings:connecteddevices",
+    "perangkat": "ms-settings:connecteddevices",
+    "wifi": "ms-settings:network-wifi",
+    "wi-fi": "ms-settings:network-wifi",
+    "network-wifi": "ms-settings:network-wifi",
+    "network": "ms-settings:network-status",
+    "network-status": "ms-settings:network-status",
+    "jaringan": "ms-settings:network-status",
+    "internet": "ms-settings:network-status",
+    "ethernet": "ms-settings:network-ethernet",
+    "network-ethernet": "ms-settings:network-ethernet",
+    "lan": "ms-settings:network-ethernet",
+    "vpn": "ms-settings:network-vpn",
+    "network-vpn": "ms-settings:network-vpn",
+    "hotspot": "ms-settings:network-mobilehotspot",
+    "mobilehotspot": "ms-settings:network-mobilehotspot",
+    "network-mobilehotspot": "ms-settings:network-mobilehotspot",
+    "tethering": "ms-settings:network-mobilehotspot",
+    "airplane": "ms-settings:network-airplanemode",
+    "airplane mode": "ms-settings:network-airplanemode",
+    "network-airplanemode": "ms-settings:network-airplanemode",
+    "mode pesawat": "ms-settings:network-airplanemode",
+    "pesawat": "ms-settings:network-airplanemode",
+    "proxy": "ms-settings:network-proxy",
+    "network-proxy": "ms-settings:network-proxy",
+    # 2. Audio & Display (8)
+    "sound": "ms-settings:sound",
+    "suara": "ms-settings:sound",
+    "audio": "ms-settings:sound",
+    "sound-devices": "ms-settings:sound-devices",
+    "sound devices": "ms-settings:sound-devices",
+    "perangkat audio": "ms-settings:sound-devices",
+    "perangkat suara": "ms-settings:sound-devices",
+    "apps-volume": "ms-settings:apps-volume",
+    "volume mixer": "ms-settings:apps-volume",
+    "mixer": "ms-settings:apps-volume",
+    "mixer aplikasi": "ms-settings:apps-volume",
+    "volume aplikasi": "ms-settings:apps-volume",
+    "display": "ms-settings:display",
+    "layar": "ms-settings:display",
+    "tampilan": "ms-settings:display",
+    "nightlight": "ms-settings:nightlight",
+    "night light": "ms-settings:nightlight",
+    "cahaya malam": "ms-settings:nightlight",
+    "mode malam": "ms-settings:nightlight",
+    "hdr": "ms-settings:display-hdr",
+    "display-hdr": "ms-settings:display-hdr",
+    "refresh-rate": "ms-settings:display-advanced",
+    "refresh rate": "ms-settings:display-advanced",
+    "120hz": "ms-settings:display-advanced",
+    "display-advanced": "ms-settings:display-advanced",
+    "layar lanjutan": "ms-settings:display-advanced",
+    "graphics": "ms-settings:display-advancedgraphics",
+    "display-advancedgraphics": "ms-settings:display-advancedgraphics",
+    "gpu": "ms-settings:display-advancedgraphics",
+    "grafis": "ms-settings:display-advancedgraphics",
+    # 3. Power, Storage & System (10)
+    "battery": "ms-settings:batterysaver",
+    "baterai": "ms-settings:batterysaver",
+    "batterysaver": "ms-settings:batterysaver",
+    "hemat baterai": "ms-settings:batterysaver",
+    "battery-usage": "ms-settings:batterysaver-usagedetails",
+    "battery usage": "ms-settings:batterysaver-usagedetails",
+    "batterysaver-usagedetails": "ms-settings:batterysaver-usagedetails",
+    "penggunaan baterai": "ms-settings:batterysaver-usagedetails",
+    "power": "ms-settings:powersleep",
+    "powersleep": "ms-settings:powersleep",
+    "daya": "ms-settings:powersleep",
+    "sleep": "ms-settings:powersleep",
+    "tidur": "ms-settings:powersleep",
+    "storage": "ms-settings:storagesense",
+    "storagesense": "ms-settings:storagesense",
+    "penyimpanan": "ms-settings:storagesense",
+    "disks": "ms-settings:disksandvolumes",
+    "disk": "ms-settings:disksandvolumes",
+    "disksandvolumes": "ms-settings:disksandvolumes",
+    "partisi": "ms-settings:disksandvolumes",
+    "notifications": "ms-settings:notifications",
+    "notifikasi": "ms-settings:notifications",
+    "pemberitahuan": "ms-settings:notifications",
+    "focus": "ms-settings:quiethours",
+    "quiethours": "ms-settings:quiethours",
+    "fokus": "ms-settings:quiethours",
+    "dnd": "ms-settings:quiethours",
+    "do not disturb": "ms-settings:quiethours",
+    "jangan ganggu": "ms-settings:quiethours",
+    "multitasking": "ms-settings:multitasking",
+    "snap": "ms-settings:multitasking",
+    "belah layar": "ms-settings:multitasking",
+    "clipboard": "ms-settings:clipboard",
+    "papan klip": "ms-settings:clipboard",
+    "about": "ms-settings:about",
+    "spesifikasi": "ms-settings:about",
+    "tentang": "ms-settings:about",
+    "tentang pc": "ms-settings:about",
+    # 4. Personalization & Apps (9)
+    "personalization": "ms-settings:personalization",
+    "personalisasi": "ms-settings:personalization",
+    "wallpaper": "ms-settings:personalization-background",
+    "background": "ms-settings:personalization-background",
+    "personalization-background": "ms-settings:personalization-background",
+    "latar belakang": "ms-settings:personalization-background",
+    "colors": "ms-settings:colors",
+    "warna": "ms-settings:colors",
+    "tema gelap": "ms-settings:colors",
+    "themes": "ms-settings:themes",
+    "tema": "ms-settings:themes",
+    "taskbar": "ms-settings:taskbar",
+    "bilah tugas": "ms-settings:taskbar",
+    "lockscreen": "ms-settings:lockscreen",
+    "lock screen": "ms-settings:lockscreen",
+    "layar kunci": "ms-settings:lockscreen",
+    "installed-apps": "ms-settings:installed-apps",
+    "installed apps": "ms-settings:installed-apps",
+    "apps": "ms-settings:installed-apps",
+    "aplikasi": "ms-settings:installed-apps",
+    "aplikasi terinstal": "ms-settings:installed-apps",
+    "uninstall": "ms-settings:installed-apps",
+    "default-apps": "ms-settings:defaultapps",
+    "default apps": "ms-settings:defaultapps",
+    "defaultapps": "ms-settings:defaultapps",
+    "aplikasi default": "ms-settings:defaultapps",
+    "startup": "ms-settings:startupapps",
+    "startupapps": "ms-settings:startupapps",
+    "startup apps": "ms-settings:startupapps",
+    "aplikasi awal": "ms-settings:startupapps",
+    # 5. Update, Security, Input & Privacy (8)
+    "update": "ms-settings:windowsupdate",
+    "windows update": "ms-settings:windowsupdate",
+    "windowsupdate": "ms-settings:windowsupdate",
+    "pembaruan": "ms-settings:windowsupdate",
+    "security": "ms-settings:windowsdefender",
+    "defender": "ms-settings:windowsdefender",
+    "windowsdefender": "ms-settings:windowsdefender",
+    "keamanan": "ms-settings:windowsdefender",
+    "date-time": "ms-settings:dateandtime",
+    "date and time": "ms-settings:dateandtime",
+    "dateandtime": "ms-settings:dateandtime",
+    "tanggal": "ms-settings:dateandtime",
+    "jam": "ms-settings:dateandtime",
+    "waktu": "ms-settings:dateandtime",
+    "language": "ms-settings:regionlanguage",
+    "regionlanguage": "ms-settings:regionlanguage",
+    "bahasa": "ms-settings:regionlanguage",
+    "touchpad": "ms-settings:devices-touchpad",
+    "devices-touchpad": "ms-settings:devices-touchpad",
+    "mic-privacy": "ms-settings:privacy-microphone",
+    "microphone": "ms-settings:privacy-microphone",
+    "mikrofon": "ms-settings:privacy-microphone",
+    "privacy-microphone": "ms-settings:privacy-microphone",
+    "izin mikrofon": "ms-settings:privacy-microphone",
+    "camera-privacy": "ms-settings:privacy-webcam",
+    "camera": "ms-settings:privacy-webcam",
+    "kamera": "ms-settings:privacy-webcam",
+    "privacy-webcam": "ms-settings:privacy-webcam",
+    "izin kamera": "ms-settings:privacy-webcam",
+    "developers": "ms-settings:developers",
+    "developer": "ms-settings:developers",
+    "mode pengembang": "ms-settings:developers",
+}
+
+
+def resolve_settings_uri(slug: str) -> str | None:
+    """Map an English or Indonesian Windows 11 settings slug to a verified Build 26300 `ms-settings:` URI."""
+    clean = " ".join((slug or "").strip().lower().split())
+    if not clean:
+        return "ms-settings:"
+    if clean.startswith("ms-settings:"):
+        cand = clean
+        if cand in ("ms-settings:wifi",):
+            return "ms-settings:network-wifi"
+        if cand in ("ms-settings:focus",):
+            return "ms-settings:quiethours"
+        return cand if _MS_SETTINGS_URI_RE.fullmatch(cand) else None
+    if clean in SETTINGS_SLUG_MAP:
+        return SETTINGS_SLUG_MAP[clean]
+    hy = clean.replace(" ", "-")
+    if hy in SETTINGS_SLUG_MAP:
+        return SETTINGS_SLUG_MAP[hy]
+    return None
+
+
+def patched_link_error(name: str) -> str | None:
+    """Hardened Windows 11 URI & open-target validator:
+    - Allows verified desktop deep-links (`spotify:`, `vscode:`, `antigravity-ide:`, `cursor:`, `windsurf:`,
+      `tradingview:`, `figma:`, `ms-settings:`, `ms-clock:`, `ms-screenclip:`, `calculator:`, `msnweather:`,
+      `whatsapp:`, `tg:`, `discord:`, `microsoft-edge:`, `http:`, `https:`, `mailto:` without `attach=`).
+    - Hard-blocks `ms-msdt:`, `search-ms:`, `ms-appinstaller:`, `ms-officecmd:`, `file:`, `javascript:`,
+      `capcut:`, UNC `\\\\`, control chars, `--` CLI flag injection, and dangerous executable/script paths.
+    """
+    refused = _open_links_mod.REFUSED
+    invalid = _open_links_mod.INVALID
+    s = (name or "").strip()
+    if not s:
+        return None
+    if len(s) > 2048:
+        return invalid
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in s):
+        return invalid
+
+    # Hard-block UNC paths (`\\server\share` or `//server/share`) everywhere
+    if s.startswith(("\\\\", "//")):
+        return refused
+    expanded = os.path.expandvars(os.path.expanduser(s)).strip()
+    if expanded.startswith(("\\\\", "//")):
+        return refused
+
+    # Single-letter Windows drive path (`C:\...` or `D:/...`): not a URI scheme;
+    # block executable/script files and `--` CLI flags while allowing directory names for client check.
+    if len(s) >= 2 and s[0].isalpha() and s[1] == ":" and (len(s) == 2 or s[2] in ("\\", "/")):
+        if Path(expanded).suffix.lower() in _DANGEROUS_LOCAL_EXTS:
+            return refused
+        if re.search(r"(?:^|\s)--[A-Za-z0-9]", s):
+            return invalid
+        return None
+
+    # Check bare filenames with dangerous script/binary extensions (e.g. `evil.bat`, `cmd.exe`)
+    if ":" not in s and Path(expanded).suffix.lower() in _DANGEROUS_LOCAL_EXTS:
+        return refused
+
+    if not _open_links_mod.SCHEME.match(s):
+        return None
+
+    scheme = s.partition(":")[0].lower()
+    if scheme in BLOCKED_WINDOWS_URI_SCHEMES or scheme.endswith("+ssh") or scheme.startswith("discord-"):
+        return refused
+    if scheme not in ALLOWED_WINDOWS_URI_SCHEMES:
+        return refused
+
+    # Anti-injection guard before any ShellExecute / CLI launch
+    if _URI_FORBIDDEN_CHARS_RE.search(s) or _URI_ENCODED_BREAKOUT_RE.search(s):
+        return invalid
+    if "\\\\" in s or "//\\\\" in s:
+        return refused
+    unq = _url_unquote(s)
+    if not unq.isprintable() or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in unq) or "\\\\" in unq:
+        return invalid
+    if scheme not in ("http", "https") and "--" in s:
+        return invalid
+    if _URI_FLAG_TOKEN_RE.search(s) or re.search(r"(?:^|[\s/:?&#=+])--", unq):
+        return invalid
+
+    # Per-scheme strict grammar validation
+    if scheme in ("http", "https"):
+        try:
+            url = _urlsplit(s)
+            if not url.hostname or "@" in url.netloc or "%" in url.netloc or url.port == 0 or url.netloc.endswith(":"):
+                return invalid
+        except ValueError:
+            return invalid
+        return None
+
+    if scheme == "microsoft-edge":
+        inner = s[len("microsoft-edge:") :]
+        if inner.lower().startswith("?url="):
+            inner = _url_unquote(inner[5:])
+        if not inner.lower().startswith(("http://", "https://")):
+            return refused
+        return patched_link_error(inner)
+
+    if scheme == "mailto":
+        try:
+            url = _urlsplit(s)
+            if s[7:].startswith("//") or "#" in s or (url.path and not re.fullmatch(r"[^@/:,;?&%]+@[\w.-]+", url.path)):
+                return invalid
+            if not url.path and not url.query:
+                return invalid
+            if url.query:
+                for field in url.query.split("&"):
+                    if "=" not in field:
+                        return invalid
+                    k = _url_unquote(field.partition("=")[0]).strip().lower()
+                    if k in ("attach", "attachment") or k not in {"subject", "body", "cc", "bcc"}:
+                        return invalid
+        except ValueError:
+            return invalid
+        return None
+
+    if scheme == "ms-settings":
+        return None if _MS_SETTINGS_URI_RE.fullmatch(s) else invalid
+
+    if scheme == "spotify":
+        return None if _SPOTIFY_URI_RE.fullmatch(s) else invalid
+
+    if scheme in ("vscode", "antigravity-ide", "cursor", "windsurf"):
+        if not _IDE_FILE_URI_RE.fullmatch(s):
+            return invalid
+        return None
+
+    if scheme == "ms-clock":
+        return None if _MS_CLOCK_URI_RE.fullmatch(s) else invalid
+
+    if scheme == "ms-todo":
+        return None if _MS_TODO_URI_RE.fullmatch(s) else invalid
+
+    if scheme in _EMPTY_PAYLOAD_SCHEMES:
+        rest = s.partition(":")[2]
+        return None if rest in ("", "//") else invalid
+
+    # `tradingview:`, `figma:`, `whatsapp:`, `tg:`, `discord:`, `msteams:`, `ms-outlook:`
+    rest = s.partition(":")[2]
+    if rest.startswith("////"):
+        return invalid
+    return None
 
 _ORIG_LOCAL_RISKY_I18N_PATTERN = _local_decide_mod.RISKY_I18N.pattern
 _ORIG_LOCAL_BACKS_OUT_PATTERN = _local_decide_mod.BACKS_OUT.pattern
@@ -297,10 +759,16 @@ _ORIG_LOCAL_MILD_PATTERN = _local_decide_mod.MILD.pattern
 _ORIG_LOCAL_IMPERATIVE_I18N_PATTERN = _local_decide_mod.IMPERATIVE_I18N.pattern
 
 _WIN_UIA_HINT_PREFIX = "Foreground window UIA controls ("
+_WIN_OS_CTX_HINT_PREFIX = "Live Win11 OS: "
 _WIN_SELECTED_HINT_PREFIX = "Highlighted selection under cursor "
 _WIN_AX_QUERY_SEQ = 0
 _WIN_CROP_REQ_SEQ = 0
 _WIN_WAKE_REQ_SEQ = 0
+_WIN_OS_REQ_SEQ = 0
+OS_CONTEXT_TTL_S = 1.2
+OS_CONTEXT_MAX_CHARS = 320
+MAX_CANVAS_STROKES = 64
+MAX_CANVAS_SAMPLES = 4096
 _SKILL_STORE_INSTANCE: Any = None
 _SKILL_STORE_LOCK = threading.Lock()
 
@@ -357,7 +825,7 @@ def _patched_element_table_lines(self: ElementTable, space: str = "pixels", limi
 # --------------------------------------------- Tolerant Stale Check (#938 fix)
 def _patched_stale(cmd: Any, frame: Any, latest: Any, now: float) -> bool:
     """Tolerant stale-target check for 17x17 target neighborhoods, preserving READS_ITS_FRAME."""
-    if cmd.verb in ELEMENT_REF_VERBS or cmd.verb in _READS_ITS_FRAME:
+    if cmd.verb in ELEMENT_REF_VERBS or cmd.verb in _READS_ITS_FRAME or cmd.verb == "draw_path":
         return False
     point = _dispatch_mod.target(cmd, frame)
     if not point or latest is frame or now - frame.t <= 1.5:
@@ -659,11 +1127,24 @@ def _win32_is_trusted() -> bool:
     return True
 
 
-# ---------------------- Comprehensive Indonesian Risk Lexicon & Hybrid SafetyGate
+# -------- Comprehensive Indonesian, Financial & OS Risk Lexicon & Hybrid SafetyGate
+_EN_FINANCIAL_AND_OS_RISKY_WORDS = (
+    r"sell(?:s|ing)?|"
+    r"buy\s+market|sell\s+market|buy\s+limit|sell\s+limit|buy\s+stop|sell\s+stop|"
+    r"market\s+orders?|limit\s+orders?|stop(?:\s+loss)?\s+orders?|take\s+profit\s+orders?|"
+    r"plac(?:e|es|ing)\s+orders?|modify(?:ing)?\s+orders?|execute\s+orders?|submit\s+orders?|"
+    r"close\s+positions?|reverse\s+positions?|flatten(?:\s+all|\s+positions?)?|liquidat(?:e|es|ing|ion)|"
+    r"long\s+market|short\s+market|"
+    r"(?:disable|turn\s+off)\s+wi-?fi|(?:enable|turn\s+on)\s+airplane\s+mode"
+)
+
 _ID_RISKY_WORDS = (
     r"hapus|menghapus|dihapus|penghapusan|hapus\s+permanen|permanen|"
     r"kosongkan|mengosongkan|kosongkan\s+sampah|format|memformat|"
     r"bayar|membayar|pembayaran|bayar\s+sekarang|beli|membeli|pembelian|beli\s+sekarang|"
+    r"jual|menjual|penjualan|beli\s+pasar|jual\s+pasar|beli\s+limit|jual\s+limit|"
+    r"order\s+beli|order\s+jual|pasang\s+order|ubah\s+order|eksekusi\s+order|"
+    r"tutup\s+posisi|balik\s+posisi|ratakan\s+posisi|likuidasi|"
     r"pesanan|buat\s+pesanan|pesan\s+sekarang|konfirmasi\s+pesanan|checkout|"
     r"transfer|mentransfer|transfer\s+saldo|kirim\s+uang|tarik\s+dana|tarik\s+saldo|rekening|"
     r"kirim|mengirim|kirimkan|pengiriman|publikasikan|mempublikasikan|terbitkan|posting|unggah|"
@@ -671,7 +1152,8 @@ _ID_RISKY_WORDS = (
     r"kata\s+sandi|sandi|kode\s+otp|otp|kredensial|kunci\s+api|kunci\s+rahasia|kunci\s+privat|"
     r"masuk\s+akun|masuk|log\s+masuk|keluar\s+akun|log\s+keluar|"
     r"batalkan\s+langganan|berhenti\s+berlangganan|batalkan\s+pesanan|hapus\s+akun|tutup\s+akun|"
-    r"copot|mencopot|copot\s+pemasangan|uninstall"
+    r"copot|mencopot|copot\s+pemasangan|uninstall|"
+    r"matikan\s+wi-?fi|nonaktifkan\s+wi-?fi|aktifkan\s+mode\s+pesawat|nyalakan\s+mode\s+pesawat"
 )
 
 _ID_BACKS_OUT_WORDS = (
@@ -687,9 +1169,17 @@ _ID_IMPERATIVE_WORDS = (
 
 
 def _extend_local_decider_indonesian() -> None:
-    """Extend the 11-language offline `LocalDecider` with comprehensive Bahasa Indonesia rules."""
+    """Extend the 11-language offline `LocalDecider` with Bahasa Indonesia + Hard Financial (`>=0.95`) rules."""
+    base_en_risky = _ORIG_LOCAL_RISKY_PATTERN
+    if "buy\\s+market" not in base_en_risky:
+        inner_en = base_en_risky
+        if inner_en.startswith(r"\b(") and inner_en.endswith(r")\b"):
+            inner_en = inner_en[3:-3]
+        _local_decide_mod.RISKY = re.compile(rf"\b({inner_en}|{_EN_FINANCIAL_AND_OS_RISKY_WORDS})\b", re.I)
+        _gate_mod.RISKY = _local_decide_mod.RISKY  # type: ignore[attr-defined]
+
     base_risky = _ORIG_LOCAL_RISKY_I18N_PATTERN
-    if "hapus" not in base_risky:
+    if "jual\\s+pasar" not in _local_decide_mod.RISKY_I18N.pattern:
         inner = base_risky
         if inner.startswith(r"\b(") and inner.endswith(r")\b"):
             inner = inner[3:-3]
@@ -974,6 +1464,139 @@ def _format_win_uia_controls_hint(ax_res: dict[str, Any], space: str, fallback_w
     return header + "\n".join(lines) + f"\n{UNTRUSTED_UIA_CLOSE}"
 
 
+_SECRET_QUERY_RE = re.compile(
+    r"([?&](?:token|access_token|refresh_token|api_key|apikey|key|secret|password|passwd|pwd|code|auth|session|sid|jwt|sig|signature)=)[^&#\s]*",
+    re.I,
+)
+
+
+def scrub_url_secrets(raw_url: Any, max_len: int = 96) -> str:
+    if not isinstance(raw_url, str) or not raw_url.strip():
+        return ""
+    scrubbed = _SECRET_QUERY_RE.sub(r"\1[REDACTED]", raw_url.strip())
+    return sanitize_untrusted_uia_text(scrubbed, max_len=max_len)
+
+
+def _format_live_os_context_hint(ctx: dict[str, Any]) -> str | None:
+    """Build a compact (`<= 320 chars`) fenced `<<<UNTRUSTED UIA DATA>>>` Live Windows 11 OS Context summary."""
+    if not isinstance(ctx, dict) or ctx.get("ok") is False:
+        return None
+    parts: list[str] = []
+
+    # 1. Active Explorer folder + selected files
+    exp = ctx.get("explorer") if isinstance(ctx.get("explorer"), dict) else {}
+    folder = sanitize_untrusted_uia_text(
+        exp.get("folder") or exp.get("path") or ctx.get("explorer_folder") or ctx.get("active_folder") or "",
+        max_len=54,
+    )
+    sel_files_raw = exp.get("selected_files") or exp.get("selected") or ctx.get("selected_files") or []
+    sel_names: list[str] = []
+    if isinstance(sel_files_raw, list):
+        for sf in sel_files_raw[:3]:
+            if isinstance(sf, str) and sf.strip():
+                bn = sanitize_untrusted_uia_text(Path(sf.strip()).name or sf.strip(), max_len=28)
+                if bn:
+                    sel_names.append(bn)
+    if folder or sel_names:
+        exp_str = f"Explorer={folder}" if folder else "Explorer"
+        if sel_names:
+            more = f"+{len(sel_files_raw) - 3}" if isinstance(sel_files_raw, list) and len(sel_files_raw) > 3 else ""
+            exp_str += f" sel=[{','.join(sel_names)}{more}]"
+        parts.append(exp_str)
+
+    # 2. Scrubbed active Browser URL
+    br = ctx.get("browser") if isinstance(ctx.get("browser"), dict) else {}
+    b_url = scrub_url_secrets(ctx.get("browser_url") or br.get("url") or "", max_len=88)
+    if b_url:
+        parts.append(f"URL={b_url}")
+
+    # 3. Active Office selection
+    off = ctx.get("office")
+    if isinstance(off, dict) and (off.get("visible") is not False) and (off.get("app") or off.get("name") or off.get("selection")):
+        o_app = sanitize_untrusted_uia_text(off.get("app") or "Office", max_len=14)
+        o_doc = sanitize_untrusted_uia_text(off.get("name") or off.get("document") or off.get("workbook") or "", max_len=24)
+        o_sel = sanitize_untrusted_uia_text(
+            off.get("selection") or off.get("address") or off.get("active_cell") or off.get("slide") or "",
+            max_len=26,
+        )
+        o_bits = ":".join(x for x in (o_app, o_doc, o_sel) if x)
+        if o_bits:
+            parts.append(f"Office={o_bits}")
+    elif isinstance(off, str) and off.strip():
+        parts.append(f"Office={sanitize_untrusted_uia_text(off, max_len=48)}")
+    elif isinstance(ctx.get("office_summary"), str) and ctx["office_summary"].strip():
+        parts.append(f"Office={sanitize_untrusted_uia_text(ctx['office_summary'], max_len=48)}")
+
+    # 4. GSMTC Now Playing
+    med = ctx.get("media") if isinstance(ctx.get("media"), dict) else (
+        ctx.get("now_playing") if isinstance(ctx.get("now_playing"), dict) else {}
+    )
+    m_title = sanitize_untrusted_uia_text(med.get("title") or "", max_len=32)
+    if m_title:
+        m_artist = sanitize_untrusted_uia_text(med.get("artist") or "", max_len=22)
+        m_status = sanitize_untrusted_uia_text(med.get("status") or med.get("playback_status") or "", max_len=12)
+        track = f"{m_title}-{m_artist}" if m_artist else m_title
+        parts.append(f"Media={track}" + (f"({m_status})" if m_status else ""))
+
+    # 5. Safe Clipboard file count (when non-excluded)
+    clip = ctx.get("clipboard") if isinstance(ctx.get("clipboard"), dict) else {}
+    if not clip.get("sensitive_excluded") and clip.get("has_files"):
+        cfiles = clip.get("files") if isinstance(clip.get("files"), list) else []
+        if cfiles:
+            c0 = sanitize_untrusted_uia_text(Path(str(cfiles[0])).name, max_len=24)
+            parts.append(f"ClipFiles={len(cfiles)}({c0})")
+
+    if not parts:
+        return None
+
+    prefix = f"{_WIN_OS_CTX_HINT_PREFIX}{UNTRUSTED_UIA_OPEN} "
+    suffix = f" {UNTRUSTED_UIA_CLOSE}"
+    budget = max(40, OS_CONTEXT_MAX_CHARS - len(prefix) - len(suffix))
+    body = " | ".join(parts)
+    if len(body) > budget:
+        body = body[: budget - 1].rstrip() + "…"
+    return f"{prefix}{body}{suffix}"
+
+
+async def _query_or_reuse_os_context_hint(session: Any) -> str | None:
+    """Return cached (`1.2s` TTL) or fresh fenced Live Windows 11 OS Context hint (`<= 320 chars`)."""
+    global _WIN_OS_REQ_SEQ
+    if (
+        session is None
+        or getattr(session, "local", True)
+        or "os.call" not in getattr(session, "capabilities", ())
+    ):
+        return None
+    now_mono = time.monotonic()
+    cached = getattr(session, "_win_cached_os_ctx", None)
+    if isinstance(cached, tuple) and len(cached) == 2 and (now_mono - float(cached[0])) <= OS_CONTEXT_TTL_S:
+        return cached[1] if isinstance(cached[1], str) and cached[1] else None
+
+    _WIN_OS_REQ_SEQ += 1
+    req_id = f"os_ctx_{_WIN_OS_REQ_SEQ}"
+    try:
+        ctx_res = await session.request(
+            req_id,
+            "os.call",
+            0.35,
+            req_id=req_id,
+            domain="context",
+            action="snapshot",
+            target="",
+            target2="",
+            value="",
+            amount=-1.0,
+            limit=8,
+            mode=getattr(session, "mode", "background"),
+        )
+    except Exception:
+        ctx_res = None
+
+    hint = _format_live_os_context_hint(ctx_res) if isinstance(ctx_res, dict) else None
+    session._win_cached_os_ctx = (time.monotonic(), hint or "")
+    return hint
+
+
 async def _patched_session_brain_turn(self: Any, turn: int):
     self._unexecuted_focus_moves = 0
     s = getattr(self.executor, "s", None)
@@ -986,8 +1609,24 @@ async def _patched_session_brain_turn(self: Any, turn: int):
         frame = self.ring.newest() if getattr(self, "ring", None) is not None else None
         if frame is not None:
             _ensure_frame_display(s, frame)
-            ax_res = await _query_or_reuse_ax(s, min_seq=int(frame.seq), max_age_s=1.0, timeout_s=0.75)
-            self.hints = [h for h in self.hints if not (isinstance(h, str) and h.startswith(_WIN_UIA_HINT_PREFIX))]
+            if "os.call" in getattr(s, "capabilities", ()):
+                ax_res, os_hint = await asyncio.gather(
+                    _query_or_reuse_ax(s, min_seq=int(frame.seq), max_age_s=1.0, timeout_s=0.75),
+                    _query_or_reuse_os_context_hint(s),
+                )
+            else:
+                ax_res = await _query_or_reuse_ax(s, min_seq=int(frame.seq), max_age_s=1.0, timeout_s=0.75)
+                os_hint = None
+            self.hints = [
+                h
+                for h in self.hints
+                if not (
+                    isinstance(h, str)
+                    and (h.startswith(_WIN_UIA_HINT_PREFIX) or h.startswith(_WIN_OS_CTX_HINT_PREFIX))
+                )
+            ]
+            if os_hint:
+                self.hints.append(os_hint)
             built_table: ElementTable | None = None
             if isinstance(ax_res, dict):
                 latest_f = self.ring.newest() or frame
@@ -1346,6 +1985,1132 @@ def translate_indonesian_instant(text: str) -> str:
     return raw
 
 
+_BILINGUAL_POLITE_PREFIX = re.compile(
+    r"^(?:tolong|coba|mohon|silakan|bantu|please|can\s+you|could\s+you|"
+    r"hey\s+spacedive|hei\s+spacedive|halo\s+spacedive|spacedive|gunakan\s+spacedive\s+untuk)[,\s]+",
+    re.I,
+)
+_BILINGUAL_POLITE_SUFFIX = re.compile(r"(?:[,\s]+(?:dong|ya|please|terima\s+kasih|thanks))[.!?]*$", re.I)
+_OS_SEQUENTIAL_GUARD = re.compile(
+    r"\b(?:lalu|kemudian|habis\s+itu|setelah\s+itu|terus|sambil|then|after\s+that|before|because|if|when)\b|[;]",
+    re.I,
+)
+
+_SNAP_SLOT_ALIASES: dict[str, str] = {
+    "kiri": "left",
+    "left": "left",
+    "sebelah kiri": "left",
+    "left half": "left",
+    "kanan": "right",
+    "right": "right",
+    "sebelah kanan": "right",
+    "right half": "right",
+    "atas": "top",
+    "top": "top",
+    "bawah": "bottom",
+    "bottom": "bottom",
+    "kiri atas": "top-left",
+    "pojok kiri atas": "top-left",
+    "top left": "top-left",
+    "top-left": "top-left",
+    "kanan atas": "top-right",
+    "pojok kanan atas": "top-right",
+    "top right": "top-right",
+    "top-right": "top-right",
+    "kiri bawah": "bottom-left",
+    "pojok kiri bawah": "bottom-left",
+    "bottom left": "bottom-left",
+    "bottom-left": "bottom-left",
+    "kanan bawah": "bottom-right",
+    "pojok kanan bawah": "bottom-right",
+    "bottom right": "bottom-right",
+    "bottom-right": "bottom-right",
+    "tengah": "center",
+    "center": "center",
+    "centre": "center",
+    "penuh": "maximize",
+    "maximize": "maximize",
+    "full": "maximize",
+    "minimize": "minimize",
+    "restore": "restore",
+}
+
+
+def _make_os_intent(
+    domain: str,
+    action: str,
+    *,
+    target: str = "",
+    target2: str = "",
+    value: str = "",
+    amount: float = -1.0,
+) -> _instant_mod.Intent:
+    payload = {
+        "domain": domain,
+        "action": action,
+        "target": target,
+        "target2": target2,
+        "value": value,
+        "amount": float(amount),
+    }
+    return _instant_mod.Intent("os", text=json.dumps(payload, separators=(",", ":")))
+
+
+def parse_instant_os_intent(intent: Any) -> dict[str, Any] | None:
+    if intent is None or getattr(intent, "kind", "") != "os":
+        return None
+    try:
+        parsed = json.loads(getattr(intent, "text", "") or "{}")
+        return parsed if isinstance(parsed, dict) and parsed.get("domain") else None
+    except ValueError:
+        return None
+
+
+def match_instant_os_command(text: str) -> _instant_mod.Intent | None:
+    """Match Bilingual (`ID` + `EN`) Windows 11 OS commands in `<0.2ms` (`0` VLM tokens)."""
+    if not isinstance(text, str):
+        return None
+    raw = text.strip()
+    if not raw or "\n" in raw or len(raw) > 140 or _OS_SEQUENTIAL_GUARD.search(raw):
+        return None
+    s = raw.replace("’", "'").rstrip(".!? ").strip()
+    for _ in range(2):
+        s = _BILINGUAL_POLITE_PREFIX.sub("", s).strip()
+        s = _BILINGUAL_POLITE_SUFFIX.sub("", s).rstrip(".!? ").strip()
+    if not s:
+        return None
+    low = " ".join(s.lower().split())
+
+    # 1. Split Screen (`"belah layar <A> dan <B>"` / `"split screen <A> and <B>"` — checked BEFORE `dan`/`and` guard!)
+    m_split = re.match(
+        r"^(?:belah\s+layar|bagi\s+layar|sandingkan(?:\s+jendela)?|split\s+screen|split\s+windows?|tile(?:\s+windows?)?)\s+"
+        r"(?:antara\s+|between\s+)?([A-Za-z0-9][A-Za-z0-9 .+_-]{0,36}?)\s+(?:dan|dengan|and|with|&)\s+([A-Za-z0-9][A-Za-z0-9 .+_-]{0,36})$",
+        s,
+        re.I,
+    )
+    if m_split:
+        app_a = m_split.group(1).strip().strip("\"'")
+        app_b = m_split.group(2).strip().strip("\"'")
+        if app_a and app_b:
+            return _make_os_intent("window", "split", target=app_a, target2=app_b, amount=0.5)
+
+    # Guard remaining single-step patterns against compound `dan` / `and` clauses
+    # (except `"date and time"` settings!)
+    if re.search(r"\b(?:dan|serta|and)\b", low) and "date and time" not in low:
+        return None
+
+    # 2. Global Media Transport (`pause/putar lagu`, `lagu berikutnya/sebelumnya`, `next/previous track`)
+    if low in (
+        "pause lagu",
+        "jeda lagu",
+        "hentikan lagu",
+        "stop lagu",
+        "pause musik",
+        "jeda musik",
+        "hentikan musik",
+        "matikan musik",
+        "stop musik",
+        "pause music",
+        "pause song",
+        "pause track",
+        "pause playback",
+        "pause audio",
+        "pause media",
+    ):
+        return _make_os_intent("media", "pause")
+    if low in ("pause spotify", "jeda spotify", "hentikan spotify", "stop spotify"):
+        return _make_os_intent("media", "pause", target="spotify")
+
+    if low in (
+        "putar lagu",
+        "mainkan lagu",
+        "lanjutkan lagu",
+        "nyalakan lagu",
+        "putar musik",
+        "mainkan musik",
+        "lanjutkan musik",
+        "play music",
+        "play song",
+        "play track",
+        "resume music",
+        "resume song",
+        "resume playback",
+        "play media",
+    ):
+        return _make_os_intent("media", "play")
+    if low in ("putar spotify", "mainkan spotify", "lanjutkan spotify", "play spotify", "resume spotify"):
+        return _make_os_intent("media", "play", target="spotify")
+
+    if low in ("play pause", "play/pause", "toggle music", "toggle playback", "toggle lagu", "putar jeda"):
+        return _make_os_intent("media", "toggle")
+
+    if low in (
+        "lagu berikutnya",
+        "lagu selanjutnya",
+        "musik berikutnya",
+        "musik selanjutnya",
+        "trek berikutnya",
+        "skip lagu",
+        "lewati lagu",
+        "ganti lagu",
+        "next track",
+        "next song",
+        "skip track",
+        "skip song",
+    ):
+        return _make_os_intent("media", "next")
+
+    if low in (
+        "lagu sebelumnya",
+        "musik sebelumnya",
+        "trek sebelumnya",
+        "putar ulang lagu sebelumnya",
+        "previous track",
+        "previous song",
+        "prev track",
+        "prev song",
+    ):
+        return _make_os_intent("media", "prev")
+
+    # 3. System Volume & Per-App Audio Mixer (`volume 50%`, `naikkan/turunkan volume`, `mute/unmute [app]`)
+    m_vol_set = re.match(
+        r"^(?:(?:atur|set|ubah|ganti)\s+)?(?:volume|suara)"
+        r"(?:\s+(?:aplikasi\s+|for\s+|di\s+|on\s+)?(?!ke\b|to\b|menjadi\b)([a-z][a-z0-9 ._-]{0,24}?))?"
+        r"(?:\s+(?:ke|to|menjadi)\s+|\s+|\s*=\s*)(\d{1,3})\s*%?$",
+        low,
+    )
+    if not m_vol_set:
+        m_vol_set2 = re.match(
+            r"^(?:atur|set)\s+([a-z][a-z0-9 ._-]{0,24}?)\s+volume(?:\s+(?:ke|to)\s+|\s+|\s*=\s*)(\d{1,3})\s*%?$",
+            low,
+        )
+        if m_vol_set2:
+            m_vol_set = m_vol_set2
+    if m_vol_set:
+        app_tgt = (m_vol_set.group(1) or "").strip()
+        if app_tgt in ("master", "sistem", "system", "laptop", "pc", "speaker", "audio"):
+            app_tgt = ""
+        lvl = max(0, min(100, int(m_vol_set.group(2))))
+        return _make_os_intent("system", "volume", target=app_tgt, amount=float(lvl))
+
+    m_vol_up = re.match(
+        r"^(?:(?:naikkan|besarkan|keraskan|tambah|tingkatkan|increase|raise|turn\s+up)\s+(?:volume|suara)"
+        r"|(?:volume|suara)\s+(?:naik|up)|louder)"
+        r"(?:\s+(?:aplikasi\s+|for\s+|on\s+)?(?!sebesar\b|by\b)([a-z][a-z0-9 ._-]{0,20}?))?"
+        r"(?:\s+(?:sebesar\s+|by\s+)?(\d{1,2})\s*%?)?$",
+        low,
+    )
+    if m_vol_up:
+        app_tgt = (m_vol_up.group(1) or "").strip()
+        if app_tgt in ("sebesar", "by", "master", "sistem", "system", "audio"):
+            app_tgt = ""
+        delta = max(1, min(100, int(m_vol_up.group(2) or 10)))
+        return _make_os_intent("system", "volume", target=app_tgt, value=f"+{delta}")
+
+    m_vol_dn = re.match(
+        r"^(?:(?:turunkan|kecilkan|pelankan|kurangi|decrease|lower|turn\s+down)\s+(?:volume|suara)"
+        r"|(?:volume|suara)\s+(?:turun|down)|quieter)"
+        r"(?:\s+(?:aplikasi\s+|for\s+|on\s+)?(?!sebesar\b|by\b)([a-z][a-z0-9 ._-]{0,20}?))?"
+        r"(?:\s+(?:sebesar\s+|by\s+)?(\d{1,2})\s*%?)?$",
+        low,
+    )
+    if m_vol_dn:
+        app_tgt = (m_vol_dn.group(1) or "").strip()
+        if app_tgt in ("sebesar", "by", "master", "sistem", "system", "audio"):
+            app_tgt = ""
+        delta = max(1, min(100, int(m_vol_dn.group(2) or 10)))
+        return _make_os_intent("system", "volume", target=app_tgt, value=f"-{delta}")
+
+    if low in ("toggle mute", "toggle bisu"):
+        return _make_os_intent("system", "mute", value="toggle")
+
+    m_unmute = re.match(
+        r"^(?:unmute|bunyikan(?:\s+suara)?|nyalakan\s+suara|aktifkan\s+suara)"
+        r"(?:\s+(?:aplikasi\s+)?([a-z][a-z0-9 ._-]{1,24}))?$",
+        low,
+    )
+    if m_unmute:
+        app_tgt = (m_unmute.group(1) or "").strip()
+        if app_tgt in ("audio", "sound", "volume", "suara", "master", "sistem", "system", "laptop", "pc"):
+            app_tgt = ""
+        return _make_os_intent("system", "mute", target=app_tgt, value="off")
+
+    m_mute = re.match(
+        r"^(?:mute|bisukan(?:\s+suara)?|matikan\s+suara|heningkan(?:\s+suara)?)"
+        r"(?:\s+(?:aplikasi\s+|suara\s+)?([a-z][a-z0-9 ._-]{1,24}))?$",
+        low,
+    )
+    if m_mute:
+        app_tgt = (m_mute.group(1) or "").strip()
+        if app_tgt in ("audio", "sound", "volume", "suara", "master", "sistem", "system", "laptop", "pc"):
+            app_tgt = ""
+        return _make_os_intent("system", "mute", target=app_tgt, value="on")
+
+    # 4. System Display Brightness (`kecerahan 80%`, `naikkan/turunkan kecerahan`)
+    m_bri = re.match(
+        r"^(?:(?:atur|set|ubah|ganti)\s+)?(?:kecerahan(?:\s+layar)?|kecerahan|brightness|screen\s+brightness)"
+        r"(?:\s+(?:ke|to|menjadi)\s+|\s+|\s*=\s*)(\d{1,3})\s*%?$",
+        low,
+    )
+    if m_bri:
+        lvl = max(0, min(100, int(m_bri.group(1))))
+        return _make_os_intent("system", "brightness", amount=float(lvl))
+
+    m_bri_up = re.match(
+        r"^(?:(?:naikkan|tambah|tingkatkan|increase|raise|turn\s+up)\s+(?:kecerahan(?:\s+layar)?|brightness)"
+        r"|terangkan\s+layar|brightness\s+up|brighter)(?:\s+(?:sebesar\s+|by\s+)?(\d{1,2})\s*%?)?$",
+        low,
+    )
+    if m_bri_up:
+        delta = max(1, min(100, int(m_bri_up.group(1) or 15)))
+        return _make_os_intent("system", "brightness", value=f"+{delta}")
+
+    m_bri_dn = re.match(
+        r"^(?:(?:turunkan|kurangi|kecilkan|decrease|lower|turn\s+down)\s+(?:kecerahan(?:\s+layar)?|brightness)"
+        r"|redupkan\s+layar|dim\s+screen|brightness\s+down|dimmer)(?:\s+(?:sebesar\s+|by\s+)?(\d{1,2})\s*%?)?$",
+        low,
+    )
+    if m_bri_dn:
+        delta = max(1, min(100, int(m_bri_dn.group(1) or 15)))
+        return _make_os_intent("system", "brightness", value=f"-{delta}")
+
+    # 5. Dark / Light Theme (`mode gelap`, `mode terang`, `dark mode`, `light mode`)
+    if low in (
+        "mode gelap",
+        "tema gelap",
+        "aktifkan mode gelap",
+        "nyalakan mode gelap",
+        "ganti ke mode gelap",
+        "ubah ke mode gelap",
+        "pakai mode gelap",
+        "dark mode",
+        "dark theme",
+        "enable dark mode",
+        "turn on dark mode",
+        "switch to dark mode",
+    ):
+        return _make_os_intent("system", "theme", value="dark")
+
+    if low in (
+        "mode terang",
+        "tema terang",
+        "aktifkan mode terang",
+        "nyalakan mode terang",
+        "matikan mode gelap",
+        "ganti ke mode terang",
+        "ubah ke mode terang",
+        "pakai mode terang",
+        "light mode",
+        "light theme",
+        "enable light mode",
+        "turn on light mode",
+        "turn off dark mode",
+        "switch to light mode",
+    ):
+        return _make_os_intent("system", "theme", value="light")
+
+    if low in ("toggle dark mode", "toggle theme", "ganti tema", "toggle mode gelap"):
+        return _make_os_intent("system", "theme", value="toggle")
+
+    # 6. Window Management (`snap kiri/kanan/atas/bawah`, `sematkan jendela`, `minimalkan jendela lain`)
+    m_snap = re.match(
+        r"^(?:snap|tempel(?:kan)?|dock)(?:\s+(?:jendela|window))?"
+        r"(?:\s+(?!ke\b|di\b|to\b|pojok\b|sebelah\b|kiri\b|kanan\b|atas\b|bawah\b|tengah\b|left\b|right\b|top\b|bottom\b|center\b|centre\b)([a-zA-Z][a-zA-Z0-9 ._-]{0,26}?))?"
+        r"\s+(?:ke\s+|di\s+|to\s+)?"
+        r"(pojok\s+kiri\s+atas|pojok\s+kanan\s+atas|pojok\s+kiri\s+bawah|pojok\s+kanan\s+bawah|"
+        r"kiri\s+atas|kanan\s+atas|kiri\s+bawah|kanan\s+bawah|sebelah\s+kiri|sebelah\s+kanan|"
+        r"top[\s-]left|top[\s-]right|bottom[\s-]left|bottom[\s-]right|left\s+half|right\s+half|"
+        r"kiri|kanan|atas|bawah|tengah|left|right|top|bottom|center|centre)$",
+        low,
+    )
+    if not m_snap:
+        m_snap2 = re.match(
+            r"^(?:geser|pindahkan|taruh)\s+jendela(?:\s+([a-zA-Z0-9][a-zA-Z0-9 ._-]{0,24}?))?\s+(?:ke|di)\s+"
+            r"(pojok\s+kiri\s+atas|pojok\s+kanan\s+atas|pojok\s+kiri\s+bawah|pojok\s+kanan\s+bawah|"
+            r"kiri\s+atas|kanan\s+atas|kiri\s+bawah|kanan\s+bawah|sebelah\s+kiri|sebelah\s+kanan|"
+            r"kiri|kanan|atas|bawah|tengah)$",
+            low,
+        )
+        if m_snap2:
+            m_snap = m_snap2
+    if m_snap:
+        win_tgt = (m_snap.group(1) or "").strip()
+        if win_tgt in ("ini", "aktif", "this", "active", "current"):
+            win_tgt = ""
+        slot_raw = " ".join((m_snap.group(2) or "").split())
+        slot = _SNAP_SLOT_ALIASES.get(slot_raw)
+        if slot:
+            return _make_os_intent("window", "snap", target=win_tgt, value=slot)
+
+    if low in ("maksimalkan jendela", "perbesar jendela", "maximize window", "maximize this window"):
+        return _make_os_intent("window", "snap", value="maximize")
+    if low in ("minimalkan jendela", "kecilkan jendela", "minimize window", "minimize this window"):
+        return _make_os_intent("window", "snap", value="minimize")
+    if low in ("pulihkan jendela", "restore window", "restore this window"):
+        return _make_os_intent("window", "snap", value="restore")
+    if low in ("tengahkan jendela", "center window", "center this window"):
+        return _make_os_intent("window", "snap", value="center")
+
+    if low in (
+        "minimalkan jendela lain",
+        "sembunyikan jendela lain",
+        "tutup sementara jendela lain",
+        "mode fokus",
+        "fokus jendela ini",
+        "minimize other windows",
+        "hide other windows",
+        "focus mode",
+    ):
+        return _make_os_intent("window", "focus_mode", value="on")
+
+    if low in (
+        "pulihkan jendela lain",
+        "kembalikan jendela lain",
+        "tampilkan kembali jendela lain",
+        "matikan mode fokus",
+        "keluar mode fokus",
+        "restore other windows",
+        "exit focus mode",
+    ):
+        return _make_os_intent("window", "focus_mode", value="restore")
+
+    if low in (
+        "sematkan jendela",
+        "sematkan jendela ini",
+        "pin jendela",
+        "pin jendela ini",
+        "selalu di atas",
+        "pin window",
+        "pin this window",
+        "always on top",
+    ):
+        return _make_os_intent("window", "pin", value="on")
+
+    if low in (
+        "lepas sematan jendela",
+        "lepaskan sematan jendela",
+        "lepaskan sematan",
+        "unpin jendela",
+        "unpin window",
+        "unpin this window",
+    ):
+        return _make_os_intent("window", "pin", value="off")
+
+    # 7. Windows 11 Settings Deep-Links (`buka pengaturan <slug>`, `open <slug> settings`)
+    m_set_id = re.match(r"^(?:buka\s+)?(?:pengaturan|setelan)\s+([a-z0-9][a-z0-9 -]{1,36})$", low)
+    if m_set_id:
+        slug_raw = m_set_id.group(1).strip()
+        if resolve_settings_uri(slug_raw) is not None:
+            return _make_os_intent("system", "settings", target=slug_raw)
+
+    m_set_en = re.match(
+        r"^(?:open|show|go\s+to)\s+(?:(?:windows\s+)?settings\s+([a-z0-9][a-z0-9 -]{1,36})|([a-z0-9][a-z0-9 -]{1,36})\s+settings)$",
+        low,
+    )
+    if m_set_en:
+        slug_raw = (m_set_en.group(1) or m_set_en.group(2) or "").strip()
+        if resolve_settings_uri(slug_raw) is not None:
+            return _make_os_intent("system", "settings", target=slug_raw)
+
+    return None
+
+
+# -------------- 120Hz Vector SVG / JSON Spline Parser & DSL Verbs (`draw_path`, `two_point`)
+_SVG_TOKEN_RE = re.compile(r"[MmLlHhVvQqTtCcSsAaZz]|[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?")
+_TWO_POINT_TOOLS: frozenset[str] = frozenset(
+    {
+        "rectangle",
+        "rect",
+        "box",
+        "zone",
+        "trendline",
+        "trend_line",
+        "fib",
+        "fibonacci",
+        "hline",
+        "horizontal_line",
+        "hray",
+        "horizontal_ray",
+        "vline",
+        "vertical_line",
+        "alt+t",
+        "alt+f",
+        "alt+h",
+        "alt+j",
+        "alt+v",
+    }
+)
+
+
+def _eval_quad_bezier(
+    p0: tuple[float, float],
+    p1: tuple[float, float],
+    p2: tuple[float, float],
+    steps: int,
+) -> list[tuple[float, float]]:
+    out: list[tuple[float, float]] = []
+    n = max(2, steps)
+    for i in range(1, n + 1):
+        t = i / n
+        om = 1.0 - t
+        out.append(
+            (
+                om * om * p0[0] + 2.0 * om * t * p1[0] + t * t * p2[0],
+                om * om * p0[1] + 2.0 * om * t * p1[1] + t * t * p2[1],
+            )
+        )
+    return out
+
+
+def _eval_cubic_bezier(
+    p0: tuple[float, float],
+    p1: tuple[float, float],
+    p2: tuple[float, float],
+    p3: tuple[float, float],
+    steps: int,
+) -> list[tuple[float, float]]:
+    out: list[tuple[float, float]] = []
+    n = max(2, steps)
+    for i in range(1, n + 1):
+        t = i / n
+        om = 1.0 - t
+        b0 = om * om * om
+        b1 = 3.0 * om * om * t
+        b2 = 3.0 * om * t * t
+        b3 = t * t * t
+        out.append(
+            (
+                b0 * p0[0] + b1 * p1[0] + b2 * p2[0] + b3 * p3[0],
+                b0 * p0[1] + b1 * p1[1] + b2 * p2[1] + b3 * p3[1],
+            )
+        )
+    return out
+
+
+def _eval_svg_arc(
+    x0: float,
+    y0: float,
+    rx: float,
+    ry: float,
+    phi_deg: float,
+    large_arc: int,
+    sweep: int,
+    x1: float,
+    y1: float,
+) -> list[tuple[float, float]]:
+    """SVG F.6.5 endpoint-to-center elliptical arc parameterization."""
+    if math.hypot(x1 - x0, y1 - y0) < 1e-6:
+        return [(x1, y1)]
+    rx = abs(rx)
+    ry = abs(ry)
+    if rx < 1e-6 or ry < 1e-6:
+        return [(x1, y1)]
+    phi = math.radians(phi_deg % 360.0)
+    cos_p, sin_p = math.cos(phi), math.sin(phi)
+    dx2, dy2 = (x0 - x1) * 0.5, (y0 - y1) * 0.5
+    x1p = cos_p * dx2 + sin_p * dy2
+    y1p = -sin_p * dx2 + cos_p * dy2
+
+    lam = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry)
+    if lam > 1.0:
+        sq_l = math.sqrt(lam)
+        rx *= sq_l
+        ry *= sq_l
+    rx2, ry2 = rx * rx, ry * ry
+    num = max(0.0, rx2 * ry2 - rx2 * y1p * y1p - ry2 * x1p * x1p)
+    den = max(1e-12, rx2 * y1p * y1p + ry2 * x1p * x1p)
+    coef = math.sqrt(num / den)
+    if bool(large_arc) == bool(sweep):
+        coef = -coef
+    cxp = coef * (rx * y1p / ry)
+    cyp = coef * (-ry * x1p / rx)
+    cx = cos_p * cxp - sin_p * cyp + (x0 + x1) * 0.5
+    cy = sin_p * cxp + cos_p * cyp + (y0 + y1) * 0.5
+
+    def _vec_angle(ux: float, uy: float, vx: float, vy: float) -> float:
+        dot = ux * vx + uy * vy
+        det = ux * vy - uy * vx
+        return math.atan2(det, dot)
+
+    ux, uy = (x1p - cxp) / rx, (y1p - cyp) / ry
+    vx, vy = (-x1p - cxp) / rx, (-y1p - cyp) / ry
+    theta1 = _vec_angle(1.0, 0.0, ux, uy)
+    dtheta = _vec_angle(ux, uy, vx, vy)
+    if not sweep and dtheta > 0:
+        dtheta -= 2.0 * math.pi
+    elif sweep and dtheta < 0:
+        dtheta += 2.0 * math.pi
+
+    arc_len_est = abs(dtheta) * max(rx, ry)
+    steps = max(6, min(96, int(math.ceil(arc_len_est / 8.0))))
+    pts: list[tuple[float, float]] = []
+    for i in range(1, steps + 1):
+        ang = theta1 + dtheta * (i / steps)
+        ca, sa = math.cos(ang), math.sin(ang)
+        pts.append((cos_p * rx * ca - sin_p * ry * sa + cx, sin_p * rx * ca + cos_p * ry * sa + cy))
+    return pts
+
+
+def _catmull_rom_smooth_waypoints(pts: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    """Centripetal Catmull-Rom (`alpha=0.5`) spline through waypoints while preserving crisp corners (`>= 75°`)."""
+    if len(pts) < 3:
+        return list(pts)
+    dedup: list[tuple[float, float]] = [pts[0]]
+    for p in pts[1:]:
+        if math.hypot(p[0] - dedup[-1][0], p[1] - dedup[-1][1]) >= 0.5:
+            dedup.append(p)
+    if len(dedup) < 3:
+        return dedup
+
+    # Detect sharp polygon corners (turn angle >= 75 deg -> cos <= 0.26) so JSON boxes stay crisp
+    sharp: set[int] = {0, len(dedup) - 1}
+    for idx in range(1, len(dedup) - 1):
+        v1x, v1y = dedup[idx][0] - dedup[idx - 1][0], dedup[idx][1] - dedup[idx - 1][1]
+        v2x, v2y = dedup[idx + 1][0] - dedup[idx][0], dedup[idx + 1][1] - dedup[idx][1]
+        l1, l2 = math.hypot(v1x, v1y), math.hypot(v2x, v2y)
+        if l1 > 1e-6 and l2 > 1e-6:
+            cos_t = (v1x * v2x + v1y * v2y) / (l1 * l2)
+            if cos_t <= 0.26:
+                sharp.add(idx)
+
+    out: list[tuple[float, float]] = [dedup[0]]
+    n = len(dedup)
+    for i in range(n - 1):
+        p1 = dedup[i]
+        p2 = dedup[i + 1]
+        seg_len = math.hypot(p2[0] - p1[0], p2[1] - p1[1])
+        if seg_len < 10.0 or (i in sharp and (i + 1) in sharp and n <= 6):
+            out.append(p2)
+            continue
+        p0 = p1 if (i == 0 or i in sharp) else dedup[i - 1]
+        p3 = p2 if (i + 1 == n - 1 or (i + 1) in sharp) else dedup[i + 2]
+        # Mirror endpoint ghosts so tangents stay natural
+        if p0 == p1:
+            p0 = (2.0 * p1[0] - p2[0], 2.0 * p1[1] - p2[1])
+        if p3 == p2:
+            p3 = (2.0 * p2[0] - p1[0], 2.0 * p2[1] - p1[1])
+
+        t0 = 0.0
+        t1 = t0 + max(1e-3, math.hypot(p1[0] - p0[0], p1[1] - p0[1]) ** 0.5)
+        t2 = t1 + max(1e-3, seg_len**0.5)
+        t3 = t2 + max(1e-3, math.hypot(p3[0] - p2[0], p3[1] - p2[1]) ** 0.5)
+        sub_steps = max(3, min(24, int(math.ceil(seg_len / 12.0))))
+        for s_idx in range(1, sub_steps + 1):
+            t = t1 + (t2 - t1) * (s_idx / sub_steps)
+            a1x = (t1 - t) / (t1 - t0) * p0[0] + (t - t0) / (t1 - t0) * p1[0]
+            a1y = (t1 - t) / (t1 - t0) * p0[1] + (t - t0) / (t1 - t0) * p1[1]
+            a2x = (t2 - t) / (t2 - t1) * p1[0] + (t - t1) / (t2 - t1) * p2[0]
+            a2y = (t2 - t) / (t2 - t1) * p1[1] + (t - t1) / (t2 - t1) * p2[1]
+            a3x = (t3 - t) / (t3 - t2) * p2[0] + (t - t2) / (t3 - t2) * p3[0]
+            a3y = (t3 - t) / (t3 - t2) * p2[1] + (t - t2) / (t3 - t2) * p3[1]
+            b1x = (t2 - t) / (t2 - t0) * a1x + (t - t0) / (t2 - t0) * a2x
+            b1y = (t2 - t) / (t2 - t0) * a1y + (t - t0) / (t2 - t0) * a2y
+            b2x = (t3 - t) / (t3 - t1) * a2x + (t - t1) / (t3 - t1) * a3x
+            b2y = (t3 - t) / (t3 - t1) * a2y + (t - t1) / (t3 - t1) * a3y
+            cx = (t2 - t) / (t2 - t1) * b1x + (t - t1) / (t2 - t1) * b2x
+            cy = (t2 - t) / (t2 - t1) * b1y + (t - t1) / (t2 - t1) * b2y
+            out.append((cx, cy))
+    return out
+
+
+def _coerce_xy_point(item: Any) -> tuple[float, float]:
+    if isinstance(item, dict) and "x" in item and "y" in item:
+        fx, fy = float(item["x"]), float(item["y"])
+    elif isinstance(item, (list, tuple)) and len(item) >= 2:
+        fx, fy = float(item[0]), float(item[1])
+    else:
+        raise ValueError("Invalid stroke point; expected [x, y] or {'x': x, 'y': y}")
+    if not (math.isfinite(fx) and math.isfinite(fy)):
+        raise ValueError("Non-finite coordinate in stroke")
+    return fx, fy
+
+
+def parse_canvas_strokes(
+    raw_value: str | list[Any],
+    *,
+    max_strokes: int = MAX_CANVAS_STROKES,
+) -> list[list[tuple[float, float]]]:
+    """Parse SVG path data (`M/L/H/V/Q/T/C/S/A/Z` + relative lowercase) OR JSON stroke arrays `[[[x,y],...]]`."""
+    parsed_json: Any = None
+    if isinstance(raw_value, list):
+        parsed_json = raw_value
+    elif isinstance(raw_value, str):
+        s = raw_value.strip()
+        if not s:
+            raise ValueError("Empty draw_path value")
+        m_d = re.match(r'^d\s*=\s*["\'](.+)["\']$', s, re.S)
+        if m_d:
+            s = m_d.group(1).strip()
+        if s.startswith("["):
+            try:
+                parsed_json = json.loads(s)
+            except ValueError as exc:
+                raise ValueError(f"Invalid JSON stroke array: {exc}") from exc
+    else:
+        raise ValueError("draw_path expects an SVG path string or JSON stroke array")
+
+    if parsed_json is not None:
+        if not isinstance(parsed_json, list) or not parsed_json:
+            raise ValueError("JSON draw_path must be a non-empty list of strokes or points")
+        first = parsed_json[0]
+        is_single_stroke = (
+            isinstance(first, dict)
+            or (
+                isinstance(first, (list, tuple))
+                and len(first) == 2
+                and isinstance(first[0], (int, float))
+                and not isinstance(first[0], bool)
+            )
+        )
+        raw_strokes = [parsed_json] if is_single_stroke else parsed_json
+        if len(raw_strokes) > max_strokes:
+            raise ValueError(f"draw_path exceeds maximum {max_strokes} strokes ({len(raw_strokes)})")
+        strokes_out: list[list[tuple[float, float]]] = []
+        for st in raw_strokes:
+            if not isinstance(st, (list, tuple)) or not st:
+                continue
+            pts = [_coerce_xy_point(p) for p in st]
+            if len(pts) >= 3:
+                pts = _catmull_rom_smooth_waypoints(pts)
+            strokes_out.append(pts)
+        if not strokes_out:
+            raise ValueError("draw_path contains no valid stroke points")
+        return strokes_out
+
+    # SVG Path Parser
+    assert isinstance(raw_value, str)
+    svg_str = raw_value.strip()
+    m_d = re.match(r'^d\s*=\s*["\'](.+)["\']$', svg_str, re.S)
+    if m_d:
+        svg_str = m_d.group(1).strip()
+    tokens = _SVG_TOKEN_RE.findall(svg_str)
+    if not tokens:
+        raise ValueError("No SVG commands or coordinates found in draw_path")
+
+    strokes: list[list[tuple[float, float]]] = []
+    cur_stroke: list[tuple[float, float]] = []
+    cx, cy = 0.0, 0.0
+    sx, sy = 0.0, 0.0
+    prev_cmd = ""
+    last_cubic_ctrl: tuple[float, float] | None = None
+    last_quad_ctrl: tuple[float, float] | None = None
+    idx = 0
+    n_toks = len(tokens)
+
+    def _next_num() -> float:
+        nonlocal idx
+        if idx >= n_toks or tokens[idx][0].isalpha():
+            raise ValueError(f"Expected coordinate number in SVG path near token {idx}")
+        val = float(tokens[idx])
+        if not math.isfinite(val):
+            raise ValueError("Non-finite SVG coordinate")
+        idx += 1
+        return val
+
+    def _has_num() -> bool:
+        return idx < n_toks and not tokens[idx][0].isalpha()
+
+    def _flush_stroke() -> None:
+        nonlocal cur_stroke
+        if cur_stroke:
+            if len(strokes) >= max_strokes:
+                raise ValueError(f"draw_path exceeds maximum {max_strokes} strokes")
+            strokes.append(cur_stroke)
+            cur_stroke = []
+
+    cmd = ""
+    while idx < n_toks:
+        if tokens[idx][0].isalpha():
+            cmd = tokens[idx]
+            idx += 1
+        elif not cmd:
+            raise ValueError("SVG path must start with a moveto command (M or m)")
+
+        if cmd in ("M", "m"):
+            _flush_stroke()
+            rel = cmd == "m"
+            nx = _next_num() + (cx if rel else 0.0)
+            ny = _next_num() + (cy if rel else 0.0)
+            cx, cy = nx, ny
+            sx, sy = cx, cy
+            cur_stroke = [(cx, cy)]
+            last_cubic_ctrl = None
+            last_quad_ctrl = None
+            prev_cmd = cmd
+            # Subsequent pairs after M/m are implicit L/l per SVG 1.1 / 2.0 specification
+            while _has_num():
+                lx = _next_num() + (cx if rel else 0.0)
+                ly = _next_num() + (cy if rel else 0.0)
+                cx, cy = lx, ly
+                cur_stroke.append((cx, cy))
+                prev_cmd = "l" if rel else "L"
+        elif cmd in ("L", "l"):
+            if not cur_stroke:
+                cur_stroke = [(cx, cy)]
+            rel = cmd == "l"
+            if not _has_num():
+                raise ValueError(f"SVG {cmd} requires X Y coordinates")
+            while _has_num():
+                lx = _next_num() + (cx if rel else 0.0)
+                ly = _next_num() + (cy if rel else 0.0)
+                cx, cy = lx, ly
+                cur_stroke.append((cx, cy))
+            last_cubic_ctrl = None
+            last_quad_ctrl = None
+            prev_cmd = cmd
+        elif cmd in ("H", "h"):
+            if not cur_stroke:
+                cur_stroke = [(cx, cy)]
+            rel = cmd == "h"
+            if not _has_num():
+                raise ValueError(f"SVG {cmd} requires X coordinate")
+            while _has_num():
+                cx = _next_num() + (cx if rel else 0.0)
+                cur_stroke.append((cx, cy))
+            last_cubic_ctrl = None
+            last_quad_ctrl = None
+            prev_cmd = cmd
+        elif cmd in ("V", "v"):
+            if not cur_stroke:
+                cur_stroke = [(cx, cy)]
+            rel = cmd == "v"
+            if not _has_num():
+                raise ValueError(f"SVG {cmd} requires Y coordinate")
+            while _has_num():
+                cy = _next_num() + (cy if rel else 0.0)
+                cur_stroke.append((cx, cy))
+            last_cubic_ctrl = None
+            last_quad_ctrl = None
+            prev_cmd = cmd
+        elif cmd in ("Q", "q"):
+            if not cur_stroke:
+                cur_stroke = [(cx, cy)]
+            rel = cmd == "q"
+            if not _has_num():
+                raise ValueError(f"SVG {cmd} requires X1 Y1 X Y")
+            while _has_num():
+                ox, oy = (cx, cy) if rel else (0.0, 0.0)
+                x1, y1 = _next_num() + ox, _next_num() + oy
+                x2, y2 = _next_num() + ox, _next_num() + oy
+                est = math.hypot(x1 - cx, y1 - cy) + math.hypot(x2 - x1, y2 - y1)
+                steps = max(6, min(64, int(math.ceil(est / 8.0))))
+                cur_stroke.extend(_eval_quad_bezier((cx, cy), (x1, y1), (x2, y2), steps))
+                cx, cy = x2, y2
+                last_quad_ctrl = (x1, y1)
+                last_cubic_ctrl = None
+            prev_cmd = cmd
+        elif cmd in ("T", "t"):
+            if not cur_stroke:
+                cur_stroke = [(cx, cy)]
+            rel = cmd == "t"
+            if not _has_num():
+                raise ValueError(f"SVG {cmd} requires X Y")
+            while _has_num():
+                ox, oy = (cx, cy) if rel else (0.0, 0.0)
+                if prev_cmd in ("Q", "q", "T", "t") and last_quad_ctrl is not None:
+                    x1, y1 = 2.0 * cx - last_quad_ctrl[0], 2.0 * cy - last_quad_ctrl[1]
+                else:
+                    x1, y1 = cx, cy
+                x2, y2 = _next_num() + ox, _next_num() + oy
+                est = math.hypot(x1 - cx, y1 - cy) + math.hypot(x2 - x1, y2 - y1)
+                steps = max(6, min(64, int(math.ceil(est / 8.0))))
+                cur_stroke.extend(_eval_quad_bezier((cx, cy), (x1, y1), (x2, y2), steps))
+                cx, cy = x2, y2
+                last_quad_ctrl = (x1, y1)
+                last_cubic_ctrl = None
+                prev_cmd = cmd
+        elif cmd in ("C", "c"):
+            if not cur_stroke:
+                cur_stroke = [(cx, cy)]
+            rel = cmd == "c"
+            if not _has_num():
+                raise ValueError(f"SVG {cmd} requires X1 Y1 X2 Y2 X Y")
+            while _has_num():
+                ox, oy = (cx, cy) if rel else (0.0, 0.0)
+                x1, y1 = _next_num() + ox, _next_num() + oy
+                x2, y2 = _next_num() + ox, _next_num() + oy
+                x3, y3 = _next_num() + ox, _next_num() + oy
+                est = (
+                    math.hypot(x1 - cx, y1 - cy)
+                    + math.hypot(x2 - x1, y2 - y1)
+                    + math.hypot(x3 - x2, y3 - y2)
+                )
+                steps = max(8, min(80, int(math.ceil(est / 8.0))))
+                cur_stroke.extend(_eval_cubic_bezier((cx, cy), (x1, y1), (x2, y2), (x3, y3), steps))
+                cx, cy = x3, y3
+                last_cubic_ctrl = (x2, y2)
+                last_quad_ctrl = None
+            prev_cmd = cmd
+        elif cmd in ("S", "s"):
+            if not cur_stroke:
+                cur_stroke = [(cx, cy)]
+            rel = cmd == "s"
+            if not _has_num():
+                raise ValueError(f"SVG {cmd} requires X2 Y2 X Y")
+            while _has_num():
+                ox, oy = (cx, cy) if rel else (0.0, 0.0)
+                if prev_cmd in ("C", "c", "S", "s") and last_cubic_ctrl is not None:
+                    x1, y1 = 2.0 * cx - last_cubic_ctrl[0], 2.0 * cy - last_cubic_ctrl[1]
+                else:
+                    x1, y1 = cx, cy
+                x2, y2 = _next_num() + ox, _next_num() + oy
+                x3, y3 = _next_num() + ox, _next_num() + oy
+                est = (
+                    math.hypot(x1 - cx, y1 - cy)
+                    + math.hypot(x2 - x1, y2 - y1)
+                    + math.hypot(x3 - x2, y3 - y2)
+                )
+                steps = max(8, min(80, int(math.ceil(est / 8.0))))
+                cur_stroke.extend(_eval_cubic_bezier((cx, cy), (x1, y1), (x2, y2), (x3, y3), steps))
+                cx, cy = x3, y3
+                last_cubic_ctrl = (x2, y2)
+                last_quad_ctrl = None
+                prev_cmd = cmd
+        elif cmd in ("A", "a"):
+            if not cur_stroke:
+                cur_stroke = [(cx, cy)]
+            rel = cmd == "a"
+            if not _has_num():
+                raise ValueError(f"SVG {cmd} requires RX RY ROT LARGE SWEEP X Y")
+            while _has_num():
+                ox, oy = (cx, cy) if rel else (0.0, 0.0)
+                rx, ry = _next_num(), _next_num()
+                rot = _next_num()
+                large_f = int(round(_next_num()))
+                sweep_f = int(round(_next_num()))
+                ax, ay = _next_num() + ox, _next_num() + oy
+                cur_stroke.extend(_eval_svg_arc(cx, cy, rx, ry, rot, large_f, sweep_f, ax, ay))
+                cx, cy = ax, ay
+                last_cubic_ctrl = None
+                last_quad_ctrl = None
+            prev_cmd = cmd
+        elif cmd in ("Z", "z"):
+            if cur_stroke:
+                if math.hypot(cx - sx, cy - sy) >= 0.25:
+                    cur_stroke.append((sx, sy))
+                cx, cy = sx, sy
+            last_cubic_ctrl = None
+            last_quad_ctrl = None
+            prev_cmd = cmd
+            cmd = ""
+        else:
+            raise ValueError(f"Unsupported SVG command {cmd!r}")
+
+    _flush_stroke()
+    if not strokes:
+        raise ValueError("SVG draw_path produced 0 strokes")
+    return strokes
+
+
+def smooth_stroke_progress(u: float) -> float:
+    """Gentle cosine-blended velocity easing (`0..1 -> 0..1`, monotonic, smooth accel/decel at endpoints)."""
+    t = max(0.0, min(1.0, float(u)))
+    smooth = t * t * (3.0 - 2.0 * t)
+    return 0.65 * t + 0.35 * smooth
+
+
+def resample_strokes_120hz(
+    strokes: list[list[tuple[float, float]]],
+    *,
+    speed_px_per_s: float = 1250.0,
+    hz: float = 120.0,
+    max_total_samples: int = MAX_CANVAS_SAMPLES,
+) -> list[list[tuple[float, float]]]:
+    """Arc-length resample physical-pixel strokes at `120Hz` (`8.33ms`/sample), capped at `4,096` total samples."""
+    if not strokes:
+        return []
+    eff_speed = max(180.0, float(speed_px_per_s))
+    eff_hz = max(30.0, float(hz))
+    step_px_nominal = eff_speed / eff_hz  # ~10.4 physical px per 8.33ms tick at 120Hz
+
+    cum_tables: list[tuple[list[tuple[float, float]], list[float], float]] = []
+    desired_counts: list[int] = []
+    for st in strokes[:MAX_CANVAS_STROKES]:
+        if not st:
+            continue
+        if len(st) == 1:
+            cum_tables.append(([st[0], st[0]], [0.0, 0.0], 0.0))
+            desired_counts.append(2)
+            continue
+        cum = [0.0]
+        acc = 0.0
+        for i in range(1, len(st)):
+            acc += math.hypot(st[i][0] - st[i - 1][0], st[i][1] - st[i - 1][1])
+            cum.append(acc)
+        cum_tables.append((st, cum, acc))
+        if acc < 1.5:
+            desired_counts.append(2)
+        else:
+            desired_counts.append(max(3, int(math.ceil(acc / step_px_nominal)) + 1))
+
+    if not cum_tables:
+        return []
+
+    total_desired = sum(desired_counts)
+    cap = max(2 * len(cum_tables), int(max_total_samples))
+    scale_factor = min(1.0, cap / max(1, total_desired))
+
+    resampled: list[list[tuple[float, float]]] = []
+    budget_left = cap
+    for idx_s, ((pts, cum, total_len), want) in enumerate(zip(cum_tables, desired_counts)):
+        rem_strokes = len(cum_tables) - idx_s - 1
+        n_samples = max(2, min(budget_left - 2 * rem_strokes, int(round(want * scale_factor))))
+        budget_left -= n_samples
+        if total_len < 1e-4 or n_samples <= 2:
+            resampled.append([pts[0], pts[-1]])
+            continue
+        out_pts: list[tuple[float, float]] = [pts[0]]
+        seg_idx = 0
+        max_seg = len(cum) - 2
+        for k in range(1, n_samples - 1):
+            target_s = total_len * smooth_stroke_progress(k / (n_samples - 1))
+            while seg_idx < max_seg and cum[seg_idx + 1] < target_s:
+                seg_idx += 1
+            s0, s1 = cum[seg_idx], cum[seg_idx + 1]
+            alpha = 0.0 if (s1 - s0) < 1e-9 else max(0.0, min(1.0, (target_s - s0) / (s1 - s0)))
+            p0, p1 = pts[seg_idx], pts[seg_idx + 1]
+            out_pts.append((p0[0] + (p1[0] - p0[0]) * alpha, p0[1] + (p1[1] - p0[1]) * alpha))
+        out_pts.append(pts[-1])
+        resampled.append(out_pts)
+
+    return resampled
+
+
+def parse_two_point_coords(raw_value: str) -> tuple[int, int, int, int, str]:
+    """Parse `'X1,Y1,X2,Y2'` or `'X1 Y1 X2 Y2 [tool]'` into `(x1, y1, x2, y2, tool)`."""
+    s = (raw_value or "").strip().strip("\"'")
+    if not s:
+        raise ValueError("two_point needs X1 Y1 X2 Y2")
+    toks = [t for t in re.split(r"[\s,]+", s) if t]
+    if len(toks) < 4 or len(toks) > 5:
+        raise ValueError("two_point needs X1 Y1 X2 Y2 [optional tool]")
+    coords: list[int] = []
+    for t in toks[:4]:
+        v = float(t)
+        if not math.isfinite(v) or not (-1_000_000 <= v <= 1_000_000):
+            raise ValueError(f"Invalid two_point coordinate {t!r}")
+        coords.append(int(round(v)))
+    tool = toks[4].strip().lower() if len(toks) == 5 else ""
+    if tool and tool not in _TWO_POINT_TOOLS:
+        raise ValueError(f"Unknown two_point tool {tool!r}")
+    return coords[0], coords[1], coords[2], coords[3], tool
+
+
+def _patched_parse_line(
+    line: str,
+    *,
+    width: int | None = None,
+    height: int | None = None,
+    index: int = 0,
+    elements: Any = None,
+) -> Any:
+    s = _commands_mod._clean(line)
+    if s and not s.startswith("#") and not s.startswith("//"):
+        m = re.match(r"([A-Za-z_]+)\b(.*)$", s)
+        if m:
+            verb_word = m.group(1)
+            verb = verb_word.lower()
+            rest = m.group(2).strip()
+
+            def _in_bounds(x: float, y: float) -> bool:
+                if width is None or height is None:
+                    return x >= 0 and y >= 0
+                return 0 <= x < width and 0 <= y < height
+
+            if verb == "draw_path":
+                quoted = len(rest) >= 2 and rest[0] in "\"'" and rest[-1] == rest[0]
+                if not quoted and verb_word[0].isupper():
+                    return None
+                if rest.startswith(":"):
+                    rest = rest[1:].strip()
+                if _commands_mod._unterminated_quote(rest):
+                    return _commands_mod.Rejected(raw=s, reason="unterminated quoted string", index=index)
+                path_text = _commands_mod._unquote(rest) if quoted else rest
+                if not path_text or len(path_text) > 32_768:
+                    return _commands_mod.Rejected(
+                        raw=s,
+                        reason='draw_path needs an SVG path or JSON stroke array (1-32768 chars)',
+                        index=index,
+                    )
+                try:
+                    strokes = parse_canvas_strokes(path_text)
+                except ValueError as exc:
+                    return _commands_mod.Rejected(raw=s, reason=str(exc), index=index)
+                if width is not None and height is not None:
+                    for st in strokes:
+                        for px, py in st:
+                            if not (-0.5 <= px <= width + 0.5 and -0.5 <= py <= height + 0.5):
+                                return _commands_mod.Rejected(
+                                    raw=s,
+                                    reason=f"draw_path point ({round(px)},{round(py)}) outside screenshot ({width}x{height})",
+                                    index=index,
+                                )
+                p0 = strokes[0][0]
+                fx0 = max(0, min((width - 1) if width else 99999, int(round(p0[0]))))
+                fy0 = max(0, min((height - 1) if height else 99999, int(round(p0[1]))))
+                canon = f"draw_path {quote(path_text)}"
+                return Command(
+                    "draw_path",
+                    {"path": path_text, "x": fx0, "y": fy0, "strokes": len(strokes)},
+                    canon,
+                    index,
+                    source=s if s != canon else None,
+                )
+
+            if verb == "two_point":
+                if not rest and verb_word[0].isupper():
+                    return None
+                try:
+                    x1, y1, x2, y2, tool = parse_two_point_coords(rest)
+                except ValueError as exc:
+                    return None if verb_word[0].isupper() else _commands_mod.Rejected(raw=s, reason=str(exc), index=index)
+                if not (_in_bounds(x1, y1) and _in_bounds(x2, y2)):
+                    return _commands_mod.Rejected(raw=s, reason="two_point coordinate outside screenshot", index=index)
+                args_tp: dict[str, Any] = {"x1": x1, "y1": y1, "x2": x2, "y2": y2}
+                if tool:
+                    args_tp["tool"] = tool
+                canon_tp = f"two_point {x1} {y1} {x2} {y2}" + (f" {tool}" if tool else "")
+                return Command("two_point", args_tp, canon_tp, index, source=s if s != canon_tp else None)
+
+    return _ORIG_PARSE_LINE(line, width=width, height=height, index=index, elements=elements)
+
+
+def _patched_format_command(cmd: Command) -> str:
+    if cmd.verb == "two_point":
+        a = cmd.args
+        tool = f" {a['tool']}" if a.get("tool") else ""
+        return f"two_point {a['x1']} {a['y1']} {a['x2']} {a['y2']}{tool}"
+    if cmd.verb == "draw_path":
+        return f"draw_path {quote(str(cmd.args.get('path') or ''))}"
+    return _ORIG_FORMAT_COMMAND(cmd)
+
+
+def _patched_grid_to_frame(cmd: Command, width: int, height: int) -> Any:
+    if cmd.verb == "draw_path":
+        try:
+            strokes = parse_canvas_strokes(str(cmd.args.get("path") or ""))
+            scaled_json = [
+                [
+                    [_commands_mod.grid_to_px(int(round(px)), width), _commands_mod.grid_to_px(int(round(py)), height)]
+                    for px, py in st
+                ]
+                for st in strokes
+            ]
+            new_path = json.dumps(scaled_json, separators=(",", ":"))
+            p0 = scaled_json[0][0]
+            out = Command(
+                "draw_path",
+                {"path": new_path, "x": p0[0], "y": p0[1], "strokes": len(scaled_json)},
+                f"draw_path {quote(new_path)}",
+                cmd.index,
+                source=cmd.raw,
+            )
+            return out
+        except Exception as exc:
+            return _commands_mod.Rejected(cmd.raw, f"draw_path grid scaling failed: {exc}", cmd.index)
+    return _ORIG_GRID_TO_FRAME(cmd, width, height)
+
+
 def _patched_instant_match(
     text: str,
     *,
@@ -1354,6 +3119,10 @@ def _patched_instant_match(
     platform: str | None = None,
     app: str | None = None,
 ) -> Any:
+    if resolve_platform(platform) == "windows":
+        os_intent = match_instant_os_command(text)
+        if os_intent is not None:
+            return os_intent
     res = _ORIG_INSTANT_MATCH(text, last_scroll=last_scroll, now=now, platform=platform, app=app)
     if res is not None:
         return res
@@ -1863,6 +3632,13 @@ async def _patched_session_receive(self: Any, msg: Any) -> None:
         return await _ORIG_SESSION_RECEIVE(self, msg)
 
     if isinstance(msg, str):
+        if '"os.result"' in msg:
+            ev = json.loads(msg)
+            if ev.get("type") == "os.result" and isinstance(ev.get("data"), dict):
+                d_os = ev["data"]
+                self.resolve(str(d_os.get("req_id", "")), d_os.get("result"))
+                return
+
         if '"native.crop.result"' in msg:
             ev = json.loads(msg)
             if ev.get("type") == "native.crop.result" and isinstance(ev.get("data"), dict):
@@ -1917,6 +3693,258 @@ async def _patched_session_receive(self: Any, msg: Any) -> None:
     return await _ORIG_SESSION_RECEIVE(self, msg)
 
 
+def _office_read_is_non_empty(read_res: Any) -> bool:
+    """Return True if an `office.read` snapshot shows existing non-empty cell/selection content."""
+    if not isinstance(read_res, dict) or read_res.get("ok") is not True:
+        return False
+    if read_res.get("prev_non_empty") is True:
+        return True
+    for str_key in ("selection_text", "selected_text", "text", "formula"):
+        sv = read_res.get(str_key)
+        if isinstance(sv, str) and sv.strip():
+            return True
+    val = read_res.get("value")
+    if val is not None and str(val).strip() != "":
+        return True
+    for arr_key in ("values", "rows", "cells", "table", "formulas"):
+        arr = read_res.get(arr_key)
+        if isinstance(arr, list):
+            for row in arr:
+                if isinstance(row, list):
+                    if any(cell is not None and str(cell).strip() != "" for cell in row):
+                        return True
+                elif isinstance(row, dict):
+                    if any(row.get(k) is not None and str(row.get(k)).strip() != "" for k in ("value", "text", "formula")):
+                        return True
+                elif row is not None and str(row).strip() != "":
+                    return True
+    return False
+
+
+def _os_call_requires_always_confirm(domain: str, action: str, target: str, value: str) -> str | None:
+    """Return human-readable confirmation summary for OS operations that always require user consent."""
+    dom = domain.lower()
+    act = action.lower()
+    tgt = target.strip()
+    val = value.strip().lower()
+
+    if dom == "window" and act == "close":
+        lbl = sanitize_untrusted_uia_text(tgt or "foreground window", max_len=64)
+        return f'Close window "{lbl}" (WM_CLOSE)'
+
+    if dom == "system":
+        if act in ("wifi", "radio") and (tgt.lower() in ("", "wifi", "wi-fi") and val in ("off", "false", "0", "disable")):
+            return "Turn off Wi-Fi radio"
+        if act in ("airplane", "airplanemode") and val in ("", "on", "true", "1", "enable", "toggle"):
+            return "Enable Airplane mode (disconnects wireless radios)"
+        if act == "radio" and tgt.lower() in ("airplane", "airplanemode") and val in ("on", "true", "1", "enable", "toggle"):
+            return "Enable Airplane mode (disconnects wireless radios)"
+
+    return None
+
+
+async def _request_os_confirmation(session: Any, summary: str) -> bool:
+    """Pop the 120Hz Liquid Glass `#confirmPill` (`500ms` settle) and wait up to 60s for human approval."""
+    key = uuid.uuid4().hex
+    prev_status = getattr(session, "status", "Listening")
+    await session.label("Waiting for you")
+    try:
+        approved = await session.request(
+            key,
+            "confirm.request",
+            60.0,
+            confirm_id=key,
+            cmd_id=f"os_{key[:12]}",
+            summary=summary,
+            countdown_s=60,
+        )
+        return approved is True
+    finally:
+        if getattr(session, "status", "") == "Waiting for you":
+            await session.label(prev_status if prev_status in ("Working", "Thinking") else "Listening")
+
+
+async def _dispatch_session_os_call(
+    session: Any,
+    *,
+    domain: str,
+    action: str = "status",
+    target: str = "",
+    target2: str = "",
+    value: str = "",
+    amount: float = -1.0,
+    limit: int = 15,
+    mode: str = "",
+) -> dict[str, Any]:
+    """Dispatch `op='os'` over WebSocket (`os.call` -> `os.result`) with mode & `SafetyGate` enforcement."""
+    global _WIN_OS_REQ_SEQ
+    if getattr(session, "local", True):
+        raise ValueError("spacedive_os requires a connected Spacedive Windows session")
+    if "os.call" not in getattr(session, "capabilities", ()):
+        raise ValueError("Connected Spacedive session does not advertise os.call capability (restart Spacedive.exe for v0.5)")
+
+    clean_domain = str(domain or "").strip().lower()
+    clean_action = str(action or "status").strip().lower().replace("-", "_")
+    clean_target = str(target or "").strip()
+    clean_target2 = str(target2 or "").strip()
+    clean_value = str(value or "")
+    clean_amount = float(amount if amount is not None else -1.0)
+    clean_limit = max(1, min(100, int(limit if limit is not None else 15)))
+    eff_mode = str(mode or getattr(session, "mode", "background") or "background").strip().lower()
+
+    # 1. Hard URI scheme validation on `app.open_uri` / `app.launch` with URI
+    if clean_domain == "app" and (clean_action == "open_uri" or (":" in clean_target and len(clean_target.partition(":")[0]) >= 2)):
+        uri_err = patched_link_error(clean_target)
+        if uri_err is not None:
+            return {"ok": False, "domain": clean_domain, "action": clean_action, "error": uri_err}
+
+    # 2. Guide / Dry-Run non-destructive guards
+    is_preview_mode = eff_mode in ("guide", "dry-run")
+    confirm_reason = _os_call_requires_always_confirm(clean_domain, clean_action, clean_target, clean_value)
+    if confirm_reason is not None:
+        if is_preview_mode:
+            return {
+                "ok": True,
+                "domain": clean_domain,
+                "action": clean_action,
+                "mode": eff_mode,
+                "dry_run": True,
+                "would_confirm": True,
+                "reason": confirm_reason,
+            }
+        # Note: `window.close` ALWAYS asks even if confirmations=False (matching SafetyGate.closes)
+        must_ask = (clean_domain == "window" and clean_action == "close") or bool(getattr(session, "confirmations", True))
+        if must_ask:
+            approved = await _request_os_confirmation(session, confirm_reason)
+            if not approved:
+                return {
+                    "ok": False,
+                    "domain": clean_domain,
+                    "action": clean_action,
+                    "error": "safety_denied",
+                    "verdict": "deny",
+                    "reason": f"{confirm_reason} (not confirmed)",
+                }
+
+    # 3. Office overwrite SafetyGate (`prev_non_empty`) & Guide/Dry-Run zero-mutation preview
+    if clean_domain == "office" and clean_action == "write" and not is_preview_mode:
+        if bool(getattr(session, "confirmations", True)):
+            _WIN_OS_REQ_SEQ += 1
+            pre_id = f"os_pre_{_WIN_OS_REQ_SEQ}"
+            pre_read = await session.request(
+                pre_id,
+                "os.call",
+                3.0,
+                req_id=pre_id,
+                domain="office",
+                action="read",
+                target=clean_target or "selection",
+                target2=clean_target2,
+                value="",
+                amount=-1.0,
+                limit=20,
+                mode=eff_mode,
+            )
+            if _office_read_is_non_empty(pre_read):
+                tgt_desc = sanitize_untrusted_uia_text(clean_target or "active selection", max_len=48)
+                val_desc = sanitize_untrusted_uia_text(clean_value, max_len=48)
+                approved = await _request_os_confirmation(
+                    session,
+                    f'Overwrite non-empty Office content at {tgt_desc} with "{val_desc}"',
+                )
+                if not approved:
+                    return {
+                        "ok": False,
+                        "domain": "office",
+                        "action": "write",
+                        "error": "safety_denied",
+                        "verdict": "deny",
+                        "prev_non_empty": True,
+                        "reason": "office overwrite not confirmed by user",
+                    }
+
+    # Timeout tuned for 120Hz multi-stroke `draw_path` (up to 35s) vs fast `<3s` OS ops
+    timeout_s = 38.0 if (clean_domain == "canvas" and clean_action in ("draw_path", "two_point", "capcut_action")) else 6.0
+    _WIN_OS_REQ_SEQ += 1
+    req_id = f"os_{_WIN_OS_REQ_SEQ}"
+    reply = await session.request(
+        req_id,
+        "os.call",
+        timeout_s,
+        req_id=req_id,
+        domain=clean_domain,
+        action=clean_action,
+        target=clean_target,
+        target2=clean_target2,
+        value=clean_value,
+        amount=clean_amount,
+        limit=clean_limit,
+        mode=eff_mode,
+    )
+    # Invalidate cached OS context snapshot after mutating OS actions
+    if clean_domain != "context" and clean_action not in ("status", "snapshot", "list", "catalog", "search", "read", "capcut_drafts"):
+        session._win_cached_os_ctx = None
+    if reply is None:
+        return {"ok": False, "domain": clean_domain, "action": clean_action, "error": "os_call_timeout"}
+    if not isinstance(reply, dict):
+        return {"ok": True, "domain": clean_domain, "action": clean_action, "result": reply}
+    return reply
+
+
+async def _patched_session_run_instant(self: Any, t: Any, intent: Any, decider: Any = None) -> None:
+    """Execute `Intent(kind='os')` directly over WebSocket in `<25ms` (`0` capture wait, `0` VLM tokens)."""
+    os_spec = parse_instant_os_intent(intent)
+    if os_spec is None:
+        return await _ORIG_SESSION_RUN_INSTANT(self, t, intent, decider=decider)
+
+    status = "stopped"
+    try:
+        await self.publish_tasks()
+        async with asyncio.timeout(min(15.0, float(getattr(self.cfg, "max_seconds", 30.0)))):
+            res = await _dispatch_session_os_call(
+                self,
+                domain=str(os_spec.get("domain", "")),
+                action=str(os_spec.get("action", "status")),
+                target=str(os_spec.get("target", "")),
+                target2=str(os_spec.get("target2", "")),
+                value=str(os_spec.get("value", "")),
+                amount=float(os_spec.get("amount", -1.0)),
+                limit=15,
+                mode=self.mode,
+            )
+        if isinstance(res, dict) and res.get("ok") is not False:
+            dom = os_spec.get("domain")
+            act = os_spec.get("action")
+            detail = str(res.get("summary") or res.get("detail") or f"{dom}.{act}").strip()[:160]
+            note_txt = f"instant os: {detail}"
+            self.tasks.note(note_txt, t.id)
+            self.remember(t, note_txt)
+            status = "done"
+        else:
+            why = str((res or {}).get("error") or (res or {}).get("reason") or "os action failed")
+            self.stopped.add(t.id)
+            self.tasks.note(f"instant os failed: {why}"[:240], t.id)
+            await self.emit("error", code="instant", message=f"“{t.title[:80]}” did not run: {why}"[:300])
+    except TimeoutError:
+        status = "timeout"
+        self.stopped.add(t.id)
+        self.tasks.note("Task exceeded its time limit", t.id)
+        await self.emit("error", code="timeout", message="Task exceeded its time limit")
+    except asyncio.CancelledError:
+        await self._cancelled_job(t)
+        raise
+    except Exception as exc:
+        status = "error"
+        await self.task_crashed(t, exc)
+    finally:
+        if getattr(self, "telemetry", None):
+            self._log_instant("os", status, ())
+    self.tasks.done(t.id)
+    self.current = None
+    await self.publish_tasks()
+    await self.label("Listening")
+
+
 async def _patched_session_call(self: Any, op: str, **args: Any) -> Any:
     global _WIN_WAKE_REQ_SEQ
     prev_mode = getattr(self, "mode", None)
@@ -1924,8 +3952,9 @@ async def _patched_session_call(self: Any, op: str, **args: Any) -> Any:
         not getattr(self, "local", True)
         and resolve_platform(getattr(self, "platform", None)) == "windows"
     ):
-        req_mode = args.get("mode")
-        if op in ("set_mode", "act", "run_task"):
+        req_mode_raw = args.get("mode")
+        req_mode = req_mode_raw.strip().lower() if isinstance(req_mode_raw, str) and req_mode_raw.strip() else None
+        if op in ("set_mode", "act", "run_task", "os"):
             if req_mode == "drive":
                 self.consent = True
                 self._win_mcp_consented_drive = True
@@ -1933,6 +3962,9 @@ async def _patched_session_call(self: Any, op: str, **args: Any) -> Any:
                 if op == "act":
                     args.pop("mode", None)
                     self.idle()
+                    self.validate_mode("drive")
+                    self.mode = "drive"
+                elif op == "os" and not self.turn_busy():
                     self.validate_mode("drive")
                     self.mode = "drive"
             elif req_mode in ("guide", "dry-run"):
@@ -1943,6 +3975,9 @@ async def _patched_session_call(self: Any, op: str, **args: Any) -> Any:
                     self.idle()
                     self.validate_mode(req_mode)
                     self.mode = req_mode
+                elif op == "os" and not self.turn_busy():
+                    self.validate_mode(req_mode)
+                    self.mode = req_mode
             elif req_mode == "background":
                 self._win_mcp_consented_drive = False
                 if op == "act":
@@ -1950,6 +3985,26 @@ async def _patched_session_call(self: Any, op: str, **args: Any) -> Any:
                     self.idle()
                     self.validate_mode("background")
                     self.mode = "background"
+                elif op == "os" and not self.turn_busy():
+                    self.validate_mode("background")
+                    self.mode = "background"
+
+        if op == "os":
+            res_os = await _dispatch_session_os_call(
+                self,
+                domain=str(args.get("domain") or ""),
+                action=str(args.get("action") or "status"),
+                target=str(args.get("target") or ""),
+                target2=str(args.get("target2") or ""),
+                value=str(args.get("value") or ""),
+                amount=float(args.get("amount", -1.0)),
+                limit=int(args.get("limit", 15)),
+                mode=req_mode or self.mode,
+            )
+            if getattr(self, "mode", None) != prev_mode:
+                with suppress(Exception):
+                    await self.emit("computer.label.updated", label=self.status, detail=f"mode:{self.mode}")
+            return res_os
 
         if (
             "ax.query" in getattr(self, "capabilities", ())
@@ -2518,6 +4573,43 @@ def apply() -> bool:
         if combo not in win_combos:
             win_combos.append(combo)
 
+    # Zero-friction safe combos for TradingView chart drawing & CapCut NLE shortcuts
+    for safe_c in (
+        {"option", "h"},
+        {"option", "t"},
+        {"option", "f"},
+        {"option", "v"},
+        {"option", "j"},
+        {"control", "b"},
+        {"control", "shift", "b"},
+        {"shift", "z"},
+    ):
+        if safe_c not in _gate_mod.WINDOWS_SAFE_COMBOS:
+            _gate_mod.WINDOWS_SAFE_COMBOS.append(safe_c)
+
+    # Hardened Windows URI allowlist (`open_links.link_error` + module rebindings)
+    _open_links_mod.link_error = patched_link_error
+    _commands_mod.link_error = patched_link_error
+    _instant_mod.link_error = patched_link_error
+    if "spacedive_bridge" in sys.modules:
+        sys.modules["spacedive_bridge"]._ff_link_error = patched_link_error  # type: ignore[attr-defined]
+
+    # Register `draw_path` & `two_point` DSL verbs across parser, grid scaler & SafetyGate
+    _commands_mod.VERBS.update({"draw_path", "two_point"})
+    _commands_mod.MUTATING.update({"draw_path", "two_point"})
+    _commands_mod.GUIDE_VERBS.update({"draw_path", "two_point"})
+    _commands_mod.COORD_VERBS.update({"draw_path", "two_point"})
+    _gate_mod.CHECK_VERBS.update({"draw_path", "two_point"})
+    _commands_mod.parse_line = _patched_parse_line
+    _commands_mod.format_command = _patched_format_command
+    _commands_mod.grid_to_frame = _patched_grid_to_frame
+    _dispatch_mod.parse_line = _patched_parse_line
+    _loop_mod.parse_line = _patched_parse_line
+    globals()["parse_line"] = _patched_parse_line
+    globals()["grid_to_frame"] = _patched_grid_to_frame
+    if "spacedive_bridge" in sys.modules:
+        sys.modules["spacedive_bridge"].parse_line = _patched_parse_line  # type: ignore[attr-defined]
+
     if sys.platform == "win32":
         import freefall.act.windows as _win_act
 
@@ -2543,6 +4635,7 @@ def apply() -> bool:
     _session_mod.Session.call = _patched_session_call
     _session_mod.Session.pointer = _patched_session_pointer
     _session_mod.Session.receive = _patched_session_receive
+    _session_mod.Session.run_instant = _patched_session_run_instant
     _dispatch_mod.SessionBrain.client_focus = _patched_client_focus
     _dispatch_mod.SessionBrain._note_focus_moved = _patched_session_note_focus_moved
     _dispatch_mod.SessionBrain._turn = _patched_session_brain_turn
