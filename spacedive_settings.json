@@ -1,6 +1,6 @@
 {
   "defaultMode": "dry-run",
-  "speedLevel": 3,
+  "speedLevel": 4,
   "mascotColor": "cyan",
   "mascotSkin": "mach_drop",
   "showAliceVoiceOrb": true,

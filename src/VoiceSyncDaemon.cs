@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Net;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -543,11 +545,29 @@ namespace Spacedive
     internal static class VoiceSyncProgram
     {
         private static readonly object OutLock = new object();
+        private static readonly uint SelfProcessId = (uint)Process.GetCurrentProcess().Id;
+        private static readonly AutoResetEvent AudioWakeUiaEvent = new AutoResetEvent(false);
+
         private static volatile float LatestMicPeak = 0f;
         private static volatile float LatestAlicePeak = 0f;
+        private static volatile bool LatestAliceCaptureActive = false;
+        private static volatile bool LatestAliceRenderActive = false;
         private static volatile bool VoiceCardOpen = false;
+        private static volatile bool UiaVoiceModeActive = false;
         private static volatile bool VoiceMicMuted = false;
+        private static volatile bool ResetWindowProbeRequested = false;
         private static volatile bool ShouldExit = false;
+
+        // Shared timestamps & fallback STT coordination so Tier-3 STT yields immediately whenever UIA or voice_chats JSON streams text
+        private static long _lastAuthoritativeYouTicksUtc = 0;
+        private static long _lastAuthoritativeAliceTicksUtc = 0;
+        private static readonly object SttStateLock = new object();
+        private static string _sttFallbackWho = "";
+        private static string _sttFallbackText = "";
+        private static string _sttFallbackPrevUser = "";
+        private static DateTime _sttFallbackUtc = DateTime.MinValue;
+        private static int _sttMicInFlight = 0;
+        private static int _sttAliceInFlight = 0;
 
         private static readonly object PidCacheLock = new object();
         private static readonly Dictionary<uint, bool> PidIsAliceCache = new Dictionary<uint, bool>();
@@ -648,7 +668,7 @@ namespace Spacedive
 
         private static bool IsAliceProcess(uint pid)
         {
-            if (pid == 0) return false;
+            if (pid == 0 || pid == SelfProcessId) return false;
             DateTime now = DateTime.UtcNow;
 
             lock (PidCacheLock)
@@ -684,8 +704,17 @@ namespace Spacedive
             return match;
         }
 
-        private static bool ReadAliceSessionPeak(IAudioSessionManager2 mgr2, out float peakOut)
+        /// <summary>
+        /// Inspects per-process CoreAudio sessions (<0.15ms, ZERO IAudioClient stream opened so Windows 11 Mic LED stays 100% OFF!).
+        /// AudioSessionStateActive == 1 immediately detects Antigravity Voice Mode even when occluded, minimized, or UIA-blind.
+        /// </summary>
+        internal static bool ReadAliceEndpointState(
+            IAudioSessionManager2 mgr2,
+            bool readMeter,
+            out bool hasActiveSession,
+            out float peakOut)
         {
+            hasActiveSession = false;
             peakOut = 0f;
             if (mgr2 == null) return false;
             IAudioSessionEnumerator enumerator = null;
@@ -698,6 +727,7 @@ namespace Spacedive
                     return false;
 
                 float maxPeak = 0f;
+                bool anyActive = false;
                 for (int i = 0; i < count; i++)
                 {
                     IAudioSessionControl ctrl = null;
@@ -706,15 +736,25 @@ namespace Spacedive
                         if (enumerator.GetSession(i, out ctrl) != 0 || ctrl == null)
                             continue;
                         var ctrl2 = ctrl as IAudioSessionControl2;
-                        var meter = ctrl as IAudioMeterInformation;
-                        if (ctrl2 != null && meter != null)
+                        if (ctrl2 != null)
                         {
                             uint pid;
                             if (ctrl2.GetProcessId(out pid) == 0 && IsAliceProcess(pid))
                             {
-                                float pk;
-                                if (meter.GetPeakValue(out pk) == 0 && pk > maxPeak)
-                                    maxPeak = pk;
+                                int st;
+                                if (ctrl2.GetState(out st) == 0 && st == 1) // AudioSessionStateActive = 1
+                                    anyActive = true;
+
+                                if (readMeter)
+                                {
+                                    var meter = ctrl as IAudioMeterInformation;
+                                    if (meter != null)
+                                    {
+                                        float pk;
+                                        if (meter.GetPeakValue(out pk) == 0 && pk > maxPeak)
+                                            maxPeak = pk;
+                                    }
+                                }
                             }
                         }
                     }
@@ -723,6 +763,7 @@ namespace Spacedive
                         ComReleaseHelper.Release(ref ctrl);
                     }
                 }
+                hasActiveSession = anyActive;
                 peakOut = maxPeak;
                 return true;
             }
@@ -736,21 +777,27 @@ namespace Spacedive
             }
         }
 
-        private static bool AcquireRenderSessionManager(
+        internal static bool AcquireEndpointSessionManager(
             IMMDeviceEnumerator devEnum,
-            ref IMMDevice renderDev,
+            EDataFlow flow,
+            ERole primaryRole,
+            ref IMMDevice endpointDev,
             ref IAudioSessionManager2 sessionMgr2)
         {
             ComReleaseHelper.Release(ref sessionMgr2);
-            ComReleaseHelper.Release(ref renderDev);
+            ComReleaseHelper.Release(ref endpointDev);
             if (devEnum == null) return false;
             try
             {
-                if (devEnum.GetDefaultAudioEndpoint(EDataFlow.eRender, ERole.eConsole, out renderDev) == 0 && renderDev != null)
+                int hr = devEnum.GetDefaultAudioEndpoint(flow, primaryRole, out endpointDev);
+                if ((hr != 0 || endpointDev == null) && primaryRole != ERole.eConsole)
+                    hr = devEnum.GetDefaultAudioEndpoint(flow, ERole.eConsole, out endpointDev);
+
+                if (hr == 0 && endpointDev != null)
                 {
                     Guid iidMgr2 = typeof(IAudioSessionManager2).GUID;
                     object mgrObj;
-                    if (renderDev.Activate(ref iidMgr2, 0x17, IntPtr.Zero, out mgrObj) == 0 && mgrObj != null)
+                    if (endpointDev.Activate(ref iidMgr2, 0x17, IntPtr.Zero, out mgrObj) == 0 && mgrObj != null)
                     {
                         sessionMgr2 = mgrObj as IAudioSessionManager2;
                         if (sessionMgr2 == null)
@@ -763,54 +810,309 @@ namespace Spacedive
             return false;
         }
 
+        internal static class GeminiAudioSttFallback
+        {
+            private static string _cachedApiKey = null;
+            private static DateTime _nextKeyProbeUtc = DateTime.MinValue;
+            private static bool _netConfigured = false;
+            private static readonly Regex TextPartRx = new Regex(
+                @"""text""\s*:\s*""((?:[^""\\]|\\.)*)""",
+                RegexOptions.Compiled);
+            private static readonly Regex NoiseHallucinationRx = new Regex(
+                @"^(NONE|none|\[.*?\]|\(.*?\)|\.+|,+|-+)$",
+                RegexOptions.Compiled);
+
+            public static string ResolveGeminiApiKey()
+            {
+                DateTime now = DateTime.UtcNow;
+                if (!string.IsNullOrEmpty(_cachedApiKey) && now < _nextKeyProbeUtc)
+                    return _cachedApiKey;
+
+                _nextKeyProbeUtc = now.AddSeconds(15.0);
+                string[] names = new string[] { "GEMINI_API_KEY", "GOOGLE_API_KEY" };
+                EnvironmentVariableTarget[] scopes = new EnvironmentVariableTarget[]
+                {
+                    EnvironmentVariableTarget.Process,
+                    EnvironmentVariableTarget.User,
+                    EnvironmentVariableTarget.Machine
+                };
+
+                for (int n = 0; n < names.Length; n++)
+                {
+                    for (int s = 0; s < scopes.Length; s++)
+                    {
+                        try
+                        {
+                            string val = Environment.GetEnvironmentVariable(names[n], scopes[s]);
+                            if (!string.IsNullOrWhiteSpace(val))
+                            {
+                                _cachedApiKey = val.Trim();
+                                return _cachedApiKey;
+                            }
+                        }
+                        catch { }
+                    }
+                }
+                _cachedApiKey = "";
+                return "";
+            }
+
+            private static void EnsureNetConfigured()
+            {
+                if (_netConfigured) return;
+                _netConfigured = true;
+                try
+                {
+                    ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+                    ServicePointManager.Expect100Continue = false;
+                    ServicePointManager.DefaultConnectionLimit = 8;
+                }
+                catch { }
+            }
+
+            private static byte[] BuildWav16kMonoBytes(short[] samples, int count)
+            {
+                int dataBytes = count * 2;
+                using (var ms = new MemoryStream(44 + dataBytes))
+                using (var bw = new BinaryWriter(ms))
+                {
+                    bw.Write(Encoding.ASCII.GetBytes("RIFF"));
+                    bw.Write(36 + dataBytes);
+                    bw.Write(Encoding.ASCII.GetBytes("WAVEfmt "));
+                    bw.Write(16);
+                    bw.Write((ushort)1);
+                    bw.Write((ushort)1);
+                    bw.Write(16000);
+                    bw.Write(32000);
+                    bw.Write((ushort)2);
+                    bw.Write((ushort)16);
+                    bw.Write(Encoding.ASCII.GetBytes("data"));
+                    bw.Write(dataBytes);
+                    for (int i = 0; i < count; i++)
+                        bw.Write(samples[i]);
+                    bw.Flush();
+                    return ms.ToArray();
+                }
+            }
+
+            private static string UnescapeGeminiJsonText(string raw)
+            {
+                if (string.IsNullOrEmpty(raw)) return "";
+                return raw.Replace("\\n", " ")
+                          .Replace("\\r", "")
+                          .Replace("\\t", " ")
+                          .Replace("\\\"", "\"")
+                          .Replace("\\\\", "\\")
+                          .Trim();
+            }
+
+            public static void DispatchTranscribeAsync(string who, short[] pcm16k, int sampleCount, DateTime utteranceStartUtc)
+            {
+                if (pcm16k == null || sampleCount < 5600) return; // >= 0.35s
+                string apiKey = ResolveGeminiApiKey();
+                if (string.IsNullOrEmpty(apiKey)) return;
+
+                if (who == "you")
+                {
+                    if (Interlocked.CompareExchange(ref _sttMicInFlight, 1, 0) != 0) return;
+                }
+                else
+                {
+                    if (Interlocked.CompareExchange(ref _sttAliceInFlight, 1, 0) != 0) return;
+                }
+
+                ThreadPool.QueueUserWorkItem(_ =>
+                {
+                    try
+                    {
+                        EnsureNetConfigured();
+                        byte[] wavBytes = BuildWav16kMonoBytes(pcm16k, sampleCount);
+                        string b64 = Convert.ToBase64String(wavBytes);
+                        string body =
+                            "{\"contents\":[{\"parts\":[" +
+                            "{\"text\":\"Transcribe the spoken speech verbatim in its original language (Indonesian or English). Output ONLY the exact spoken words with no labels, no quotes, and no commentary. If silence or non-speech noise, output NONE.\"}," +
+                            "{\"inline_data\":{\"mime_type\":\"audio/wav\",\"data\":\"" + b64 + "\"}}" +
+                            "]}],\"generationConfig\":{\"temperature\":0.0,\"maxOutputTokens\":96,\"thinkingConfig\":{\"thinkingBudget\":0}}}";
+
+                        string url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite:generateContent";
+                        var req = (HttpWebRequest)WebRequest.Create(url);
+                        req.Method = "POST";
+                        req.ContentType = "application/json; charset=utf-8";
+                        req.Headers["x-goog-api-key"] = apiKey;
+                        req.Proxy = null; // Bypass Windows WPAD auto-proxy 8s stall
+                        req.Timeout = 4500;
+                        req.ReadWriteTimeout = 4500;
+                        req.KeepAlive = true;
+
+                        // Force IPv4 binding so broken Windows IPv6 routes never stall TCP SYN for 5s
+                        req.ServicePoint.BindIPEndPointDelegate = (servicePoint, remoteEndPoint, retryCount) =>
+                        {
+                            if (remoteEndPoint != null && remoteEndPoint.AddressFamily == AddressFamily.InterNetwork)
+                                return new IPEndPoint(IPAddress.Any, 0);
+                            return null;
+                        };
+
+                        byte[] bodyBytes = Encoding.UTF8.GetBytes(body);
+                        req.ContentLength = bodyBytes.Length;
+                        using (Stream reqStream = req.GetRequestStream())
+                        {
+                            reqStream.Write(bodyBytes, 0, bodyBytes.Length);
+                        }
+
+                        string respJson;
+                        using (var resp = (HttpWebResponse)req.GetResponse())
+                        using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                        {
+                            respJson = sr.ReadToEnd();
+                        }
+
+                        Match m = TextPartRx.Match(respJson ?? "");
+                        if (!m.Success) return;
+                        string clean = UnescapeGeminiJsonText(m.Groups[1].Value);
+                        if (string.IsNullOrWhiteSpace(clean) || NoiseHallucinationRx.IsMatch(clean))
+                            return;
+
+                        // Yield if UIA or voice_chats JSON already delivered authoritative text after this utterance started
+                        long authTicks = (who == "you")
+                            ? Interlocked.Read(ref _lastAuthoritativeYouTicksUtc)
+                            : Interlocked.Read(ref _lastAuthoritativeAliceTicksUtc);
+                        if (authTicks > 0 && new DateTime(authTicks, DateTimeKind.Utc) >= utteranceStartUtc)
+                            return;
+
+                        if (!VoiceCardOpen && !LatestAliceCaptureActive && !LatestAliceRenderActive)
+                            return;
+
+                        lock (SttStateLock)
+                        {
+                            if (who == "alice" && _sttFallbackWho == "you" && !string.IsNullOrWhiteSpace(_sttFallbackText))
+                                _sttFallbackPrevUser = _sttFallbackText;
+                            _sttFallbackWho = who;
+                            _sttFallbackText = clean;
+                            _sttFallbackUtc = DateTime.UtcNow;
+                        }
+                        AudioWakeUiaEvent.Set();
+                    }
+                    catch { }
+                    finally
+                    {
+                        if (who == "you") Interlocked.Exchange(ref _sttMicInFlight, 0);
+                        else Interlocked.Exchange(ref _sttAliceInFlight, 0);
+                    }
+                });
+            }
+        }
+
         private static void RunWasapiAudioLoop()
         {
             IMMDeviceEnumerator devEnum = null;
             IMMDevice renderDev = null;
-            IMMDevice captureDev = null;
-            IAudioSessionManager2 sessionMgr2 = null;
+            IMMDevice captureSessionDev = null;
+            IMMDevice captureStreamDev = null;
+            IAudioSessionManager2 renderSessionMgr2 = null;
+            IAudioSessionManager2 captureSessionMgr2 = null;
             IAudioMeterInformation micMeter = null;
             var micBands = new SharedBandAnalyzer();
             var loopBands = new SharedBandAnalyzer();
             bool micCaptureOpen = false;
-            DateTime nextRenderCheckUtc = DateTime.UtcNow.AddSeconds(8);
+            bool prevCaptureActive = false;
+            bool prevRenderActive = false;
+            DateTime nextRenderCheckUtc = DateTime.UtcNow.AddSeconds(5);
+            DateTime nextCaptureCheckUtc = DateTime.UtcNow.AddSeconds(5);
+
+            // Rolling 16kHz mono PCM utterance buffers for zero-disk Tier-3 STT fallback (used ONLY if UIA & voice_chats have no text)
+            var micPcmBuf = new List<short>(32000);
+            var alicePcmBuf = new List<short>(32000);
+            var framePcmScratch = new List<short>(2048);
+            DateTime micSpeechStartUtc = DateTime.MinValue;
+            DateTime micLastVoiceUtc = DateTime.MinValue;
+            DateTime micLastDispatchUtc = DateTime.MinValue;
+            DateTime aliceSpeechStartUtc = DateTime.MinValue;
+            DateTime aliceLastVoiceUtc = DateTime.MinValue;
+            DateTime aliceLastDispatchUtc = DateTime.MinValue;
 
             try
             {
                 devEnum = (IMMDeviceEnumerator)(new MMDeviceEnumeratorComObject());
-                AcquireRenderSessionManager(devEnum, ref renderDev, ref sessionMgr2);
-                // CRITICAL: Do NOT open captureDev / micBands at startup!
-                // Dynamic On-Demand Mic Capture keeps Windows 11 Taskbar Mic Privacy LED completely OFF at idle.
+                AcquireEndpointSessionManager(devEnum, EDataFlow.eRender, ERole.eConsole, ref renderDev, ref renderSessionMgr2);
+                // Session manager metadata ONLY (zero IAudioClient capture stream opened -> Windows 11 Mic LED stays 100% OFF at idle!)
+                AcquireEndpointSessionManager(devEnum, EDataFlow.eCapture, ERole.eCommunications, ref captureSessionDev, ref captureSessionMgr2);
             }
             catch { }
 
             int quietTicks = 8; // Start quiet so we don't spin or open loopback until active
             while (!ShouldExit)
             {
+                bool aliceCaptureActive = false;
+                bool aliceRenderActive = false;
                 bool isVoiceOpen = VoiceCardOpen;
-                bool wantMicCapture = isVoiceOpen && !VoiceMicMuted;
                 float alicePk = 0f;
+                float dummyCapPk;
 
                 try
                 {
-                    // 1. Dynamic On-Demand Microphone Capture: open ONLY while VoiceCardOpen && !VoiceMicMuted
+                    DateTime nowUtc = DateTime.UtcNow;
+
+                    // 1. Check Antigravity's own CoreAudio capture & render session state (<0.15ms, 100% immune to UIA/DOM blindness)
+                    if (captureSessionMgr2 == null || !ReadAliceEndpointState(captureSessionMgr2, false, out aliceCaptureActive, out dummyCapPk))
+                    {
+                        if (nowUtc >= nextCaptureCheckUtc)
+                        {
+                            AcquireEndpointSessionManager(devEnum, EDataFlow.eCapture, ERole.eCommunications, ref captureSessionDev, ref captureSessionMgr2);
+                            if (captureSessionMgr2 != null)
+                                ReadAliceEndpointState(captureSessionMgr2, false, out aliceCaptureActive, out dummyCapPk);
+                            nextCaptureCheckUtc = nowUtc.AddSeconds(4);
+                        }
+                    }
+
+                    if (renderSessionMgr2 == null || !ReadAliceEndpointState(renderSessionMgr2, true, out aliceRenderActive, out alicePk))
+                    {
+                        if (nowUtc >= nextRenderCheckUtc)
+                        {
+                            loopBands.StopAndRelease();
+                            AcquireEndpointSessionManager(devEnum, EDataFlow.eRender, ERole.eConsole, ref renderDev, ref renderSessionMgr2);
+                            if (renderSessionMgr2 != null)
+                                ReadAliceEndpointState(renderSessionMgr2, true, out aliceRenderActive, out alicePk);
+                            nextRenderCheckUtc = nowUtc.AddSeconds(4);
+                        }
+                    }
+
+                    LatestAliceCaptureActive = aliceCaptureActive;
+                    LatestAliceRenderActive = aliceRenderActive || alicePk > 0.005f;
+
+                    if ((aliceCaptureActive && !prevCaptureActive) || (LatestAliceRenderActive && !prevRenderActive))
+                    {
+                        ResetWindowProbeRequested = true;
+                        AudioWakeUiaEvent.Set();
+                    }
+                    else if (!aliceCaptureActive && prevCaptureActive)
+                    {
+                        AudioWakeUiaEvent.Set();
+                    }
+                    prevCaptureActive = aliceCaptureActive;
+                    prevRenderActive = LatestAliceRenderActive;
+
+                    isVoiceOpen = VoiceCardOpen || aliceCaptureActive;
+                    // CRITICAL: Open Spacedive's own mic analyzer ONLY while UIA Voice Mode or Antigravity's capture session is active & unmuted!
+                    bool wantMicCapture = (UiaVoiceModeActive || aliceCaptureActive) && !VoiceMicMuted;
+
+                    // 2. Dynamic On-Demand Microphone Capture: keeps Windows 11 Taskbar Mic LED 100% OFF when idle
                     if (wantMicCapture && !micCaptureOpen)
                     {
                         if (devEnum != null)
                         {
-                            if (devEnum.GetDefaultAudioEndpoint(EDataFlow.eCapture, ERole.eCommunications, out captureDev) != 0 || captureDev == null)
-                                devEnum.GetDefaultAudioEndpoint(EDataFlow.eCapture, ERole.eConsole, out captureDev);
-                            if (captureDev != null)
+                            if (devEnum.GetDefaultAudioEndpoint(EDataFlow.eCapture, ERole.eCommunications, out captureStreamDev) != 0 || captureStreamDev == null)
+                                devEnum.GetDefaultAudioEndpoint(EDataFlow.eCapture, ERole.eConsole, out captureStreamDev);
+                            if (captureStreamDev != null)
                             {
                                 Guid iidMeter = typeof(IAudioMeterInformation).GUID;
                                 object mObj;
-                                if (captureDev.Activate(ref iidMeter, 0x17, IntPtr.Zero, out mObj) == 0 && mObj != null)
+                                if (captureStreamDev.Activate(ref iidMeter, 0x17, IntPtr.Zero, out mObj) == 0 && mObj != null)
                                 {
                                     micMeter = mObj as IAudioMeterInformation;
                                     if (micMeter == null)
                                         ComReleaseHelper.Release(ref mObj);
                                 }
-                                micBands.Init(captureDev, false);
+                                micBands.Init(captureStreamDev, false);
                                 micCaptureOpen = true;
                             }
                         }
@@ -819,47 +1121,98 @@ namespace Spacedive
                     {
                         micBands.StopAndRelease();
                         ComReleaseHelper.Release(ref micMeter);
-                        ComReleaseHelper.Release(ref captureDev);
+                        ComReleaseHelper.Release(ref captureStreamDev);
                         micCaptureOpen = false;
                         LatestMicPeak = 0f;
-                    }
-
-                    // 2. Read Alice per-process audio session peak (with proper RCW release + endpoint hot-swap recovery)
-                    if (sessionMgr2 == null || !ReadAliceSessionPeak(sessionMgr2, out alicePk))
-                    {
-                        if (DateTime.UtcNow >= nextRenderCheckUtc)
-                        {
-                            loopBands.StopAndRelease();
-                            AcquireRenderSessionManager(devEnum, ref renderDev, ref sessionMgr2);
-                            nextRenderCheckUtc = DateTime.UtcNow.AddSeconds(5);
-                        }
+                        micPcmBuf.Clear();
+                        micSpeechStartUtc = DateTime.MinValue;
                     }
 
                     // 3. Only run render loopback 3-band EQ analyzer while Voice Mode is open or Alice is audible
                     bool wantLoopBands = isVoiceOpen || alicePk > 0.004f || quietTicks < 8;
+                    framePcmScratch.Clear();
                     if (wantLoopBands)
                     {
                         if (!loopBands.IsActive && renderDev != null)
                             loopBands.Init(renderDev, true);
-                        if (loopBands.IsActive && !loopBands.DrainAndMeasure(null))
+                        if (loopBands.IsActive && !loopBands.DrainAndMeasure(isVoiceOpen ? framePcmScratch : null))
                         {
-                            AcquireRenderSessionManager(devEnum, ref renderDev, ref sessionMgr2);
+                            AcquireEndpointSessionManager(devEnum, EDataFlow.eRender, ERole.eConsole, ref renderDev, ref renderSessionMgr2);
                         }
                     }
                     else if (loopBands.IsActive)
                     {
                         loopBands.StopAndRelease();
+                        alicePcmBuf.Clear();
+                        aliceSpeechStartUtc = DateTime.MinValue;
+                    }
+
+                    // Collect Alice loopback PCM strictly when Antigravity's own per-process session meter is speaking
+                    if (isVoiceOpen && framePcmScratch.Count > 0)
+                    {
+                        if (alicePk > 0.009f)
+                        {
+                            if (aliceSpeechStartUtc == DateTime.MinValue)
+                            {
+                                aliceSpeechStartUtc = nowUtc;
+                                aliceLastDispatchUtc = nowUtc;
+                                alicePcmBuf.Clear();
+                            }
+                            aliceLastVoiceUtc = nowUtc;
+                            if (alicePcmBuf.Count + framePcmScratch.Count <= 96000)
+                                alicePcmBuf.AddRange(framePcmScratch);
+                        }
+                        else if (aliceSpeechStartUtc != DateTime.MinValue)
+                        {
+                            double quietSec = (nowUtc - aliceLastVoiceUtc).TotalSeconds;
+                            if (quietSec <= 0.38 && alicePcmBuf.Count + framePcmScratch.Count <= 96000)
+                                alicePcmBuf.AddRange(framePcmScratch);
+
+                            if (quietSec >= 0.36)
+                            {
+                                if (alicePcmBuf.Count >= 7200)
+                                {
+                                    long authAlice = Interlocked.Read(ref _lastAuthoritativeAliceTicksUtc);
+                                    if (authAlice == 0 || new DateTime(authAlice, DateTimeKind.Utc) < aliceSpeechStartUtc)
+                                    {
+                                        short[] snap = alicePcmBuf.ToArray();
+                                        GeminiAudioSttFallback.DispatchTranscribeAsync("alice", snap, snap.Length, aliceSpeechStartUtc);
+                                    }
+                                }
+                                alicePcmBuf.Clear();
+                                aliceSpeechStartUtc = DateTime.MinValue;
+                            }
+                        }
+
+                        if (aliceSpeechStartUtc != DateTime.MinValue &&
+                            alicePcmBuf.Count >= 24000 &&
+                            (nowUtc - aliceLastDispatchUtc).TotalSeconds >= 1.85)
+                        {
+                            long authAlice = Interlocked.Read(ref _lastAuthoritativeAliceTicksUtc);
+                            if (authAlice == 0 || new DateTime(authAlice, DateTimeKind.Utc) < aliceSpeechStartUtc)
+                            {
+                                aliceLastDispatchUtc = nowUtc;
+                                short[] snap = alicePcmBuf.ToArray();
+                                GeminiAudioSttFallback.DispatchTranscribeAsync("alice", snap, snap.Length, aliceSpeechStartUtc);
+                            }
+                        }
+                    }
+                    else if (!isVoiceOpen && alicePcmBuf.Count > 0)
+                    {
+                        alicePcmBuf.Clear();
+                        aliceSpeechStartUtc = DateTime.MinValue;
                     }
 
                     float micPk = 0f;
+                    framePcmScratch.Clear();
                     if (wantMicCapture && micCaptureOpen)
                     {
-                        if (!micBands.DrainAndMeasure(null))
+                        if (!micBands.DrainAndMeasure(framePcmScratch))
                         {
                             // Mic endpoint invalidated (headset hot-swap); release so next tick re-acquires cleanly
                             micBands.StopAndRelease();
                             ComReleaseHelper.Release(ref micMeter);
-                            ComReleaseHelper.Release(ref captureDev);
+                            ComReleaseHelper.Release(ref captureStreamDev);
                             micCaptureOpen = false;
                         }
                         else
@@ -877,6 +1230,57 @@ namespace Spacedive
                     float gatedMic = wantMicCapture ? micPk : 0f;
                     LatestMicPeak = gatedMic;
                     LatestAlicePeak = alicePk;
+
+                    // Collect User Mic PCM for Tier-3 STT fallback (yields automatically if UIA or voice_chats JSON streams text)
+                    if (wantMicCapture && framePcmScratch.Count > 0)
+                    {
+                        if (gatedMic > 0.018f && alicePk < 0.008f)
+                        {
+                            if (micSpeechStartUtc == DateTime.MinValue)
+                            {
+                                micSpeechStartUtc = nowUtc;
+                                micLastDispatchUtc = nowUtc;
+                                micPcmBuf.Clear();
+                            }
+                            micLastVoiceUtc = nowUtc;
+                            if (micPcmBuf.Count + framePcmScratch.Count <= 96000)
+                                micPcmBuf.AddRange(framePcmScratch);
+                        }
+                        else if (micSpeechStartUtc != DateTime.MinValue)
+                        {
+                            double quietSec = (nowUtc - micLastVoiceUtc).TotalSeconds;
+                            if (quietSec <= 0.36 && micPcmBuf.Count + framePcmScratch.Count <= 96000)
+                                micPcmBuf.AddRange(framePcmScratch);
+
+                            if (quietSec >= 0.34)
+                            {
+                                if (micPcmBuf.Count >= 6720)
+                                {
+                                    long authYou = Interlocked.Read(ref _lastAuthoritativeYouTicksUtc);
+                                    if (authYou == 0 || new DateTime(authYou, DateTimeKind.Utc) < micSpeechStartUtc)
+                                    {
+                                        short[] snap = micPcmBuf.ToArray();
+                                        GeminiAudioSttFallback.DispatchTranscribeAsync("you", snap, snap.Length, micSpeechStartUtc);
+                                    }
+                                }
+                                micPcmBuf.Clear();
+                                micSpeechStartUtc = DateTime.MinValue;
+                            }
+                        }
+
+                        if (micSpeechStartUtc != DateTime.MinValue &&
+                            micPcmBuf.Count >= 22400 &&
+                            (nowUtc - micLastDispatchUtc).TotalSeconds >= 1.65)
+                        {
+                            long authYou = Interlocked.Read(ref _lastAuthoritativeYouTicksUtc);
+                            if (authYou == 0 || new DateTime(authYou, DateTimeKind.Utc) < micSpeechStartUtc)
+                            {
+                                micLastDispatchUtc = nowUtc;
+                                short[] snap = micPcmBuf.ToArray();
+                                GeminiAudioSttFallback.DispatchTranscribeAsync("you", snap, snap.Length, micSpeechStartUtc);
+                            }
+                        }
+                    }
 
                     float b0 = 0f, b1 = 0f, b2 = 0f;
                     if (alicePk > 0.006f)
@@ -912,60 +1316,102 @@ namespace Spacedive
                 }
                 catch { }
 
-                // Throttle idle render session check to ~9.1 Hz (110ms) when VoiceCardOpen == false; 22ms when active
-                Thread.Sleep((isVoiceOpen || alicePk > 0.005f) ? 22 : 110);
+                // Throttle idle session check to ~5.5 Hz (180ms) when inactive; 22ms (45 Hz) when active
+                Thread.Sleep((isVoiceOpen || alicePk > 0.005f) ? 22 : 180);
             }
 
             micBands.Dispose();
             loopBands.Dispose();
             ComReleaseHelper.Release(ref micMeter);
-            ComReleaseHelper.Release(ref captureDev);
-            ComReleaseHelper.Release(ref sessionMgr2);
+            ComReleaseHelper.Release(ref captureStreamDev);
+            ComReleaseHelper.Release(ref captureSessionMgr2);
+            ComReleaseHelper.Release(ref captureSessionDev);
+            ComReleaseHelper.Release(ref renderSessionMgr2);
             ComReleaseHelper.Release(ref renderDev);
             ComReleaseHelper.Release(ref devEnum);
         }
 
-        private static AutomationElement FindBottomDockForWindow(AutomationElement agyWin, CacheRequest basicCache)
+        /// <summary>
+        /// Directly locates the live Voice Mode group inside an Antigravity window at ANY DOM depth
+        /// (immune to Anc[7]/Anc[8] wrapper changes, split panes, Swarm panes, and dynamic composer names).
+        /// </summary>
+        private static AutomationElement FindVoiceModeGroupInWindow(
+            AutomationElement agyWin,
+            CacheRequest basicCache,
+            bool allowCallbarButtonFallback)
         {
+            if (agyWin == null) return null;
             try
             {
-                Condition dockSearchCond = new OrCondition(
+                Condition directVoiceCond = new OrCondition(
                     new PropertyCondition(AutomationElement.NameProperty, "Voice mode"),
-                    new PropertyCondition(AutomationElement.NameProperty, "Message input")
+                    new PropertyCondition(AutomationElement.NameProperty, "Voice Mode")
                 );
 
-                AutomationElement anchor;
+                AutomationElement voiceEl;
                 using (basicCache.Activate())
                 {
-                    anchor = agyWin.FindFirst(TreeScope.Descendants, dockSearchCond);
+                    voiceEl = agyWin.FindFirst(TreeScope.Descendants, directVoiceCond);
                 }
-                if (anchor == null) return null;
+                if (voiceEl != null)
+                    return voiceEl;
+
+                if (!allowCallbarButtonFallback)
+                    return null;
+
+                // Fallback: locate via active callbar mic mute/unmute or voice hang-up buttons
+                Condition callbarBtnCond = new AndCondition(
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
+                    new OrCondition(
+                        new PropertyCondition(AutomationElement.NameProperty, "Mute mic"),
+                        new PropertyCondition(AutomationElement.NameProperty, "Unmute mic"),
+                        new PropertyCondition(AutomationElement.NameProperty, "Mute microphone"),
+                        new PropertyCondition(AutomationElement.NameProperty, "Unmute microphone"),
+                        new PropertyCondition(AutomationElement.NameProperty, "End voice mode"),
+                        new PropertyCondition(AutomationElement.NameProperty, "Leave voice mode")
+                    )
+                );
+
+                AutomationElement btnAnchor;
+                using (basicCache.Activate())
+                {
+                    btnAnchor = agyWin.FindFirst(TreeScope.Descendants, callbarBtnCond);
+                }
+                if (btnAnchor == null)
+                    return null;
 
                 TreeWalker rw = TreeWalker.RawViewWalker;
-                string anchorName = "";
-                try { anchorName = anchor.Cached.Name ?? ""; } catch { }
-                if (anchorName == "Voice mode")
+                AutomationElement cur = btnAnchor;
+                AutomationElement callbarParent = null;
+                for (int d = 0; d <= 6 && cur != null; d++)
                 {
-                    AutomationElement parentDock = rw.GetParent(anchor, basicCache);
-                    if (parentDock != null) return parentDock;
-                }
-
-                AutomationElement cur = anchor;
-                AutomationElement best = null;
-                for (int d = 0; d <= 8 && cur != null; d++)
-                {
+                    string nm = "";
                     string cls = "";
-                    try { cls = cur.Cached.ClassName ?? ""; }
+                    try
+                    {
+                        nm = cur.Cached.Name ?? "";
+                        cls = cur.Cached.ClassName ?? "";
+                    }
                     catch
                     {
-                        try { cls = cur.Current.ClassName ?? ""; } catch { }
+                        try
+                        {
+                            nm = cur.Current.Name ?? "";
+                            cls = cur.Current.ClassName ?? "";
+                        }
+                        catch { }
                     }
-                    if (cls.Contains("flex-col") && cls.Contains("isolate") && cls.Contains("h-full"))
+
+                    if (nm.IndexOf("Voice mode", StringComparison.OrdinalIgnoreCase) >= 0)
                         return cur;
-                    if (d == 8) best = cur;
+                    if (cls.IndexOf("callbar", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        AutomationElement p = rw.GetParent(cur, basicCache);
+                        if (p != null) callbarParent = p;
+                    }
                     cur = rw.GetParent(cur, basicCache);
                 }
-                return best;
+                return callbarParent;
             }
             catch
             {
@@ -1187,7 +1633,7 @@ namespace Spacedive
         }
 
         /// <summary>
-        /// Event-driven FileSystemWatcher over ~/.gemini/antigravity/voice_chats/*.json
+        /// Event-driven FileSystemWatcher + atomic-rename-safe checker over ~/.gemini/antigravity/voice_chats/*.json
         /// (completely eliminating the 545-directory brain/ NTFS scan storm; falls back softly if folder is absent).
         /// </summary>
         internal static class TranscriptFallback
@@ -1195,17 +1641,29 @@ namespace Spacedive
             private static readonly object WatcherLock = new object();
             private static FileSystemWatcher _vcWatcher = null;
             private static DateTime _nextDirProbeUtc = DateTime.MinValue;
+            private static DateTime _nextNewestPollUtc = DateTime.MinValue;
+            private static string _voiceChatsDir = null;
             private static string _latestVoiceChatPath = null;
             private static int _vcDirtyGen = 0;
             private static int _vcProcessedGen = -1;
+            private static string _lastReadPath = null;
+            private static DateTime _lastReadWriteUtc = DateTime.MinValue;
+            private static long _lastReadLength = -1;
 
+            private static bool _cachedHasOpenSession = false;
             private static string _cachedWho = "alice";
             private static string _cachedText = "";
             private static string _cachedPrevUser = "";
             private static DateTime _cachedSourceUtc = DateTime.MinValue;
 
-            private static readonly Regex VoiceChatLineRx = new Regex(
-                @"\{""role"":""(ROLE_USER|ROLE_VOICE)"",""text"":""((?:[^""\\]|\\.)*)""[^}]*\}",
+            private static readonly Regex JsonObjRx = new Regex(
+                @"\{[^{}]*\}",
+                RegexOptions.Compiled);
+            private static readonly Regex RoleFieldRx = new Regex(
+                @"""role""\s*:\s*""(ROLE_USER|ROLE_VOICE|ROLE_HANDOFF)""",
+                RegexOptions.Compiled);
+            private static readonly Regex TextFieldRx = new Regex(
+                @"""text""\s*:\s*""((?:[^""\\]|\\.)*)""",
                 RegexOptions.Compiled);
 
             private static string UnescapeJsonString(string s)
@@ -1219,6 +1677,15 @@ namespace Spacedive
                         .Trim();
             }
 
+            public static bool HasUnclosedVoiceSession(string json)
+            {
+                if (string.IsNullOrEmpty(json)) return false;
+                int lastStart = json.LastIndexOf("\"startedAt\"", StringComparison.Ordinal);
+                if (lastStart < 0) return false;
+                string tailChat = json.Substring(lastStart);
+                return tailChat.IndexOf("\"stoppedAt\"", StringComparison.Ordinal) < 0;
+            }
+
             public static bool ParseActiveVoiceChatJson(string json, out string who, out string text, out string prevUser)
             {
                 who = "";
@@ -1230,7 +1697,7 @@ namespace Spacedive
                 if (lastStart < 0) return false;
 
                 string tailChat = json.Substring(lastStart);
-                // If this chat entry already has "stoppedAt", the voice call has ended — never emit stale history!
+                // VOICE_CHAT_GUARD: If this chat entry already has "stoppedAt", the voice call has ended — never emit stale history!
                 if (tailChat.IndexOf("\"stoppedAt\"", StringComparison.Ordinal) >= 0)
                     return false;
 
@@ -1238,12 +1705,20 @@ namespace Spacedive
                 string latestVoice = "";
                 string latestWho = "";
 
-                MatchCollection matches = VoiceChatLineRx.Matches(tailChat);
-                for (int i = 0; i < matches.Count; i++)
+                MatchCollection objs = JsonObjRx.Matches(tailChat);
+                for (int i = 0; i < objs.Count; i++)
                 {
-                    string role = matches[i].Groups[1].Value;
-                    string val = UnescapeJsonString(matches[i].Groups[2].Value);
+                    string objStr = objs[i].Value;
+                    Match rMatch = RoleFieldRx.Match(objStr);
+                    if (!rMatch.Success) continue;
+                    string role = rMatch.Groups[1].Value;
+                    if (role != "ROLE_USER" && role != "ROLE_VOICE") continue;
+
+                    Match tMatch = TextFieldRx.Match(objStr);
+                    if (!tMatch.Success) continue;
+                    string val = UnescapeJsonString(tMatch.Groups[1].Value);
                     if (string.IsNullOrWhiteSpace(val)) continue;
+
                     if (role == "ROLE_USER")
                     {
                         latestUser = val;
@@ -1272,6 +1747,25 @@ namespace Spacedive
                     _latestVoiceChatPath = e.FullPath;
                 }
                 Interlocked.Increment(ref _vcDirtyGen);
+                AudioWakeUiaEvent.Set();
+            }
+
+            private static string FindNewestVoiceChatFile(string dir)
+            {
+                if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return null;
+                string bestPath = null;
+                DateTime bestTime = DateTime.MinValue;
+                string[] files = Directory.GetFiles(dir, "*.json");
+                for (int i = 0; i < files.Length; i++)
+                {
+                    DateTime wt = File.GetLastWriteTimeUtc(files[i]);
+                    if (wt > bestTime)
+                    {
+                        bestTime = wt;
+                        bestPath = files[i];
+                    }
+                }
+                return bestPath;
             }
 
             private static void EnsureVoiceChatsWatcher()
@@ -1292,31 +1786,22 @@ namespace Spacedive
                     lock (WatcherLock)
                     {
                         if (_vcWatcher != null) return;
+                        _voiceChatsDir = voiceChatsDir;
 
-                        // Seed once with newest existing .json file in voice_chats
-                        string bestPath = null;
-                        DateTime bestTime = DateTime.MinValue;
-                        string[] files = Directory.GetFiles(voiceChatsDir, "*.json");
-                        for (int i = 0; i < files.Length; i++)
-                        {
-                            DateTime wt = File.GetLastWriteTimeUtc(files[i]);
-                            if (wt > bestTime)
-                            {
-                                bestTime = wt;
-                                bestPath = files[i];
-                            }
-                        }
+                        string bestPath = FindNewestVoiceChatFile(voiceChatsDir);
                         if (bestPath != null)
                         {
                             _latestVoiceChatPath = bestPath;
                             Interlocked.Increment(ref _vcDirtyGen);
                         }
 
-                        var fsw = new FileSystemWatcher(voiceChatsDir, "*.json");
-                        fsw.NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size;
+                        // Watch all events in voice_chats so atomic .tmp -> .json MoveFileExW replacements never get filtered out
+                        var fsw = new FileSystemWatcher(voiceChatsDir);
+                        fsw.NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.CreationTime;
                         fsw.IncludeSubdirectories = false;
                         fsw.Created += OnVoiceChatFsEvent;
                         fsw.Changed += OnVoiceChatFsEvent;
+                        fsw.Deleted += OnVoiceChatFsEvent;
                         fsw.Renamed += (s, ev) => OnVoiceChatFsEvent(s, ev);
                         fsw.Error += (s, ev) =>
                         {
@@ -1341,7 +1826,7 @@ namespace Spacedive
                 int readBytes = (int)Math.Min(maxBytes, fileLen);
                 if (readBytes <= 0) return "";
                 byte[] buf = new byte[readBytes];
-                using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
                 {
                     if (fileLen > readBytes)
                         fs.Seek(fileLen - readBytes, SeekOrigin.Begin);
@@ -1356,8 +1841,77 @@ namespace Spacedive
                 return Encoding.UTF8.GetString(buf);
             }
 
-            public static bool TryGetLatestActive(out string who, out string text, out string prevUser, out DateTime writeUtc)
+            public static void ResetForSelfTest()
             {
+                _cachedHasOpenSession = false;
+                _cachedWho = "alice";
+                _cachedText = "";
+                _cachedPrevUser = "";
+                _cachedSourceUtc = DateTime.MinValue;
+            }
+
+            public static bool ApplyParsedTailToCache(string vcTail, DateTime fileWriteUtc)
+            {
+                string pWho, pText, pPrev;
+                if (ParseActiveVoiceChatJson(vcTail, out pWho, out pText, out pPrev))
+                {
+                    _cachedHasOpenSession = true;
+                    _cachedWho = pWho;
+                    _cachedText = pText;
+                    _cachedPrevUser = pPrev;
+                    _cachedSourceUtc = fileWriteUtc;
+                    _nextNewestPollUtc = DateTime.UtcNow.AddMilliseconds(120.0);
+                    return true;
+                }
+
+                if (HasUnclosedVoiceSession(vcTail))
+                {
+                    _cachedHasOpenSession = true;
+                    _cachedText = "";
+                    _cachedPrevUser = "";
+                    _cachedSourceUtc = fileWriteUtc;
+                    _nextNewestPollUtc = DateTime.UtcNow.AddMilliseconds(120.0);
+                    return false;
+                }
+
+                // Session ended ("stoppedAt" written) -> immediately clear cached text so stale transcripts never leak!
+                _cachedHasOpenSession = false;
+                _cachedText = "";
+                _cachedPrevUser = "";
+                _cachedSourceUtc = DateTime.MinValue;
+                return false;
+            }
+
+            public const double StaleUnclosedSessionMaxAgeSec = 8.0;
+
+            public static bool IsUnclosedSessionAlive(
+                bool hasUnclosedJson,
+                DateTime fileWriteUtc,
+                DateTime nowUtc,
+                bool foundVoiceMode,
+                bool aliceCaptureActive,
+                bool aliceRenderActive)
+            {
+                if (!hasUnclosedJson) return false;
+                if (foundVoiceMode || aliceCaptureActive || aliceRenderActive)
+                    return true;
+                if (fileWriteUtc == DateTime.MinValue)
+                    return false;
+                double ageSec = (nowUtc - fileWriteUtc).TotalSeconds;
+                return ageSec <= StaleUnclosedSessionMaxAgeSec;
+            }
+
+            public static bool TryGetLatestActive(
+                bool foundVoiceMode,
+                bool aliceCaptureActive,
+                bool aliceRenderActive,
+                out bool hasOpenSession,
+                out string who,
+                out string text,
+                out string prevUser,
+                out DateTime writeUtc)
+            {
+                hasOpenSession = _cachedHasOpenSession;
                 who = _cachedWho;
                 text = _cachedText;
                 prevUser = _cachedPrevUser;
@@ -1366,6 +1920,34 @@ namespace Spacedive
                 try
                 {
                     EnsureVoiceChatsWatcher();
+                    DateTime now = DateTime.UtcNow;
+                    bool liveSignal = foundVoiceMode || aliceCaptureActive || aliceRenderActive;
+                    bool cachedStillFresh = IsUnclosedSessionAlive(
+                        _cachedHasOpenSession,
+                        _cachedSourceUtc,
+                        now,
+                        foundVoiceMode,
+                        aliceCaptureActive,
+                        aliceRenderActive);
+
+                    // Backup atomic-rename poll (120ms ONLY during active audio/UIA OR fresh <=8.0s open voice_chat session; 0% NTFS polling on stale unclosed files since FSW catches writes!)
+                    if (_voiceChatsDir != null && (liveSignal || cachedStillFresh || _vcWatcher == null) && now >= _nextNewestPollUtc)
+                    {
+                        _nextNewestPollUtc = now.AddMilliseconds((liveSignal || cachedStillFresh) ? 120.0 : 2500.0);
+                        string newest = FindNewestVoiceChatFile(_voiceChatsDir);
+                        if (!string.IsNullOrEmpty(newest))
+                        {
+                            FileInfo nfi = new FileInfo(newest);
+                            if (nfi.Exists && (newest != _lastReadPath || nfi.LastWriteTimeUtc != _lastReadWriteUtc || nfi.Length != _lastReadLength))
+                            {
+                                lock (WatcherLock)
+                                {
+                                    _latestVoiceChatPath = newest;
+                                }
+                                Interlocked.Increment(ref _vcDirtyGen);
+                            }
+                        }
+                    }
 
                     int curGen = Volatile.Read(ref _vcDirtyGen);
                     if (curGen != _vcProcessedGen)
@@ -1375,7 +1957,6 @@ namespace Spacedive
                         {
                             targetPath = _latestVoiceChatPath;
                         }
-                        _vcProcessedGen = curGen;
 
                         if (!string.IsNullOrEmpty(targetPath) && File.Exists(targetPath))
                         {
@@ -1383,24 +1964,29 @@ namespace Spacedive
                             if (vfi.Length > 0)
                             {
                                 string vcTail = ReadTailUtf8(targetPath, vfi.Length, 65536);
-                                string pWho, pText, pPrev;
-                                if (ParseActiveVoiceChatJson(vcTail, out pWho, out pText, out pPrev))
-                                {
-                                    _cachedWho = pWho;
-                                    _cachedText = pText;
-                                    _cachedPrevUser = pPrev;
-                                    _cachedSourceUtc = vfi.LastWriteTimeUtc;
-                                }
+                                ApplyParsedTailToCache(vcTail, vfi.LastWriteTimeUtc);
+                                _lastReadPath = targetPath;
+                                _lastReadWriteUtc = vfi.LastWriteTimeUtc;
+                                _lastReadLength = vfi.Length;
+                                _vcProcessedGen = curGen; // Mark processed ONLY after read succeeded!
                             }
                         }
                     }
 
-                    DateTime now = DateTime.UtcNow;
+                    // Stale unclosed voice_chats/*.json expiry guard: if age > 8.0s with zero UIA callbar and zero CoreAudio session, treat as inactive!
+                    bool sessionAlive = IsUnclosedSessionAlive(
+                        _cachedHasOpenSession,
+                        _cachedSourceUtc,
+                        now,
+                        foundVoiceMode,
+                        aliceCaptureActive,
+                        aliceRenderActive);
+                    hasOpenSession = sessionAlive;
                     who = _cachedWho;
-                    text = _cachedText;
-                    prevUser = _cachedPrevUser;
+                    text = sessionAlive ? _cachedText : "";
+                    prevUser = sessionAlive ? _cachedPrevUser : "";
                     writeUtc = _cachedSourceUtc;
-                    return !string.IsNullOrWhiteSpace(text) && (now - _cachedSourceUtc).TotalSeconds <= 15.0;
+                    return sessionAlive && !string.IsNullOrWhiteSpace(text);
                 }
                 catch
                 {
@@ -1409,22 +1995,21 @@ namespace Spacedive
             }
         }
 
-        private sealed class AliceDockEntry
-        {
-            public IntPtr Hwnd;
-            public AutomationElement Dock;
-        }
+        private static readonly Regex CallTimerOrStatusRx = new Regex(
+            @"^(\d{1,2}:\d{2}(:\d{2})?|Listening\.{0,3}|Connecting\.{0,3}|Connected|Muted)$",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
         /// <summary>
         /// Walks the prefetched CacheRequest(TreeScope.Subtree) voiceGroup in-memory with ZERO cross-process UIA RPCs.
-        /// Preserves exact pre-order semantics of the Voice Mode callbar / transcript body token collector.
+        /// Supports BOTH post-End-button transcript spans and pre-callbar/outside-callbar transcript spans.
         /// </summary>
         private static void WalkCachedVoiceSubtree(
             AutomationElement node,
             ref bool passedEndButton,
             ref bool micMuted,
             ref string headerWho,
-            List<string> rawTokens,
+            List<string> postEndTokens,
+            List<string> outsideCallbarTokens,
             int buttonAncestorTtl,
             int callbarAncestorTtl,
             bool isRoot)
@@ -1452,30 +2037,53 @@ namespace Spacedive
                     return;
                 }
 
-                if (cls.Contains("callbar"))
-                    nextCallbarTtl = 3;
+                if (cls.IndexOf("callbar", StringComparison.OrdinalIgnoreCase) >= 0)
+                    nextCallbarTtl = 4;
 
                 if (isCtrl && ct == ControlType.Button)
                 {
-                    if (nm.IndexOf("Unmute mic", StringComparison.OrdinalIgnoreCase) >= 0)
+                    if (nm.IndexOf("Unmute mic", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        nm.IndexOf("Unmute microphone", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
                         micMuted = true;
-                    if (nm.IndexOf("End", StringComparison.OrdinalIgnoreCase) >= 0)
+                    }
+                    if (nm.IndexOf("End", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        nm.IndexOf("Hang up", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        nm.IndexOf("Disconnect", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        nm.IndexOf("Leave voice", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
                         passedEndButton = true;
+                    }
                     nextButtonTtl = 3;
                 }
                 else if (isCtrl && ct == ControlType.Text)
                 {
-                    if (!passedEndButton)
+                    string hTrim = nm.Trim();
+                    bool isSpeakerLabel = false;
+                    if (hTrim.Equals("You", StringComparison.OrdinalIgnoreCase))
                     {
-                        string hTrim = nm.Trim();
-                        if (hTrim.Equals("You", StringComparison.OrdinalIgnoreCase))
-                            headerWho = "you";
-                        else if (hTrim.Equals("Antigravity", StringComparison.OrdinalIgnoreCase))
-                            headerWho = "alice";
+                        headerWho = "you";
+                        isSpeakerLabel = true;
                     }
-                    else if (buttonAncestorTtl == 0 && callbarAncestorTtl == 0)
+                    else if (hTrim.Equals("Antigravity", StringComparison.OrdinalIgnoreCase) ||
+                             hTrim.Equals("Alice", StringComparison.OrdinalIgnoreCase) ||
+                             hTrim.Equals("Assistant", StringComparison.OrdinalIgnoreCase) ||
+                             hTrim.Equals("Gemini", StringComparison.OrdinalIgnoreCase))
                     {
-                        rawTokens.Add(nm);
+                        headerWho = "alice";
+                        isSpeakerLabel = true;
+                    }
+
+                    if (buttonAncestorTtl == 0 && callbarAncestorTtl == 0)
+                    {
+                        if (passedEndButton)
+                        {
+                            postEndTokens.Add(nm);
+                        }
+                        else if (!isSpeakerLabel && !CallTimerOrStatusRx.IsMatch(hTrim))
+                        {
+                            outsideCallbarTokens.Add(nm);
+                        }
                     }
                 }
             }
@@ -1492,7 +2100,8 @@ namespace Spacedive
                         ref passedEndButton,
                         ref micMuted,
                         ref headerWho,
-                        rawTokens,
+                        postEndTokens,
+                        outsideCallbarTokens,
                         nextButtonTtl,
                         nextCallbarTtl,
                         false);
@@ -1524,32 +2133,96 @@ namespace Spacedive
             return hwnds;
         }
 
+        private static readonly object DiscoveredVoiceLock = new object();
+        private static AutomationElement _pendingDiscoveredVoiceGroup = null;
+        private static IntPtr _pendingDiscoveredVoiceHwnd = IntPtr.Zero;
+        private static int _uiaDiscoveryInFlight = 0;
+
+        private static void StartAsyncVoiceGroupDiscovery(bool activeAudioOrFile, IntPtr activeVoiceHwnd, bool activeVoiceWasMaximized)
+        {
+            if (Interlocked.CompareExchange(ref _uiaDiscoveryInFlight, 1, 0) != 0)
+                return;
+
+            var probeThread = new Thread(() =>
+            {
+                try
+                {
+                    var probeCache = new CacheRequest();
+                    probeCache.Add(AutomationElement.NameProperty);
+                    probeCache.Add(AutomationElement.ClassNameProperty);
+                    probeCache.Add(AutomationElement.ControlTypeProperty);
+                    probeCache.TreeScope = TreeScope.Element;
+
+                    List<IntPtr> aliceHwnds = EnumAliceTopWindowsFast();
+                    for (int hIdx = 0; hIdx < aliceHwnds.Count; hIdx++)
+                    {
+                        if (ShouldExit) break;
+                        IntPtr wHwnd = aliceHwnds[hIdx];
+                        if (NativeWin32.IsIconic(wHwnd))
+                        {
+                            if ((activeVoiceHwnd == wHwnd || activeAudioOrFile) &&
+                                SmartBackgroundParker.TryParkMinimizedWindow(wHwnd, activeVoiceWasMaximized))
+                            {
+                                // Un-iconic in background park; proceed to locate live Voice Mode DOM
+                            }
+                            else
+                            {
+                                continue;
+                            }
+                        }
+
+                        try
+                        {
+                            AutomationElement wEl;
+                            using (probeCache.Activate())
+                            {
+                                wEl = AutomationElement.FromHandle(wHwnd);
+                            }
+                            if (wEl != null)
+                            {
+                                AutomationElement vg = FindVoiceModeGroupInWindow(wEl, probeCache, activeAudioOrFile);
+                                if (vg != null)
+                                {
+                                    lock (DiscoveredVoiceLock)
+                                    {
+                                        _pendingDiscoveredVoiceGroup = vg;
+                                        _pendingDiscoveredVoiceHwnd = wHwnd;
+                                    }
+                                    AudioWakeUiaEvent.Set();
+                                    break;
+                                }
+                            }
+                        }
+                        catch { }
+                    }
+                }
+                catch { }
+                finally
+                {
+                    Interlocked.Exchange(ref _uiaDiscoveryInFlight, 0);
+                }
+            });
+            probeThread.SetApartmentState(ApartmentState.MTA);
+            probeThread.IsBackground = true;
+            probeThread.Start();
+        }
         private static void RunUiaVoiceCardWatcher()
         {
-            var cachedDocks = new List<AliceDockEntry>();
+            AutomationElement cachedVoiceGroup = null;
+            IntPtr cachedVoiceGroupHwnd = IntPtr.Zero;
             string lastUiaBody = "";
             string lastUiaWho = "alice";
             DateTime lastUiaChangeUtc = DateTime.MinValue;
-            DateTime nextWindowProbeUtc = DateTime.MinValue;
+            DateTime nextIdleWindowProbeUtc = DateTime.UtcNow.AddSeconds(0.8);
+            bool didInitialIdleProbe = false;
             string lastSignature = "";
             string lastYouPartialEmitted = "";
             string rememberedUserTurn = "";
+            string rememberedActiveWho = "alice";
+            string rememberedActiveText = "";
             IntPtr activeVoiceHwnd = IntPtr.Zero;
             bool activeVoiceWasMaximized = false;
-            int missingVoiceTicks = 0;
-
-            // Reusable CacheRequests on this MTA thread eliminate ~700 cross-process UIA RPCs per tick
-            var basicNodeCache = new CacheRequest();
-            basicNodeCache.Add(AutomationElement.NameProperty);
-            basicNodeCache.Add(AutomationElement.ClassNameProperty);
-            basicNodeCache.Add(AutomationElement.ControlTypeProperty);
-            basicNodeCache.TreeScope = TreeScope.Element;
-
-            var dockChildrenCache = new CacheRequest();
-            dockChildrenCache.Add(AutomationElement.NameProperty);
-            dockChildrenCache.Add(AutomationElement.ClassNameProperty);
-            dockChildrenCache.Add(AutomationElement.ControlTypeProperty);
-            dockChildrenCache.TreeScope = TreeScope.Element | TreeScope.Children;
+            int missingUiaTicks = 0;
 
             var voiceSubtreeCache = new CacheRequest();
             voiceSubtreeCache.Add(AutomationElement.NameProperty);
@@ -1563,167 +2236,180 @@ namespace Spacedive
             {
                 try
                 {
+                    DateTime now = DateTime.UtcNow;
+                    bool coreAudioCaptureActive = LatestAliceCaptureActive;
+                    bool coreAudioRenderActive = LatestAliceRenderActive;
+                    bool coreAudioAnyActive = coreAudioCaptureActive || coreAudioRenderActive;
+
+                    // 1. Always check un-gated TranscriptFallback (~/.gemini/antigravity/voice_chats/*.json) FIRST (<0.1ms)
+                    bool fileSessionOpen;
+                    string fbWho, fbText, fbPrevUser;
+                    DateTime fbWriteUtc;
+                    bool hasFileTranscript = TranscriptFallback.TryGetLatestActive(
+                        UiaVoiceModeActive,
+                        coreAudioCaptureActive,
+                        coreAudioRenderActive,
+                        out fileSessionOpen,
+                        out fbWho,
+                        out fbText,
+                        out fbPrevUser,
+                        out fbWriteUtc);
+
+                    // Instant emission path when voice_chats/*.json already has an active transcript before UIA even probes!
+                    if (hasFileTranscript && cachedVoiceGroup == null)
+                    {
+                        if (fbWho == "you")
+                            Interlocked.Exchange(ref _lastAuthoritativeYouTicksUtc, now.Ticks);
+                        else
+                            Interlocked.Exchange(ref _lastAuthoritativeAliceTicksUtc, now.Ticks);
+
+                        if (!string.IsNullOrWhiteSpace(fbPrevUser))
+                            rememberedUserTurn = fbPrevUser;
+                        else if (fbWho == "you" && !string.IsNullOrWhiteSpace(fbText))
+                            rememberedUserTurn = fbText;
+
+                        rememberedActiveWho = fbWho;
+                        rememberedActiveText = fbText;
+                        VoiceCardOpen = true;
+
+                        if (fbWho == "you" && fbText != lastYouPartialEmitted)
+                        {
+                            lastYouPartialEmitted = fbText;
+                            EmitJson(string.Format("{{\"ev\":\"you_partial\",\"text\":\"{0}\"}}", EscapeJson(fbText)));
+                        }
+                        string fastPrev = (fbWho == "alice") ? rememberedUserTurn : "";
+                        string fastSig = "1|" + fbWho + "|" + fbText + "|" + fastPrev;
+                        if (fastSig != lastSignature)
+                        {
+                            lastSignature = fastSig;
+                            EmitJson(string.Format(
+                                "{{\"ev\":\"voice_chat\",\"active\":true,\"who\":\"{0}\",\"text\":\"{1}\",\"prevUser\":\"{2}\"}}",
+                                EscapeJson(fbWho),
+                                EscapeJson(fbText),
+                                EscapeJson(fastPrev)
+                            ));
+                        }
+                    }
+
+                    // 2. If user minimized Antigravity during an active Voice Mode call, park transparently so UIA stays 60fps
                     if (activeVoiceHwnd != IntPtr.Zero && NativeWin32.IsWindow(activeVoiceHwnd) && NativeWin32.IsIconic(activeVoiceHwnd))
                     {
                         if (SmartBackgroundParker.TryParkMinimizedWindow(activeVoiceHwnd, activeVoiceWasMaximized))
                         {
-                            cachedDocks.Clear();
-                            nextWindowProbeUtc = DateTime.MinValue;
+                            cachedVoiceGroup = null;
+                            cachedVoiceGroupHwnd = IntPtr.Zero;
+                            nextIdleWindowProbeUtc = DateTime.MinValue;
                         }
                     }
 
-                    // Prune closed HWNDs from cachedDocks without throwing away valid live docks!
-                    for (int i = cachedDocks.Count - 1; i >= 0; i--)
+                    if (cachedVoiceGroupHwnd != IntPtr.Zero && !NativeWin32.IsWindow(cachedVoiceGroupHwnd))
                     {
-                        if (cachedDocks[i].Hwnd == IntPtr.Zero || !NativeWin32.IsWindow(cachedDocks[i].Hwnd))
-                            cachedDocks.RemoveAt(i);
+                        cachedVoiceGroup = null;
+                        cachedVoiceGroupHwnd = IntPtr.Zero;
                     }
 
-                    DateTime now = DateTime.UtcNow;
-                    if (cachedDocks.Count == 0 || now >= nextWindowProbeUtc)
+                    // Pick up any newly discovered Voice Mode UIA group from the non-blocking MTA discovery worker
+                    if (cachedVoiceGroup == null)
                     {
-                        List<IntPtr> aliceHwnds = EnumAliceTopWindowsFast();
-                        for (int hIdx = 0; hIdx < aliceHwnds.Count; hIdx++)
+                        lock (DiscoveredVoiceLock)
                         {
-                            IntPtr wHwnd = aliceHwnds[hIdx];
-                            bool alreadyCached = false;
-                            for (int cIdx = 0; cIdx < cachedDocks.Count; cIdx++)
+                            if (_pendingDiscoveredVoiceGroup != null)
                             {
-                                if (cachedDocks[cIdx].Hwnd == wHwnd)
-                                {
-                                    alreadyCached = true;
-                                    break;
-                                }
+                                cachedVoiceGroup = _pendingDiscoveredVoiceGroup;
+                                cachedVoiceGroupHwnd = _pendingDiscoveredVoiceHwnd;
+                                _pendingDiscoveredVoiceGroup = null;
+                                _pendingDiscoveredVoiceHwnd = IntPtr.Zero;
                             }
-                            if (alreadyCached) continue;
+                        }
+                    }
 
-                            if (NativeWin32.IsIconic(wHwnd))
+                    // 3. Non-blocking async Voice Mode UIA discovery (never blocks the 70ms transcript/emitter loop!)
+                    if (ResetWindowProbeRequested)
+                    {
+                        ResetWindowProbeRequested = false;
+                        nextIdleWindowProbeUtc = DateTime.MinValue;
+                    }
+
+                    bool wantUiaWindowProbe =
+                        cachedVoiceGroup == null &&
+                        now >= nextIdleWindowProbeUtc &&
+                        (coreAudioAnyActive || fileSessionOpen || VoiceCardOpen || !didInitialIdleProbe);
+
+                    if (wantUiaWindowProbe)
+                    {
+                        didInitialIdleProbe = true;
+                        nextIdleWindowProbeUtc = now.AddSeconds((coreAudioAnyActive || fileSessionOpen) ? 1.5 : 8.0);
+                        StartAsyncVoiceGroupDiscovery(
+                            coreAudioCaptureActive || fileSessionOpen,
+                            activeVoiceHwnd,
+                            activeVoiceWasMaximized);
+                    }
+
+                    // 4. Prefetch the live Voice Mode UIA subtree in a single bulk cross-process call
+                    bool foundUiaVoiceMode = false;
+                    bool micMuted = false;
+                    string uiaWho = "alice";
+                    string uiaBodyText = "";
+                    IntPtr matchedVoiceHwnd = IntPtr.Zero;
+
+                    if (cachedVoiceGroup != null)
+                    {
+                        if (cachedVoiceGroupHwnd != IntPtr.Zero && NativeWin32.IsIconic(cachedVoiceGroupHwnd))
+                        {
+                            if (SmartBackgroundParker.TryParkMinimizedWindow(cachedVoiceGroupHwnd, activeVoiceWasMaximized))
                             {
-                                if (activeVoiceHwnd == wHwnd && SmartBackgroundParker.TryParkMinimizedWindow(wHwnd, activeVoiceWasMaximized))
+                                cachedVoiceGroup = null;
+                                cachedVoiceGroupHwnd = IntPtr.Zero;
+                            }
+                        }
+                        else
+                        {
+                            try
+                            {
+                                AutomationElement cachedVoiceRoot = cachedVoiceGroup.GetUpdatedCache(voiceSubtreeCache);
+                                AutomationElementCollection rootKids = null;
+                                try { rootKids = cachedVoiceRoot.CachedChildren; } catch { rootKids = null; }
+
+                                // In Chromium AXPlatformNodeWin, an unmounted React tab/voice card returns 0 children without throwing!
+                                if (rootKids != null && rootKids.Count > 0)
                                 {
-                                    // Un-iconic in background park; proceed to cache dock
+                                    foundUiaVoiceMode = true;
+                                    matchedVoiceHwnd = cachedVoiceGroupHwnd;
+                                    bool passedEndButton = false;
+                                    var postEndTokens = new List<string>(64);
+                                    var outsideCallbarTokens = new List<string>(64);
+                                    WalkCachedVoiceSubtree(
+                                        cachedVoiceRoot,
+                                        ref passedEndButton,
+                                        ref micMuted,
+                                        ref uiaWho,
+                                        postEndTokens,
+                                        outsideCallbarTokens,
+                                        0,
+                                        0,
+                                        true);
+                                    List<string> chosenTokens = postEndTokens.Count > 0 ? postEndTokens : outsideCallbarTokens;
+                                    uiaBodyText = VoiceTextAssembler.AssembleParagraphTokens(chosenTokens);
                                 }
                                 else
                                 {
-                                    continue;
+                                    cachedVoiceGroup = null;
+                                    cachedVoiceGroupHwnd = IntPtr.Zero;
+                                    nextIdleWindowProbeUtc = DateTime.MinValue;
                                 }
-                            }
-
-                            try
-                            {
-                                AutomationElement wEl;
-                                using (basicNodeCache.Activate())
-                                {
-                                    wEl = AutomationElement.FromHandle(wHwnd);
-                                }
-                                if (wEl != null)
-                                {
-                                    AutomationElement dock = FindBottomDockForWindow(wEl, basicNodeCache);
-                                    if (dock != null)
-                                    {
-                                        cachedDocks.Add(new AliceDockEntry { Hwnd = wHwnd, Dock = dock });
-                                    }
-                                }
-                            }
-                            catch { }
-                        }
-                        nextWindowProbeUtc = now.AddSeconds(VoiceCardOpen ? 2.5 : 4.5);
-                    }
-
-                    bool foundVoiceMode = false;
-                    bool micMuted = false;
-                    string headerWho = "alice";
-                    string bodyFullText = "";
-                    IntPtr matchedVoiceHwnd = IntPtr.Zero;
-
-                    for (int dIdx = cachedDocks.Count - 1; dIdx >= 0; dIdx--)
-                    {
-                        AliceDockEntry entry = cachedDocks[dIdx];
-                        if (entry.Hwnd != IntPtr.Zero && NativeWin32.IsIconic(entry.Hwnd))
-                        {
-                            if (activeVoiceHwnd == entry.Hwnd && SmartBackgroundParker.TryParkMinimizedWindow(entry.Hwnd, activeVoiceWasMaximized))
-                            {
-                                cachedDocks.Clear();
-                                nextWindowProbeUtc = DateTime.MinValue;
-                                break;
-                            }
-                            continue;
-                        }
-
-                        AutomationElement updatedDock;
-                        AutomationElementCollection topKids;
-                        try
-                        {
-                            // Single bulk cross-process prefetch of dock + immediate children
-                            updatedDock = entry.Dock.GetUpdatedCache(dockChildrenCache);
-                            topKids = updatedDock.CachedChildren;
-                        }
-                        catch
-                        {
-                            cachedDocks.RemoveAt(dIdx);
-                            nextWindowProbeUtc = DateTime.MinValue;
-                            continue;
-                        }
-                        if (topKids == null) continue;
-
-                        AutomationElement voiceGroup = null;
-                        int topCount = topKids.Count;
-                        for (int tc = 0; tc < topCount; tc++)
-                        {
-                            AutomationElement child = topKids[tc];
-                            string cCls = "";
-                            string cNm = "";
-                            try
-                            {
-                                cCls = child.Cached.ClassName ?? "";
-                                cNm = child.Cached.Name ?? "";
-                            }
-                            catch { continue; }
-
-                            if (cCls.Contains("scrollbar-hide") || cCls.Contains("md-table-bleed"))
-                                continue;
-
-                            if (cNm == "Voice mode")
-                            {
-                                voiceGroup = child;
-                                break;
-                            }
-                            if (cCls.Contains("surface-composer") || cNm == "Message input")
-                                break;
-                        }
-
-                        if (voiceGroup != null)
-                        {
-                            foundVoiceMode = true;
-                            matchedVoiceHwnd = entry.Hwnd;
-                            try
-                            {
-                                // Single bulk cross-process UIA subtree prefetch!
-                                AutomationElement cachedVoiceRoot = voiceGroup.GetUpdatedCache(voiceSubtreeCache);
-                                bool passedEndButton = false;
-                                var rawTokens = new List<string>(64);
-                                WalkCachedVoiceSubtree(
-                                    cachedVoiceRoot,
-                                    ref passedEndButton,
-                                    ref micMuted,
-                                    ref headerWho,
-                                    rawTokens,
-                                    0,
-                                    0,
-                                    true);
-                                bodyFullText = VoiceTextAssembler.AssembleParagraphTokens(rawTokens);
                             }
                             catch
                             {
-                                cachedDocks.RemoveAt(dIdx);
+                                cachedVoiceGroup = null;
+                                cachedVoiceGroupHwnd = IntPtr.Zero;
+                                nextIdleWindowProbeUtc = DateTime.MinValue;
                             }
-                            break;
                         }
                     }
 
-                    if (foundVoiceMode)
+                    if (foundUiaVoiceMode)
                     {
-                        missingVoiceTicks = 0;
+                        missingUiaTicks = 0;
                         if (matchedVoiceHwnd != IntPtr.Zero)
                         {
                             activeVoiceHwnd = matchedVoiceHwnd;
@@ -1738,25 +2424,36 @@ namespace Spacedive
                             }
                         }
 
-                        if (bodyFullText != lastUiaBody || headerWho != lastUiaWho)
+                        if (!string.IsNullOrWhiteSpace(uiaBodyText) && (uiaBodyText != lastUiaBody || uiaWho != lastUiaWho))
                         {
-                            lastUiaBody = bodyFullText;
-                            lastUiaWho = headerWho;
-                            lastUiaChangeUtc = DateTime.UtcNow;
+                            lastUiaBody = uiaBodyText;
+                            lastUiaWho = uiaWho;
+                            lastUiaChangeUtc = now;
+                            if (uiaWho == "you")
+                                Interlocked.Exchange(ref _lastAuthoritativeYouTicksUtc, now.Ticks);
+                            else
+                                Interlocked.Exchange(ref _lastAuthoritativeAliceTicksUtc, now.Ticks);
                         }
                     }
                     else
                     {
                         if (activeVoiceHwnd != IntPtr.Zero && NativeWin32.IsWindow(activeVoiceHwnd) && NativeWin32.IsIconic(activeVoiceHwnd))
                         {
-                            foundVoiceMode = true;
-                            headerWho = lastUiaWho;
-                            bodyFullText = lastUiaBody;
+                            foundUiaVoiceMode = true;
+                            uiaWho = lastUiaWho;
+                            uiaBodyText = lastUiaBody;
                         }
                         else
                         {
-                            missingVoiceTicks++;
-                            if (missingVoiceTicks >= 3)
+                            missingUiaTicks++;
+                            bool fileFreshWithoutUia = TranscriptFallback.IsUnclosedSessionAlive(
+                                fileSessionOpen,
+                                fbWriteUtc,
+                                now,
+                                false,
+                                coreAudioCaptureActive,
+                                coreAudioRenderActive);
+                            if (missingUiaTicks >= 3 && !coreAudioCaptureActive && !fileFreshWithoutUia)
                             {
                                 if (SmartBackgroundParker.IsParked)
                                 {
@@ -1764,50 +2461,140 @@ namespace Spacedive
                                 }
                                 activeVoiceHwnd = IntPtr.Zero;
                             }
-                            else if (activeVoiceHwnd != IntPtr.Zero)
+                            else if (activeVoiceHwnd != IntPtr.Zero && missingUiaTicks < 3)
                             {
-                                foundVoiceMode = true;
-                                headerWho = lastUiaWho;
-                                bodyFullText = lastUiaBody;
+                                foundUiaVoiceMode = true;
+                                uiaWho = lastUiaWho;
+                                uiaBodyText = lastUiaBody;
                             }
                         }
                     }
 
-                    if (foundVoiceMode)
+                    // Re-validate TranscriptFallback with the current tick's foundUiaVoiceMode so stale (>8.0s) unclosed .json files never latch VoiceCardOpen!
+                    fileSessionOpen = TranscriptFallback.IsUnclosedSessionAlive(
+                        fileSessionOpen,
+                        fbWriteUtc,
+                        now,
+                        foundUiaVoiceMode,
+                        coreAudioCaptureActive,
+                        coreAudioRenderActive);
+                    if (!fileSessionOpen)
                     {
-                        string fbWho, fbText, fbPrevUser;
-                        DateTime fbWriteUtc;
-                        if (TranscriptFallback.TryGetLatestActive(out fbWho, out fbText, out fbPrevUser, out fbWriteUtc) &&
-                            fbWriteUtc > lastUiaChangeUtc.AddSeconds(0.6))
+                        hasFileTranscript = false;
+                        fbText = "";
+                        fbPrevUser = "";
+                    }
+
+                    // 5. Fuse all 3 ground-truth signals: UIA Voice Mode OR CoreAudio Active Capture Session OR Fresh/Audio-Backed Open voice_chats Session
+                    bool overallVoiceActive =
+                        foundUiaVoiceMode ||
+                        coreAudioCaptureActive ||
+                        fileSessionOpen;
+
+                    UiaVoiceModeActive = foundUiaVoiceMode;
+                    VoiceMicMuted = micMuted;
+
+                    string finalWho = "alice";
+                    string finalText = "";
+
+                    if (overallVoiceActive)
+                    {
+                        if (hasFileTranscript)
                         {
-                            headerWho = fbWho;
-                            bodyFullText = fbText;
+                            if (fbWho == "you")
+                                Interlocked.Exchange(ref _lastAuthoritativeYouTicksUtc, now.Ticks);
+                            else
+                                Interlocked.Exchange(ref _lastAuthoritativeAliceTicksUtc, now.Ticks);
+                        }
+
+                        // Priority 1: Non-empty live UIA streaming tokens (unless voice_chats JSON has a newer turn)
+                        bool useFileOverUia =
+                            hasFileTranscript &&
+                            (string.IsNullOrWhiteSpace(uiaBodyText) || fbWriteUtc > lastUiaChangeUtc.AddSeconds(0.55));
+
+                        if (useFileOverUia)
+                        {
+                            finalWho = fbWho;
+                            finalText = fbText;
                             if (!string.IsNullOrWhiteSpace(fbPrevUser))
                                 rememberedUserTurn = fbPrevUser;
+                            else if (fbWho == "you" && !string.IsNullOrWhiteSpace(fbText))
+                                rememberedUserTurn = fbText;
                         }
-                        else if (headerWho == "you" && !string.IsNullOrWhiteSpace(bodyFullText))
+                        else if (!string.IsNullOrWhiteSpace(uiaBodyText))
                         {
-                            rememberedUserTurn = bodyFullText;
+                            finalWho = uiaWho;
+                            finalText = uiaBodyText;
+                            if (uiaWho == "you")
+                                rememberedUserTurn = uiaBodyText;
+                        }
+                        else
+                        {
+                            // Priority 3: Tier-3 Native WASAPI -> Gemini Audio STT fallback when UIA & JSON have no text yet
+                            string sttWho = "";
+                            string sttText = "";
+                            string sttPrev = "";
+                            DateTime sttUtc = DateTime.MinValue;
+                            lock (SttStateLock)
+                            {
+                                sttWho = _sttFallbackWho;
+                                sttText = _sttFallbackText;
+                                sttPrev = _sttFallbackPrevUser;
+                                sttUtc = _sttFallbackUtc;
+                            }
+
+                            if (!string.IsNullOrWhiteSpace(sttText) && (now - sttUtc).TotalSeconds <= 22.0)
+                            {
+                                finalWho = sttWho;
+                                finalText = sttText;
+                                if (sttWho == "you")
+                                    rememberedUserTurn = sttText;
+                                else if (!string.IsNullOrWhiteSpace(sttPrev) && string.IsNullOrWhiteSpace(rememberedUserTurn))
+                                    rememberedUserTurn = sttPrev;
+                            }
+                            else if (!string.IsNullOrWhiteSpace(rememberedActiveText))
+                            {
+                                // Keep last active turn visible across brief inter-turn / ROLE_HANDOFF pauses
+                                finalWho = rememberedActiveWho;
+                                finalText = rememberedActiveText;
+                            }
+                        }
+
+                        if (!string.IsNullOrWhiteSpace(finalText))
+                        {
+                            rememberedActiveWho = finalWho;
+                            rememberedActiveText = finalText;
                         }
                     }
                     else
                     {
+                        if (SmartBackgroundParker.IsParked)
+                        {
+                            SmartBackgroundParker.Unpark(false, true);
+                        }
                         rememberedUserTurn = "";
+                        rememberedActiveText = "";
                         lastUiaBody = "";
+                        lock (SttStateLock)
+                        {
+                            _sttFallbackWho = "";
+                            _sttFallbackText = "";
+                            _sttFallbackPrevUser = "";
+                            _sttFallbackUtc = DateTime.MinValue;
+                        }
                     }
 
-                    VoiceCardOpen = foundVoiceMode;
-                    VoiceMicMuted = micMuted;
+                    VoiceCardOpen = overallVoiceActive;
 
                     // Emit streaming partial user transcript immediately so Spacedive pre-warms UIA before speech ends!
-                    if (foundVoiceMode && headerWho == "you" && !string.IsNullOrWhiteSpace(bodyFullText))
+                    if (overallVoiceActive && finalWho == "you" && !string.IsNullOrWhiteSpace(finalText))
                     {
-                        if (bodyFullText != lastYouPartialEmitted)
+                        if (finalText != lastYouPartialEmitted)
                         {
-                            lastYouPartialEmitted = bodyFullText;
+                            lastYouPartialEmitted = finalText;
                             EmitJson(string.Format(
                                 "{{\"ev\":\"you_partial\",\"text\":\"{0}\"}}",
-                                EscapeJson(bodyFullText)
+                                EscapeJson(finalText)
                             ));
                         }
                     }
@@ -1816,23 +2603,23 @@ namespace Spacedive
                         lastYouPartialEmitted = "";
                     }
 
-                    string prevUserToEmit = (foundVoiceMode && headerWho == "alice") ? rememberedUserTurn : "";
-                    string sig = (foundVoiceMode ? "1|" : "0|") + headerWho + "|" + bodyFullText + "|" + prevUserToEmit;
+                    string prevUserToEmit = (overallVoiceActive && finalWho == "alice") ? rememberedUserTurn : "";
+                    string sig = (overallVoiceActive ? "1|" : "0|") + finalWho + "|" + finalText + "|" + prevUserToEmit;
                     if (sig != lastSignature)
                     {
                         lastSignature = sig;
                         EmitJson(string.Format(
                             "{{\"ev\":\"voice_chat\",\"active\":{0},\"who\":\"{1}\",\"text\":\"{2}\",\"prevUser\":\"{3}\"}}",
-                            foundVoiceMode ? "true" : "false",
-                            EscapeJson(headerWho),
-                            EscapeJson(bodyFullText),
+                            overallVoiceActive ? "true" : "false",
+                            EscapeJson(finalWho),
+                            EscapeJson(finalText),
                             EscapeJson(prevUserToEmit)
                         ));
                     }
                 }
                 catch { }
 
-                Thread.Sleep(VoiceCardOpen ? 75 : 420);
+                AudioWakeUiaEvent.WaitOne(VoiceCardOpen ? 70 : 380);
             }
         }
 
@@ -1854,16 +2641,27 @@ namespace Spacedive
             if (args != null && args.Length > 0 && args[0] == "--selftest")
             {
                 bool wasapiOk = false;
+                bool captureSessionEnumOk = false;
                 IMMDeviceEnumerator de = null;
                 IMMDevice dev = null;
+                IMMDevice capDev = null;
+                IAudioSessionManager2 capMgr = null;
                 try
                 {
                     de = (IMMDeviceEnumerator)(new MMDeviceEnumeratorComObject());
                     wasapiOk = de.GetDefaultAudioEndpoint(EDataFlow.eRender, ERole.eConsole, out dev) == 0 && dev != null;
+                    if (AcquireEndpointSessionManager(de, EDataFlow.eCapture, ERole.eCommunications, ref capDev, ref capMgr))
+                    {
+                        bool activeCap;
+                        float dummyPk;
+                        captureSessionEnumOk = ReadAliceEndpointState(capMgr, false, out activeCap, out dummyPk);
+                    }
                 }
                 catch { }
                 finally
                 {
+                    ComReleaseHelper.Release(ref capMgr);
+                    ComReleaseHelper.Release(ref capDev);
                     ComReleaseHelper.Release(ref dev);
                     ComReleaseHelper.Release(ref de);
                 }
@@ -1893,33 +2691,65 @@ namespace Spacedive
 
                 string vcWho, vcText, vcPrev;
                 bool activeVcOk = TranscriptFallback.ParseActiveVoiceChatJson(
-                    "{\"chats\":[{\"startedAt\":\"2026-12-17T03:00:00Z\",\"lines\":[{\"role\":\"ROLE_USER\",\"text\":\"Tes minimize\"},{\"role\":\"ROLE_VOICE\",\"text\":\"Transkrip tetap jalan.\"}]}]}",
+                    "{\"chats\":[{\"startedAt\":\"2026-12-17T03:00:00Z\",\"lines\":[{\"time\":\"2026-12-17T03:00:01Z\",\"text\":\"Tes minimize\",\"role\":\"ROLE_USER\"},{\"spokenChars\":22,\"role\":\"ROLE_VOICE\",\"text\":\"Transkrip tetap jalan.\"}]}]}",
                     out vcWho, out vcText, out vcPrev) && vcWho == "alice" && vcText == "Transkrip tetap jalan." && vcPrev == "Tes minimize";
                 string endedWho, endedText, endedPrev;
                 bool endedVcRejected = !TranscriptFallback.ParseActiveVoiceChatJson(
                     "{\"chats\":[{\"startedAt\":\"2026-12-17T03:00:00Z\",\"stoppedAt\":\"2026-12-17T03:05:00Z\",\"lines\":[{\"role\":\"ROLE_VOICE\",\"text\":\"Lama\"}]}]}",
                     out endedWho, out endedText, out endedPrev);
 
+                // Verify cache-clear on stoppedAt AND 8.0s stale unclosed session expiry guard when UIA + CoreAudio are inactive
+                DateTime testNowUtc = DateTime.UtcNow;
+                TranscriptFallback.ResetForSelfTest();
+                bool seededOk = TranscriptFallback.ApplyParsedTailToCache(
+                    "{\"chats\":[{\"startedAt\":\"2026-12-17T03:00:00Z\",\"lines\":[{\"role\":\"ROLE_VOICE\",\"text\":\"Aktif\"}]}]}",
+                    testNowUtc);
+                bool freshUnclosedOk = TranscriptFallback.IsUnclosedSessionAlive(
+                    true, testNowUtc.AddSeconds(-3.5), testNowUtc, false, false, false);
+                bool staleUnclosedExpiredOk = !TranscriptFallback.IsUnclosedSessionAlive(
+                    true, testNowUtc.AddSeconds(-8.5), testNowUtc, false, false, false);
+                bool liveBackedUnclosedKeptOk =
+                    TranscriptFallback.IsUnclosedSessionAlive(true, testNowUtc.AddSeconds(-45.0), testNowUtc, true, false, false) &&
+                    TranscriptFallback.IsUnclosedSessionAlive(true, testNowUtc.AddSeconds(-45.0), testNowUtc, false, true, false) &&
+                    TranscriptFallback.IsUnclosedSessionAlive(true, testNowUtc.AddSeconds(-45.0), testNowUtc, false, false, true);
+                bool clearedOk = !TranscriptFallback.ApplyParsedTailToCache(
+                    "{\"chats\":[{\"startedAt\":\"2026-12-17T03:00:00Z\",\"stoppedAt\":\"2026-12-17T03:01:00Z\",\"lines\":[{\"role\":\"ROLE_VOICE\",\"text\":\"Aktif\"}]}]}",
+                    testNowUtc);
+                TranscriptFallback.ResetForSelfTest();
+                bool voiceChatGuardOk =
+                    activeVcOk &&
+                    endedVcRejected &&
+                    seededOk &&
+                    freshUnclosedOk &&
+                    staleUnclosedExpiredOk &&
+                    liveBackedUnclosedKeptOk &&
+                    clearedOk;
+                bool geminiKeyOk = !string.IsNullOrEmpty(GeminiAudioSttFallback.ResolveGeminiApiKey());
+
                 Console.WriteLine(
                     "SELFTEST WASAPI=" + wasapiOk +
+                    " CAPTURE_SESSION_GUARD=" + captureSessionEnumOk +
                     " UIA=" + uiaOk +
                     " MTA=" + mtaOk +
                     " ZERO_ALLOC_FLOAT=" + zeroAllocFloatOk +
                     " SPAN_ASSEMBLY=" + textOk +
-                    " VOICE_CHAT_GUARD=" + (activeVcOk && endedVcRejected));
-                return (wasapiOk && uiaOk && mtaOk && zeroAllocFloatOk && textOk && activeVcOk && endedVcRejected) ? 0 : 1;
+                    " VOICE_CHAT_GUARD=" + voiceChatGuardOk +
+                    " GEMINI_KEY=" + geminiKeyOk);
+                return (wasapiOk && captureSessionEnumOk && uiaOk && mtaOk && zeroAllocFloatOk && textOk && voiceChatGuardOk) ? 0 : 1;
             }
 
-            SmartBackgroundParker.RecoverOrphanedAliceWindows();
+            ThreadPool.QueueUserWorkItem(_ => SmartBackgroundParker.RecoverOrphanedAliceWindows());
             AppDomain.CurrentDomain.ProcessExit += (s, e) =>
             {
                 ShouldExit = true;
+                AudioWakeUiaEvent.Set();
                 SmartBackgroundParker.SignalShutdown();
                 SmartBackgroundParker.Unpark(false, true);
             };
             Console.CancelKeyPress += (s, e) =>
             {
                 ShouldExit = true;
+                AudioWakeUiaEvent.Set();
                 SmartBackgroundParker.SignalShutdown();
                 SmartBackgroundParker.Unpark(false, true);
             };
@@ -1932,6 +2762,7 @@ namespace Spacedive
             {
                 try { while (Console.In.ReadLine() != null) { } } catch { }
                 ShouldExit = true;
+                AudioWakeUiaEvent.Set();
                 SmartBackgroundParker.SignalShutdown();
                 SmartBackgroundParker.Unpark(false, true);
                 Environment.Exit(0);

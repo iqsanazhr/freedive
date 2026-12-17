@@ -1,4 +1,4 @@
-"""User-space Windows 11 runtime patches for Spacedive (v0.5.0).
+"""User-space Windows 11 runtime patches for Spacedive (v0.6.0).
 
 The underlying Python runtime lives in read-only Windows Program Files or an
 engine source checkout (`SPACEDIVE_ENGINE_SRC`, falling back to `D:\\freefall\\src`).
@@ -91,7 +91,7 @@ try:
 except ImportError:
     _SemanticSkillStore = None
 
-from PIL import Image
+from PIL import Image, ImageChops, ImageStat
 
 from dataclasses import fields as _dc_fields
 import freefall.act.ax as _ax_mod
@@ -761,16 +761,193 @@ _ORIG_LOCAL_IMPERATIVE_I18N_PATTERN = _local_decide_mod.IMPERATIVE_I18N.pattern
 _WIN_UIA_HINT_PREFIX = "Foreground window UIA controls ("
 _WIN_OS_CTX_HINT_PREFIX = "Live Win11 OS: "
 _WIN_SELECTED_HINT_PREFIX = "Highlighted selection under cursor "
+_WIN_TEMPORAL_ALERT_PREFIX = "[TEMPORAL STREAM ALERT:"
+_TEMPORAL_ZERO_CHANGE_ALERT = (
+    "[TEMPORAL STREAM ALERT: Your previous action produced ~0.0% visual change on screen! "
+    "Do NOT call done yet — verify window focus, active tool, or menu selection and self-correct.]"
+)
+_TEMPORAL_ALERT_GUI_VERBS: frozenset[str] = frozenset(
+    {"click", "double", "drag", "draw_path", "two_point", "press", "el_press"}
+)
+_VERIFY_ACT_GUI_VERBS: frozenset[str] = frozenset(
+    {
+        "click",
+        "double",
+        "right",
+        "drag",
+        "draw_path",
+        "two_point",
+        "press",
+        "type",
+        "scroll",
+        "point",
+        "move",
+        "open",
+        "hold",
+        "release",
+        "el_press",
+        "el_type",
+        "el_focus",
+    }
+)
 _WIN_AX_QUERY_SEQ = 0
 _WIN_CROP_REQ_SEQ = 0
 _WIN_WAKE_REQ_SEQ = 0
 _WIN_OS_REQ_SEQ = 0
+_WIN_TEMPORAL_ECHO_SEQ = 0
 OS_CONTEXT_TTL_S = 1.2
 OS_CONTEXT_MAX_CHARS = 320
 MAX_CANVAS_STROKES = 64
 MAX_CANVAS_SAMPLES = 4096
 _SKILL_STORE_INSTANCE: Any = None
 _SKILL_STORE_LOCK = threading.Lock()
+
+_COMPLEX_OR_CREATIVE_TASK_RE = re.compile(
+    r"\b(?:"
+    r"gambar(?:lah|kan)?|menggambar|lukis(?:lah|kan)?|melukis|sketsa|"
+    r"buat(?:lah|kan)?|membuat|bikin(?:lah|kan)?|membikin|desain|mendesain|"
+    r"edit|mengedit|potong|memotong|trim|filter|efek|indikator|zona|"
+    r"support|demand|supply|fibonacci|trendline|menu|toolbar|warna|"
+    r"kuas|brush(?:es)?|shapes?|kotak|lingkaran|panah|diagram|"
+    r"draw(?:ing)?|paint(?:ing)?|sketch(?:ing)?|design(?:ing)?|canvas|"
+    r"lalu|kemudian|setelah\s+itu|habis\s+itu|and\s+then"
+    r")\b",
+    re.I,
+)
+
+
+def _is_complex_or_creative_task(text: str) -> bool:
+    """Detect drawing, creative, menu/toolbar discovery, chart analysis, or multi-step GUI tasks."""
+    if not isinstance(text, str):
+        return False
+    clean = " ".join(text.strip().split())
+    if not clean:
+        return False
+    if len(clean.split()) >= 10:
+        return True
+    return bool(_COMPLEX_OR_CREATIVE_TASK_RE.search(clean))
+
+
+def _get_env_or_winreg_api_key(env_name: str) -> str:
+    """Read an API key from `os.environ` or Windows User/System Registry `Environment` (never hardcoded)."""
+    if not env_name:
+        return ""
+    val = (os.environ.get(env_name) or "").strip()
+    if val:
+        return val
+    if sys.platform == "win32":
+        import winreg
+        from freefall.redact import remember_env
+
+        for hive, subkey in (
+            (winreg.HKEY_CURRENT_USER, r"Environment"),
+            (winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+        ):
+            try:
+                with winreg.OpenKey(hive, subkey) as key:
+                    raw_v, _ = winreg.QueryValueEx(key, env_name)
+                    if isinstance(raw_v, str) and raw_v.strip():
+                        clean_v = raw_v.strip()
+                        os.environ[env_name] = clean_v
+                        with suppress(Exception):
+                            remember_env(env_name)
+                        return clean_v
+            except OSError:
+                continue
+    return ""
+
+
+def _is_provider_allowed(spec: str, cfg: Any) -> bool:
+    if not spec or cfg is None:
+        return False
+    try:
+        from freefall.safety import egress
+
+        egress.check("provider", spec, cfg)
+        return True
+    except Exception:
+        return False
+
+
+def _select_smart_provider_for_task(cfg: Any) -> tuple[str | None, str | None]:
+    """Select `(primary_provider, fallback_gemini_provider)` whose API key is actually present at runtime."""
+    if cfg is None:
+        return None, None
+
+    openai_envs = list((getattr(cfg, "key_envs", None) or {}).get("openai") or ["OMNIAI_API_KEY", "OPENAI_API_KEY"])
+    if "OMNIAI_API_KEY" not in openai_envs:
+        openai_envs.insert(0, "OMNIAI_API_KEY")
+    omniai_key = _get_env_or_winreg_api_key("OMNIAI_API_KEY")
+    openai_key = omniai_key or next((k for k in (_get_env_or_winreg_api_key(e) for e in openai_envs) if k), "")
+
+    gemini_envs = list((getattr(cfg, "key_envs", None) or {}).get("gemini") or ["GEMINI_API_KEY", "GOOGLE_API_KEY"])
+    gemini_key = next((k for k in (_get_env_or_winreg_api_key(e) for e in gemini_envs) if k), "")
+
+    best_gemini: str | None = None
+    if gemini_key:
+        for g_cand in ("gemini:gemini-2.5-flash", "gemini:gemini-2.5-pro", "gemini:gemini-3.5-flash-lite"):
+            if _is_provider_allowed(g_cand, cfg):
+                best_gemini = g_cand
+                break
+        if best_gemini is None:
+            cur_p = str(getattr(cfg, "provider", "") or "")
+            if cur_p.startswith("gemini:") and _is_provider_allowed(cur_p, cfg):
+                best_gemini = cur_p
+
+    if omniai_key and openai_key and _is_provider_allowed("openai:gpt-6.1-sol", cfg):
+        return "openai:gpt-6.1-sol", best_gemini
+
+    if best_gemini:
+        lite_fb = (
+            "gemini:gemini-3.5-flash-lite"
+            if (best_gemini != "gemini:gemini-3.5-flash-lite" and _is_provider_allowed("gemini:gemini-3.5-flash-lite", cfg))
+            else None
+        )
+        return best_gemini, lite_fb
+
+    return None, None
+
+
+def _frame_luma_96x60(frame: Frame | None) -> Image.Image | None:
+    if frame is None or not getattr(frame, "jpeg", b""):
+        return None
+    try:
+        with Image.open(BytesIO(frame.jpeg)) as im:
+            return im.convert("L").resize((96, 60), Image.Resampling.BILINEAR)
+    except Exception:
+        return None
+
+
+def _compute_luma_mean_diff(luma_a: Image.Image | None, luma_b: Image.Image | None) -> float:
+    if luma_a is None or luma_b is None or luma_a.size != luma_b.size:
+        return 999.0
+    try:
+        if luma_a.tobytes() == luma_b.tobytes():
+            return 0.0
+        diff = ImageChops.difference(luma_a, luma_b)
+        return float(ImageStat.Stat(diff).mean[0])
+    except Exception:
+        return 999.0
+
+
+def _act_lines_need_visual_echo(lines: Any, mode: str | None) -> bool:
+    """Return True if `lines` contain at least one GUI/pointer/keyboard action in an acting mode."""
+    eff_mode = (mode or "").strip().lower()
+    if eff_mode in ("dry-run", "guide"):
+        return False
+    if not isinstance(lines, (list, tuple)) or not lines:
+        return False
+    for raw in lines:
+        s = str(raw or "").strip()
+        if not s or s.startswith("#") or s.startswith("//"):
+            continue
+        m = re.match(r"^([A-Za-z_]+)\b", s)
+        if not m:
+            continue
+        verb = m.group(1).lower()
+        if verb in _VERIFY_ACT_GUI_VERBS:
+            return True
+    return False
 
 _WIN_MODIFIER_KEYS = frozenset(
     {"cmd", "shift", "option", "control", "rightcmd", "rightshift", "rightoption", "rightcontrol"}
@@ -1314,6 +1491,13 @@ def _patched_session_brain(
     effective_decider = "local" if (not planning and decider is None) else decider
     b = _ORIG_SESSION_BRAIN(self, provider=provider, decider=effective_decider, planning=planning, model=model)
     b._win_skill_steps = []
+    fb_pending = getattr(self, "_win_pending_fallback_provider", None) if planning else None
+    if planning:
+        self._win_pending_fallback_provider = None
+    b._win_fallback_provider_spec = fb_pending
+    b._win_prev_turn_luma = None
+    b._win_prev_turn_mutated_gui = False
+    b._win_cur_turn_mutated_gui = False
     if getattr(b, "gate", None) is not None:
         if planning and decider is None:
             b.gate.decider = HybridWindowsSafetyDecider(b.gate.decider)
@@ -1600,13 +1784,20 @@ async def _query_or_reuse_os_context_hint(session: Any) -> str | None:
 async def _patched_session_brain_turn(self: Any, turn: int):
     self._unexecuted_focus_moves = 0
     s = getattr(self.executor, "s", None)
+    ax_res: dict[str, Any] | None = None
+    latest_f: Frame | None = self.ring.newest() if getattr(self, "ring", None) is not None else None
+    self.hints = [
+        h
+        for h in self.hints
+        if not (isinstance(h, str) and h.startswith(_WIN_TEMPORAL_ALERT_PREFIX))
+    ]
     if (
         s is not None
         and not getattr(s, "local", True)
         and "ax.query" in getattr(s, "capabilities", ())
         and resolve_platform(getattr(s, "platform", None)) == "windows"
     ):
-        frame = self.ring.newest() if getattr(self, "ring", None) is not None else None
+        frame = latest_f
         if frame is not None:
             _ensure_frame_display(s, frame)
             if "os.call" in getattr(s, "capabilities", ()):
@@ -1651,7 +1842,57 @@ async def _patched_session_brain_turn(self: Any, turn: int):
             else:
                 s._win_latest_table = None
                 self.table = None
-    return await _ORIG_SESSION_BRAIN_TURN(self, turn)
+
+    # Planner Loop Temporal Self-Verification Hint (`96x60` luma diff < 0.12 after mutating GUI commands)
+    cur_turn_frame = latest_f or (self.ring.newest() if getattr(self, "ring", None) is not None else None)
+    cur_luma = _frame_luma_96x60(cur_turn_frame)
+    if (
+        turn > 1
+        and getattr(self, "_win_prev_turn_mutated_gui", False)
+        and not getattr(self.cfg, "dry_run", False)
+        and not getattr(self.cfg, "guide", False)
+    ):
+        luma_diff = _compute_luma_mean_diff(getattr(self, "_win_prev_turn_luma", None), cur_luma)
+        if luma_diff < 0.12:
+            self.hints.append(_TEMPORAL_ZERO_CHANGE_ALERT)
+
+    self._win_cur_turn_mutated_gui = False
+    saved_feedback = list(self.feedback)
+    saved_extra_images = list(self.extra_images)
+    try:
+        out_turn = await _ORIG_SESSION_BRAIN_TURN(self, turn)
+    except Exception as exc:
+        fb_spec = getattr(self, "_win_fallback_provider_spec", None)
+        can_fallback = (
+            bool(fb_spec)
+            and s is not None
+            and getattr(self, "_turn_commands", 0) == 0
+            and not self.killswitch.stopped
+            and (
+                getattr(self, "_model_failed", False)
+                or isinstance(exc, (_loop_mod.ProviderError, TimeoutError, OSError))
+            )
+        )
+        if not can_fallback:
+            raise
+        self._win_fallback_provider_spec = None
+        self._model_failed = False
+        self.provider = _session_mod.get_provider(fb_spec, s.cfg)
+        self.space = coordinate_space(self.provider, self.cfg.coordinate_space)
+        self.feedback = saved_feedback
+        self.extra_images = saved_extra_images
+        if getattr(self, "table", None) is None and isinstance(ax_res, dict) and latest_f is not None:
+            self.hints = [
+                h for h in self.hints if not (isinstance(h, str) and h.startswith(_WIN_UIA_HINT_PREFIX))
+            ]
+            refreshed_hint = _format_win_uia_controls_hint(ax_res, self.space, latest_f.width, latest_f.height)
+            if refreshed_hint:
+                self.hints.append(refreshed_hint)
+        out_turn = await _ORIG_SESSION_BRAIN_TURN(self, turn)
+
+    self._win_prev_turn_luma = cur_luma
+    self._win_prev_turn_mutated_gui = bool(getattr(self, "_win_cur_turn_mutated_gui", False))
+    return out_turn
 
 
 def _build_win_element_table_from_ax(
@@ -3632,6 +3873,13 @@ async def _patched_session_receive(self: Any, msg: Any) -> None:
         return await _ORIG_SESSION_RECEIVE(self, msg)
 
     if isinstance(msg, str):
+        if '"temporal.result"' in msg:
+            ev = json.loads(msg)
+            if ev.get("type") == "temporal.result" and isinstance(ev.get("data"), dict):
+                d_tr = ev["data"]
+                self.resolve(str(d_tr.get("req_id", "")), d_tr.get("result"))
+                return
+
         if '"os.result"' in msg:
             ev = json.loads(msg)
             if ev.get("type") == "os.result" and isinstance(ev.get("data"), dict):
@@ -3863,8 +4111,13 @@ async def _dispatch_session_os_call(
                         "reason": "office overwrite not confirmed by user",
                     }
 
-    # Timeout tuned for 120Hz multi-stroke `draw_path` (up to 35s) vs fast `<3s` OS ops
-    timeout_s = 38.0 if (clean_domain == "canvas" and clean_action in ("draw_path", "two_point", "capcut_action")) else 6.0
+    # Timeout tuned for 120Hz multi-stroke `draw_path` (up to 35s) vs discovery/fast OS ops
+    if clean_domain == "canvas" and clean_action in ("draw_path", "two_point", "capcut_action"):
+        timeout_s = 38.0
+    elif clean_domain == "canvas" and clean_action in ("inspect_menu", "inspect_toolbar", "hover_probe", "verify_canvas"):
+        timeout_s = 12.0
+    else:
+        timeout_s = 6.0
     _WIN_OS_REQ_SEQ += 1
     req_id = f"os_{_WIN_OS_REQ_SEQ}"
     reply = await session.request(
@@ -3882,7 +4135,19 @@ async def _dispatch_session_os_call(
         mode=eff_mode,
     )
     # Invalidate cached OS context snapshot after mutating OS actions
-    if clean_domain != "context" and clean_action not in ("status", "snapshot", "list", "catalog", "search", "read", "capcut_drafts"):
+    if clean_domain != "context" and clean_action not in (
+        "status",
+        "snapshot",
+        "list",
+        "catalog",
+        "search",
+        "read",
+        "capcut_drafts",
+        "inspect_menu",
+        "inspect_toolbar",
+        "verify_canvas",
+        "chart_crop",
+    ):
         session._win_cached_os_ctx = None
     if reply is None:
         return {"ok": False, "domain": clean_domain, "action": clean_action, "error": "os_call_timeout"}
@@ -3946,8 +4211,9 @@ async def _patched_session_run_instant(self: Any, t: Any, intent: Any, decider: 
 
 
 async def _patched_session_call(self: Any, op: str, **args: Any) -> Any:
-    global _WIN_WAKE_REQ_SEQ
+    global _WIN_WAKE_REQ_SEQ, _WIN_TEMPORAL_ECHO_SEQ
     prev_mode = getattr(self, "mode", None)
+    want_verify = bool(args.pop("verify", False)) if op == "act" else False
     if (
         not getattr(self, "local", True)
         and resolve_platform(getattr(self, "platform", None)) == "windows"
@@ -4023,19 +4289,95 @@ async def _patched_session_call(self: Any, op: str, **args: Any) -> Any:
                         self._win_cached_ax = (time.monotonic(), seq_now, ax_res)
                         self._win_table_app = _current_session_app_key(self)
 
-    if op == "run_task" and not getattr(self, "local", True):
+    if op == "run_task":
         txt = str(args.get("text") or "")
-        if _ID_DEICTIC_RE.search(txt) and getattr(self, "request_pointer", None) is None:
+        if not getattr(self, "local", True) and _ID_DEICTIC_RE.search(txt) and getattr(self, "request_pointer", None) is None:
             st_pt = (getattr(self, "state", None) or {}).get("pointer")
             if isinstance(st_pt, dict) and "x" in st_pt and "y" in st_pt:
                 with suppress(Exception):
                     self.request_pointer = _session_mod._point(st_pt)
 
-    res = await _ORIG_SESSION_CALL(self, op, **args)
+        explicit_prov = args.get("provider")
+        if (
+            (explicit_prov is None or not str(explicit_prov).strip())
+            and match_instant_os_command(txt) is None
+            and _is_complex_or_creative_task(txt)
+        ):
+            smart_prov, fb_prov = _select_smart_provider_for_task(getattr(self, "cfg", None))
+            if smart_prov:
+                args["provider"] = smart_prov
+                self._win_pending_fallback_provider = fb_prov
+            else:
+                self._win_pending_fallback_provider = None
+        else:
+            self._win_pending_fallback_provider = None
+
+    do_temporal_echo = (
+        op == "act"
+        and want_verify
+        and not getattr(self, "local", True)
+        and resolve_platform(getattr(self, "platform", None)) == "windows"
+        and ("temporal.echo" in getattr(self, "capabilities", ()) or "os.call" in getattr(self, "capabilities", ()))
+        and _act_lines_need_visual_echo(args.get("lines"), getattr(self, "mode", None))
+    )
+
+    echo_id = ""
+    if do_temporal_echo:
+        _WIN_TEMPORAL_ECHO_SEQ += 1
+        echo_id = f"techo_{_WIN_TEMPORAL_ECHO_SEQ}"
+        begin_req_id = f"{echo_id}_begin"
+        with suppress(Exception):
+            await self.request(
+                begin_req_id,
+                "temporal.begin",
+                1.5,
+                req_id=begin_req_id,
+                echo_id=echo_id,
+                lines=list(args.get("lines") or []),
+            )
+
+    try:
+        res = await _ORIG_SESSION_CALL(self, op, **args)
+    except Exception:
+        if echo_id:
+            cancel_req_id = f"{echo_id}_cancel"
+            with suppress(Exception):
+                await self.request(
+                    cancel_req_id,
+                    "temporal.finish",
+                    0.8,
+                    req_id=cancel_req_id,
+                    echo_id=echo_id,
+                    cancel=True,
+                )
+        raise
+
     if not getattr(self, "local", True) and (op == "set_mode" or getattr(self, "mode", None) != prev_mode):
         # Emit current label with mode detail so Spacedive bridge syncs mode & `user_consented_drive` immediately
         with suppress(Exception):
             await self.emit("computer.label.updated", label=self.status, detail=f"mode:{self.mode}")
+
+    if echo_id:
+        fin_req_id = f"{echo_id}_fin"
+        echo_res = None
+        with suppress(Exception):
+            echo_res = await self.request(
+                fin_req_id,
+                "temporal.finish",
+                4.5,
+                req_id=fin_req_id,
+                echo_id=echo_id,
+            )
+        if isinstance(echo_res, dict) and echo_res.get("ok") is True and echo_res.get("jpeg_b64"):
+            out_echo: dict[str, Any] = {
+                "results": res,
+                "temporal_verify": echo_res.get("temporal_verify") or {},
+                "jpeg_b64": str(echo_res["jpeg_b64"]),
+            }
+            if isinstance(echo_res.get("strip_meta"), dict):
+                out_echo["strip_meta"] = echo_res["strip_meta"]
+            return out_echo
+
     return res
 
 
@@ -4067,6 +4409,8 @@ async def _patched_session_brain_dispatch(
         and not timing.extra.get("repeat_skipped")
         and not timing.extra.get("skipped")
     ):
+        if cmd.verb in _TEMPORAL_ALERT_GUI_VERBS:
+            self._win_cur_turn_mutated_gui = True
         steps = getattr(self, "_win_skill_steps", None)
         if isinstance(steps, list):
             selector = None
@@ -4162,7 +4506,10 @@ async def _patched_session_plan(self: Any, b: Any, t: Any, routine: Any = None) 
 
             # UIA selector missed or UI layout changed -> construct clean Brain and fall back seamlessly to VLM planner
             partial_done = list(getattr(b, "confirmed", ()))
-            b = self.brain(planning=True)
+            prev_prov_spec = getattr(getattr(b, "provider", None), "name", None)
+            prev_fb_spec = getattr(b, "_win_fallback_provider_spec", None)
+            b = self.brain(provider=prev_prov_spec, planning=True)
+            b._win_fallback_provider_spec = prev_fb_spec
             if partial_done:
                 b.hints.append("Earlier steps already executed before handoff: " + "; ".join(partial_done[-6:]))
 

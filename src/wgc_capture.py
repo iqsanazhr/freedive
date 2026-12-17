@@ -12,6 +12,7 @@ Exports:
 from __future__ import annotations
 
 import base64
+from collections import deque
 import ctypes
 from ctypes import wintypes
 from io import BytesIO
@@ -184,6 +185,14 @@ def _downscale_image(img: Image.Image, max_edge: int) -> Image.Image:
     return img.resize(target, Image.Resampling.BILINEAR)
 
 
+def _downscale_fast(img: Image.Image, max_edge: int) -> Image.Image:
+    """Fast `<4ms` nearest-neighbor downscale for `<18ms` temporal snapshots & Crisp 1px stroke retention."""
+    target = _fit_size(img.width, img.height, max_edge)
+    if target == img.size:
+        return img
+    return img.resize(target, Image.Resampling.NEAREST)
+
+
 def _encode_jpeg_bytes(img: Image.Image, jpeg_quality: int) -> bytes:
     if img.mode != "RGB":
         img = img.convert("RGB")
@@ -240,6 +249,7 @@ def _apply_secure_blackout_inplace(
         if img is None or img.width <= 0 or img.height <= 0:
             raise RuntimeError("mask_error")
         w, h = img.width, img.height
+        fill_val: Any = 0 if img.mode == "L" else (0, 0, 0)
         painter = ImageDraw.Draw(img)
         for sx, sy, sw, sh in secure_rects:
             ix1 = max(0, sx - origin_x - pad)
@@ -247,7 +257,45 @@ def _apply_secure_blackout_inplace(
             ix2 = min(w, sx + sw - origin_x + pad)
             iy2 = min(h, sy + sh - origin_y + pad)
             if ix2 > ix1 and iy2 > iy1:
-                painter.rectangle([ix1, iy1, ix2 - 1, iy2 - 1], fill=(0, 0, 0))
+                painter.rectangle([ix1, iy1, ix2 - 1, iy2 - 1], fill=fill_val)
+    except RuntimeError:
+        raise
+    except Exception as exc:
+        raise RuntimeError("mask_error") from exc
+
+
+def _apply_secure_blackout_scaled_inplace(
+    img: Image.Image,
+    origin_x: int,
+    origin_y: int,
+    phys_w: int,
+    phys_h: int,
+    secure_rects: tuple[tuple[int, int, int, int], ...],
+    pad: int = 6,
+) -> None:
+    """Paint solid black (`0` or `(0, 0, 0)`) on a downscaled RGB or `96x60` luma image so zero unmasked
+    or resampler-blended pixels ever enter `_temporal_ring` or snapshots. Fail-closed on error."""
+    if not secure_rects:
+        return
+    try:
+        if img is None or img.width <= 0 or img.height <= 0 or phys_w <= 0 or phys_h <= 0:
+            raise RuntimeError("mask_error")
+        w, h = img.width, img.height
+        sx_scale = w / float(phys_w)
+        sy_scale = h / float(phys_h)
+        fill_val: Any = 0 if img.mode == "L" else (0, 0, 0)
+        painter = ImageDraw.Draw(img)
+        for sx, sy, sw, sh in secure_rects:
+            rx1 = (sx - origin_x - pad) * sx_scale
+            ry1 = (sy - origin_y - pad) * sy_scale
+            rx2 = (sx + sw - origin_x + pad) * sx_scale
+            ry2 = (sy + sh - origin_y + pad) * sy_scale
+            ix1 = max(0, int(math.floor(rx1)))
+            iy1 = max(0, int(math.floor(ry1)))
+            ix2 = min(w, int(math.ceil(rx2)))
+            iy2 = min(h, int(math.ceil(ry2)))
+            if ix2 > ix1 and iy2 > iy1:
+                painter.rectangle([ix1, iy1, ix2 - 1, iy2 - 1], fill=fill_val)
     except RuntimeError:
         raise
     except Exception as exc:
@@ -348,6 +396,19 @@ class SpacediveSmartBackend:
         self._last_max_edge: int = 0
         self._last_image: Image.Image | None = None
 
+        # 8-slot thread-safe temporal ring: (mono_ts, frame_seq, cur_bounds, luma_img_96x60, out_img_rgb)
+        self._temporal_ring: deque[
+            tuple[float, int, tuple[int, int, int, int], Image.Image, Image.Image]
+        ] = deque(maxlen=8)
+        self._frame_seq: int = 0
+
+    def get_temporal_ring(
+        self,
+    ) -> list[tuple[float, int, tuple[int, int, int, int], Image.Image, Image.Image]]:
+        """Return a thread-safe snapshot of the 8-slot masked temporal frame ring (oldest first)."""
+        with self._lock:
+            return list(self._temporal_ring)
+
     def _get_sct(self, reset: bool = False):
         sct = getattr(self._tls, "sct", None)
         if reset and sct is not None:
@@ -405,10 +466,17 @@ class SpacediveSmartBackend:
                         re_img = Image.frombytes("RGB", (cdw, cdh), cached_raw, "raw", "BGRX")
                         _apply_secure_blackout_inplace(re_img, cdx, cdy, secure_rects)
                         re_out = _downscale_image(re_img, eff_max_edge)
+                        _apply_secure_blackout_scaled_inplace(re_out, cdx, cdy, cdw, cdh, secure_rects)
+                        re_luma = _extract_strided_luma_96x60(cached_raw, cdw, cdh)
+                        _apply_secure_blackout_scaled_inplace(re_luma, cdx, cdy, cdw, cdh, secure_rects)
+                        re_ts = time.monotonic()
                         with self._lock:
+                            self._frame_seq += 1
+                            self._last_luma_img = re_luma
                             self._last_image = re_out
                             self._last_secure_rects = secure_rects
                             self._last_max_edge = eff_max_edge
+                            self._temporal_ring.append((re_ts, self._frame_seq, cached_bounds, re_luma, re_out))
                         return re_out
 
         dx, dy, dw, dh = _unpack_display_bounds(display)
@@ -429,6 +497,7 @@ class SpacediveSmartBackend:
         now_mono = time.monotonic()
 
         luma_img = _extract_strided_luma_96x60(raw, sw_px, sh_px)
+        _apply_secure_blackout_scaled_inplace(luma_img, dx, dy, sw_px, sh_px, secure_rects)
         cur_bounds = (dx, dy, sw_px, sh_px)
 
         with self._lock:
@@ -452,20 +521,332 @@ class SpacediveSmartBackend:
         ):
             luma_diff = float(ImageStat.Stat(ImageChops.difference(prev_luma, luma_img)).mean[0])
             if luma_diff < 0.85:
+                with self._lock:
+                    self._frame_seq += 1
+                    self._temporal_ring.append((now_mono, self._frame_seq, cur_bounds, luma_img, prev_img))
                 return prev_img
 
         # Full decode + synchronous fail-closed blackout BEFORE downscaling
         full_rgb = Image.frombytes("RGB", (sw_px, sh_px), raw, "raw", "BGRX")
         _apply_secure_blackout_inplace(full_rgb, dx, dy, secure_rects)
         out_img = _downscale_image(full_rgb, eff_max_edge)
+        _apply_secure_blackout_scaled_inplace(out_img, dx, dy, sw_px, sh_px, secure_rects)
 
         with self._lock:
+            self._frame_seq += 1
             self._last_luma_img = luma_img
             self._last_secure_rects = secure_rects
             self._last_max_edge = eff_max_edge
             self._last_image = out_img
+            self._temporal_ring.append((now_mono, self._frame_seq, cur_bounds, luma_img, out_img))
 
         return out_img
+
+    def _resolve_display_bounds(self, display: Any) -> tuple[int, int, int, int]:
+        if display is not None:
+            return _unpack_display_bounds(display)
+        with self._lock:
+            if self._last_raw_bounds is not None:
+                return self._last_raw_bounds
+        return _monitor_bounds_for_point(0.0, 0.0)
+
+    def snapshot_frame(
+        self,
+        display: Any = None,
+        max_edge: int = 1920,
+        force_fresh: bool = True,
+    ) -> dict[str, Any]:
+        """Grab an immediate fresh masked RGB frame + `96x60` luma + physical bounds `(dx, dy, dw, dh)`
+        + monotonic timestamp (bypassing `self.paused` cache when `force_fresh=True`). Fail-closed."""
+        default_edge = int(getattr(display, "max_edge", 1920)) if display is not None else 1920
+        eff_max_edge = int(max_edge) if max_edge and int(max_edge) > 0 else default_edge
+        dx, dy, dw, dh = self._resolve_display_bounds(display)
+        secure_rects = self._current_secure_rects()
+
+        if not force_fresh:
+            with self._lock:
+                if (
+                    self._last_image is not None
+                    and self._last_luma_img is not None
+                    and self._last_raw_bounds is not None
+                    and self._last_raw_bounds[0] == dx
+                    and self._last_raw_bounds[1] == dy
+                    and self._last_max_edge == eff_max_edge
+                    and self._last_secure_rects == secure_rects
+                ):
+                    return {
+                        "ts": self._last_raw_ts,
+                        "seq": self._frame_seq,
+                        "bounds": self._last_raw_bounds,
+                        "luma": self._last_luma_img,
+                        "rgb": self._last_image,
+                    }
+
+        region = {"left": dx, "top": dy, "width": dw, "height": dh}
+        sct = self._get_sct()
+        try:
+            shot = sct.grab(region)
+        except Exception:
+            sct = self._get_sct(reset=True)
+            shot = sct.grab(region)
+
+        raw: bytes | None = getattr(shot, "raw", None)
+        if raw is None:
+            raw = shot.bgra
+        sw_px, sh_px = shot.size
+        now_mono = time.monotonic()
+        cur_bounds = (dx, dy, sw_px, sh_px)
+
+        luma_img = _extract_strided_luma_96x60(raw, sw_px, sh_px)
+        _apply_secure_blackout_scaled_inplace(luma_img, dx, dy, sw_px, sh_px, secure_rects)
+
+        # Synchronous fail-closed blackout BEFORE downscaling/storing
+        full_rgb = Image.frombytes("RGB", (sw_px, sh_px), raw, "raw", "BGRX")
+        _apply_secure_blackout_inplace(full_rgb, dx, dy, secure_rects)
+        out_img = _downscale_fast(full_rgb, eff_max_edge)
+        _apply_secure_blackout_scaled_inplace(out_img, dx, dy, sw_px, sh_px, secure_rects)
+
+        with self._lock:
+            self._frame_seq += 1
+            seq = self._frame_seq
+            self._last_raw_bytes = raw
+            self._last_raw_bounds = cur_bounds
+            self._last_raw_ts = now_mono
+            self._last_luma_img = luma_img
+            self._last_secure_rects = secure_rects
+            self._last_max_edge = eff_max_edge
+            self._last_image = out_img
+            self._temporal_ring.append((now_mono, seq, cur_bounds, luma_img, out_img))
+
+        return {
+            "ts": now_mono,
+            "seq": seq,
+            "bounds": cur_bounds,
+            "luma": luma_img,
+            "rgb": out_img,
+        }
+
+    def wait_and_snapshot_settled(
+        self,
+        display: Any = None,
+        before_luma: Image.Image | None = None,
+        max_edge: int = 1920,
+        min_wait_ms: int = 75,
+        max_wait_ms: int = 260,
+        poll_ms: int = 45,
+    ) -> dict[str, Any]:
+        """Wait `min_wait_ms`, then poll `<2ms` strided `96x60` luma frames until EITHER screen
+        change occurred vs `before_luma` AND two consecutive polls have settled
+        (`inter_poll_luma_diff < 0.75`) OR `max_wait_ms` expires; then decode, fail-closed mask,
+        and return `{ts, bounds, luma, rgb, mid_rgb, elapsed_ms, settled}`."""
+        t_start = time.monotonic()
+        default_edge = int(getattr(display, "max_edge", 1920)) if display is not None else 1920
+        eff_max_edge = int(max_edge) if max_edge and int(max_edge) > 0 else default_edge
+        dx, dy, dw, dh = self._resolve_display_bounds(display)
+        secure_rects = self._current_secure_rects()
+
+        ref_luma: Image.Image | None = None
+        if before_luma is not None:
+            ref_luma = (
+                before_luma
+                if before_luma.mode == "L" and before_luma.size == (_LUMA_W, _LUMA_H)
+                else before_luma.convert("L").resize((_LUMA_W, _LUMA_H), Image.Resampling.NEAREST)
+            )
+
+        eff_min_ms = max(0.0, float(min_wait_ms))
+        eff_max_ms = max(eff_min_ms, float(max_wait_ms))
+        eff_poll_ms = max(5.0, float(poll_ms))
+
+        if eff_min_ms > 0.0:
+            time.sleep(eff_min_ms / 1000.0)
+
+        region = {"left": dx, "top": dy, "width": dw, "height": dh}
+        sct = self._get_sct()
+
+        saw_change = ref_luma is None
+        settled = False
+        prev_poll_luma: Image.Image | None = None
+
+        last_raw: bytes | None = None
+        last_size: tuple[int, int] = (dw, dh)
+        last_ts: float = time.monotonic()
+        last_luma: Image.Image | None = None
+
+        mid_raw: bytes | None = None
+        mid_size: tuple[int, int] = (dw, dh)
+
+        while True:
+            try:
+                shot = sct.grab(region)
+            except Exception:
+                sct = self._get_sct(reset=True)
+                shot = sct.grab(region)
+
+            raw_cur: bytes | None = getattr(shot, "raw", None)
+            if raw_cur is None:
+                raw_cur = shot.bgra
+            sw_px, sh_px = shot.size
+            now_mono = time.monotonic()
+
+            cur_luma = _extract_strided_luma_96x60(raw_cur, sw_px, sh_px)
+            _apply_secure_blackout_scaled_inplace(cur_luma, dx, dy, sw_px, sh_px, secure_rects)
+
+            last_raw = raw_cur
+            last_size = (sw_px, sh_px)
+            last_ts = now_mono
+            last_luma = cur_luma
+
+            if mid_raw is None:
+                mid_raw = raw_cur
+                mid_size = (sw_px, sh_px)
+
+            if not saw_change and ref_luma is not None:
+                vs_before = float(ImageStat.Stat(ImageChops.difference(ref_luma, cur_luma)).mean[0])
+                if vs_before >= 0.08:
+                    saw_change = True
+                    mid_raw = raw_cur
+                    mid_size = (sw_px, sh_px)
+
+            if saw_change and prev_poll_luma is not None:
+                inter_diff = float(ImageStat.Stat(ImageChops.difference(prev_poll_luma, cur_luma)).mean[0])
+                if inter_diff < 0.75:
+                    settled = True
+                    break
+
+            prev_poll_luma = cur_luma
+            elapsed_ms = (time.monotonic() - t_start) * 1000.0
+            if elapsed_ms >= eff_max_ms:
+                break
+
+            rem_s = max(0.0, (eff_max_ms - elapsed_ms) / 1000.0)
+            sleep_s = min(eff_poll_ms / 1000.0, rem_s)
+            if sleep_s > 0.0:
+                time.sleep(sleep_s)
+
+        # Re-read latest secure_rects in case a password field appeared mid-action (fail-closed)
+        final_rects = self._current_secure_rects()
+        sw_px, sh_px = last_size
+        cur_bounds = (dx, dy, sw_px, sh_px)
+        assert last_raw is not None and last_luma is not None
+
+        if final_rects != secure_rects:
+            _apply_secure_blackout_scaled_inplace(last_luma, dx, dy, sw_px, sh_px, final_rects)
+
+        full_rgb = Image.frombytes("RGB", (sw_px, sh_px), last_raw, "raw", "BGRX")
+        _apply_secure_blackout_inplace(full_rgb, dx, dy, final_rects)
+        out_img = _downscale_fast(full_rgb, eff_max_edge)
+        _apply_secure_blackout_scaled_inplace(out_img, dx, dy, sw_px, sh_px, final_rects)
+
+        if mid_raw is not None and mid_raw is not last_raw:
+            mw_px, mh_px = mid_size
+            mid_full = Image.frombytes("RGB", (mw_px, mh_px), mid_raw, "raw", "BGRX")
+            _apply_secure_blackout_inplace(mid_full, dx, dy, final_rects)
+            mid_rgb = _downscale_fast(mid_full, eff_max_edge)
+            _apply_secure_blackout_scaled_inplace(mid_rgb, dx, dy, mw_px, mh_px, final_rects)
+        else:
+            mid_rgb = out_img
+
+        with self._lock:
+            self._frame_seq += 1
+            seq = self._frame_seq
+            self._last_raw_bytes = last_raw
+            self._last_raw_bounds = cur_bounds
+            self._last_raw_ts = last_ts
+            self._last_luma_img = last_luma
+            self._last_secure_rects = final_rects
+            self._last_max_edge = eff_max_edge
+            self._last_image = out_img
+            self._temporal_ring.append((last_ts, seq, cur_bounds, last_luma, out_img))
+
+        total_elapsed_ms = round((time.monotonic() - t_start) * 1000.0, 2)
+        return {
+            "ts": last_ts,
+            "seq": seq,
+            "bounds": cur_bounds,
+            "luma": last_luma,
+            "rgb": out_img,
+            "mid_rgb": mid_rgb,
+            "elapsed_ms": total_elapsed_ms,
+            "settled": settled,
+        }
+
+    def grab_native_region_rgb(
+        self,
+        ox: int,
+        oy: int,
+        cw: int,
+        ch: int,
+        secure_rects: list[tuple[int, int, int, int]] | None = None,
+        disp_bounds: tuple[int, int, int, int] | None = None,
+    ) -> tuple[int, int, int, int, Image.Image]:
+        """Return a `1:1` native physical fail-closed masked `PIL.Image` (`RGB`) for arbitrary
+        rectangle `(ox, oy, cw, ch)` clamped to monitor bounds."""
+        active_rects = self._current_secure_rects(secure_rects)
+        req_x = int(round(ox))
+        req_y = int(round(oy))
+        req_w = max(1, int(round(cw)))
+        req_h = max(1, int(round(ch)))
+
+        if disp_bounds is not None and len(disp_bounds) >= 4:
+            dx, dy, dw, dh = (
+                int(disp_bounds[0]),
+                int(disp_bounds[1]),
+                max(1, int(disp_bounds[2])),
+                max(1, int(disp_bounds[3])),
+            )
+        else:
+            cx = req_x + req_w * 0.5
+            cy = req_y + req_h * 0.5
+            cached_b: tuple[int, int, int, int] | None = None
+            with self._lock:
+                if self._last_raw_bounds is not None:
+                    bdx, bdy, bdw, bdh = self._last_raw_bounds
+                    if bdx <= cx < bdx + bdw and bdy <= cy < bdy + bdh:
+                        cached_b = self._last_raw_bounds
+            if cached_b is not None:
+                dx, dy, dw, dh = cached_b
+            else:
+                dx, dy, dw, dh = _monitor_bounds_for_point(cx, cy)
+
+        req_x2 = req_x + req_w
+        req_y2 = req_y + req_h
+        ix1 = max(dx, req_x)
+        iy1 = max(dy, req_y)
+        ix2 = min(dx + dw, req_x2)
+        iy2 = min(dy + dh, req_y2)
+
+        if ix2 > ix1 and iy2 > iy1:
+            clamped_ox = ix1
+            clamped_oy = iy1
+            clamped_cw = ix2 - ix1
+            clamped_ch = iy2 - iy1
+        else:
+            clamped_cw = max(1, min(req_w, dw))
+            clamped_ch = max(1, min(req_h, dh))
+            clamped_ox = max(dx, min(dx + dw - clamped_cw, req_x))
+            clamped_oy = max(dy, min(dy + dh - clamped_ch, req_y))
+
+        sct = self._get_sct()
+        region = {
+            "left": clamped_ox,
+            "top": clamped_oy,
+            "width": clamped_cw,
+            "height": clamped_ch,
+        }
+        try:
+            shot = sct.grab(region)
+        except Exception:
+            sct = self._get_sct(reset=True)
+            shot = sct.grab(region)
+
+        raw_patch: bytes | None = getattr(shot, "raw", None)
+        if raw_patch is None:
+            raw_patch = shot.bgra
+        patch_img = Image.frombytes("RGB", shot.size, raw_patch, "raw", "BGRX")
+        out_cw, out_ch = patch_img.size
+
+        _apply_secure_blackout_inplace(patch_img, clamped_ox, clamped_oy, active_rects)
+        return clamped_ox, clamped_oy, out_cw, out_ch, patch_img
 
     def grab_native_patch(
         self,

@@ -1,7 +1,7 @@
 {
   "name": "spacedive",
-  "version": "0.5.0",
-  "description": "Spacedive v0.5.0 — 120Hz Native Windows 11 Desktop Computer-Use, Deep OS Symbiosis, Creative Canvas/NLE/TradingView Engine & Voice Companion",
+  "version": "0.6.0",
+  "description": "Spacedive v0.6.0 — 120Hz Native Windows 11 Desktop Computer-Use, Skydive Two-Gear Closed-Loop Visual Stream, Deep OS Symbiosis, Creative Canvas/NLE/TradingView Engine & Voice Companion",
   "main": "app/main.js",
   "private": true,
   "scripts": {

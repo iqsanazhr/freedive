@@ -1,4 +1,4 @@
-"""Spacedive Windows 11 Session Bridge (v0.5.0).
+"""Spacedive Windows 11 Session Bridge (v0.6.0).
 
 Connects the native Windows Spacedive 120Hz overlay/popover UI to Spacedive's
 patched Python brain (`spacedive_serve.py` on ws://127.0.0.1:8765/v1/session)
@@ -164,6 +164,289 @@ class _BridgeElementTable:
 
     def get(self, n: int) -> dict[str, Any] | None:
         return self.by_n.get(int(n))
+
+
+def _get_temporal_stream_mod() -> Any:
+    """Lazy-import `temporal_stream` so startup/tests work regardless of import order."""
+    with suppress(Exception):
+        import importlib
+
+        return importlib.import_module("temporal_stream")
+    return None
+
+
+def _ensure_canvas_focus_at_phys(p0_x: float, p0_y: float) -> dict[str, Any]:
+    """Windows `WM_MOUSEACTIVATE` Auto-Canvas Focus Guard:
+    Inspects `WindowFromPoint` -> `GA_ROOT` `target_hwnd` at `(p0_x, p0_y)` vs `GetForegroundWindow()`.
+    If unfocused (and not Spacedive's own click-through overlay or desktop shell), activates `target_hwnd`
+    cleanly via `SetForegroundWindow` (with `AttachThreadInput` fallback, NEVER clicking inside the canvas!).
+    """
+    GA_ROOT = 2
+    SW_RESTORE = 9
+    try:
+        u32, k32 = _win32_apis()
+        pt = wintypes.POINT(int(round(p0_x)), int(round(p0_y)))
+        hit_hwnd = int(u32.WindowFromPoint(pt) or 0)
+        if not hit_hwnd:
+            return {"activated": False, "target_hwnd": 0, "fg_hwnd": 0}
+        root_hwnd = int(u32.GetAncestor(hit_hwnd, GA_ROOT) or hit_hwnd)
+        fg_hwnd = int(u32.GetForegroundWindow() or 0)
+        if root_hwnd <= 0 or root_hwnd == fg_hwnd:
+            return {
+                "activated": False,
+                "already_focused": root_hwnd > 0 and root_hwnd == fg_hwnd,
+                "target_hwnd": root_hwnd,
+                "fg_hwnd": fg_hwnd,
+            }
+
+        desktop_hwnd = int(u32.GetDesktopWindow() or 0)
+        shell_hwnd = int(u32.GetShellWindow() or 0)
+        pid, pname, fpath = _hwnd_proc_info(u32, k32, root_hwnd)
+        cls_low = _hwnd_class(u32, root_hwnd).lower()
+        if (
+            root_hwnd in (desktop_hwnd, shell_hwnd)
+            or pid == os.getpid()
+            or _is_spacedive_own_process(pname, fpath)
+            or cls_low in ("progman", "workerw", "shell_traywnd", "shell_secondarytraywnd")
+        ):
+            return {
+                "activated": False,
+                "skipped_overlay_or_shell": True,
+                "target_hwnd": root_hwnd,
+                "fg_hwnd": fg_hwnd,
+            }
+
+        if u32.IsIconic(root_hwnd):
+            u32.ShowWindow(root_hwnd, SW_RESTORE)
+
+        u32.SetForegroundWindow(root_hwnd)
+        new_fg = int(u32.GetForegroundWindow() or 0)
+        used_attach = False
+        if new_fg != root_hwnd:
+            cur_tid = int(k32.GetCurrentThreadId() or 0)
+            fg_tid = int(u32.GetWindowThreadProcessId(fg_hwnd, None) or 0) if fg_hwnd else 0
+            tgt_tid = int(u32.GetWindowThreadProcessId(root_hwnd, None) or 0)
+            attached_fg = False
+            attached_tgt = False
+            try:
+                if cur_tid and fg_tid and cur_tid != fg_tid:
+                    attached_fg = bool(u32.AttachThreadInput(cur_tid, fg_tid, True))
+                if cur_tid and tgt_tid and cur_tid != tgt_tid and tgt_tid != fg_tid:
+                    attached_tgt = bool(u32.AttachThreadInput(cur_tid, tgt_tid, True))
+                used_attach = attached_fg or attached_tgt
+                u32.BringWindowToTop(root_hwnd)
+                u32.SetForegroundWindow(root_hwnd)
+            finally:
+                if attached_tgt:
+                    with suppress(Exception):
+                        u32.AttachThreadInput(cur_tid, tgt_tid, False)
+                if attached_fg:
+                    with suppress(Exception):
+                        u32.AttachThreadInput(cur_tid, fg_tid, False)
+            new_fg = int(u32.GetForegroundWindow() or 0)
+
+        return {
+            "activated": True,
+            "focused_ok": new_fg == root_hwnd,
+            "used_attach_thread": used_attach,
+            "target_hwnd": root_hwnd,
+            "prev_fg_hwnd": fg_hwnd,
+        }
+    except Exception as exc:
+        return {"activated": False, "error": str(exc)[:120]}
+
+
+def _densify_frame_strokes(
+    frame_strokes: list[list[tuple[float, float]]],
+    frame_w: int = 1920,
+    frame_h: int = 1200,
+) -> tuple[tuple[int, int, int, int] | None, list[list[tuple[float, float]]]]:
+    """Compute tight clamped `roi_frame` and preserve nested `[[(x,y), ...], ...]` subpaths so pen-up jumps are never interpolated."""
+    all_raw: list[tuple[float, float]] = [pt for st in frame_strokes for pt in st]
+    if not all_raw:
+        return None, []
+    xs = [p[0] for p in all_raw]
+    ys = [p[1] for p in all_raw]
+    x0 = max(0, min(frame_w - 1, int(math.floor(min(xs)))))
+    y0 = max(0, min(frame_h - 1, int(math.floor(min(ys)))))
+    x1 = max(x0 + 1, min(frame_w, int(math.ceil(max(xs))) + 1))
+    y1 = max(y0 + 1, min(frame_h, int(math.ceil(max(ys))) + 1))
+    roi_frame = (x0, y0, max(16, min(frame_w - x0, x1 - x0)), max(16, min(frame_h - y0, y1 - y0)))
+    nested = [[(float(px), float(py)) for px, py in st] for st in frame_strokes if st]
+    return roi_frame, nested
+
+
+def _union_rois_frame(
+    rois: list[tuple[int, int, int, int]],
+    frame_w: int,
+    frame_h: int,
+) -> tuple[int, int, int, int] | None:
+    if not rois:
+        return None
+    x0 = max(0, min(r[0] for r in rois))
+    y0 = max(0, min(r[1] for r in rois))
+    x1 = min(frame_w, max(r[0] + r[2] for r in rois))
+    y1 = min(frame_h, max(r[1] + r[3] for r in rois))
+    if x1 <= x0 or y1 <= y0:
+        return None
+    return (x0, y0, x1 - x0, y1 - y0)
+
+
+def _fallback_compute_temporal_diff(
+    before_rgb: Image.Image,
+    after_rgb: Image.Image,
+    roi_frame: tuple[int, int, int, int] | None = None,
+    stroke_points_frame: list[tuple[float, float]] | None = None,
+) -> dict[str, Any]:
+    """Fallback pure-Pillow temporal diff if `temporal_stream.py` is unavailable in isolated unit tests."""
+    if after_rgb.size != before_rgb.size:
+        after_rgb = after_rgb.resize(before_rgb.size, Image.Resampling.BILINEAR)
+    fw, fh = before_rgb.size
+    diff = ImageChops.difference(before_rgb.convert("RGB"), after_rgb.convert("RGB")).convert("L")
+    lut = [255 if i >= 18 else 0 for i in range(256)]
+    mask = diff.point(lut)
+    hist = mask.histogram()
+    total_px = max(1, fw * fh)
+    changed_pct = round((hist[255] / float(total_px)) * 100.0, 4)
+    bbox = mask.getbbox()
+    diff_bbox = [bbox[0], bbox[1], bbox[2] - bbox[0], bbox[3] - bbox[1]] if bbox else None
+
+    if roi_frame is not None:
+        rx, ry, rw, rh = roi_frame
+        cx0 = max(0, rx - 28)
+        cy0 = max(0, ry - 28)
+        cx1 = min(fw, rx + rw + 28)
+        cy1 = min(fh, ry + rh + 28)
+        if cx1 > cx0 and cy1 > cy0:
+            roi_mask = mask.crop((cx0, cy0, cx1, cy1))
+            roi_changed_pct = round((roi_mask.histogram()[255] / float((cx1 - cx0) * (cy1 - cy0))) * 100.0, 4)
+        else:
+            roi_changed_pct = changed_pct
+    else:
+        roi_changed_pct = changed_pct
+
+    stroke_cov: float | None = None
+    if stroke_points_frame:
+        pts: list[tuple[float, float]] = []
+        for item_p in stroke_points_frame:
+            if isinstance(item_p, (list, tuple)) and item_p and isinstance(item_p[0], (list, tuple)):
+                pts.extend((float(sp[0]), float(sp[1])) for sp in item_p if len(sp) >= 2)
+            elif isinstance(item_p, (list, tuple)) and len(item_p) >= 2:
+                pts.append((float(item_p[0]), float(item_p[1])))
+        if len(pts) > 120:
+            step = len(pts) / 120.0
+            pts = [pts[min(len(pts) - 1, int(i * step))] for i in range(120)]
+        px_acc = mask.load()
+        hits = 0
+        valid = 0
+        for fx, fy in pts:
+            ix, iy = int(round(fx)), int(round(fy))
+            if not (0 <= ix < fw and 0 <= iy < fh):
+                continue
+            valid += 1
+            found = False
+            for dy in range(-3, 4):
+                yy = iy + dy
+                if 0 <= yy < fh:
+                    for dx in range(-3, 4):
+                        xx = ix + dx
+                        if 0 <= xx < fw and px_acc[xx, yy] > 0:
+                            found = True
+                            break
+                if found:
+                    break
+            if found:
+                hits += 1
+        stroke_cov = round((hits / float(max(1, valid))) * 100.0, 2)
+
+    popup_cand = False
+    if diff_bbox is not None and diff_bbox[2] >= 60 and diff_bbox[3] >= 28:
+        bx, by, bw, bh = diff_bbox
+        b_hist = mask.crop((bx, by, bx + bw, by + bh)).histogram()
+        if (b_hist[255] / float(max(1, bw * bh))) >= 0.18:
+            popup_cand = True
+
+    if roi_changed_pct < 0.08 or (stroke_cov is not None and stroke_cov < 6.0):
+        verdict = "no_visual_change_warning"
+        guidance = "WARNING: ~0.0% pixel change in target area — verify active tool, color, or window focus via inspect_menu."
+    elif stroke_cov is not None and stroke_cov < 35.0:
+        verdict = "stroke_partial_warning"
+        guidance = f"Partial stroke ({stroke_cov:.1f}% coverage) — inspect AFTER panel and undo with Ctrl+Z if incomplete."
+    elif popup_cand and stroke_points_frame is None:
+        verdict = "popup_or_menu_opened"
+        guidance = f"Menu/popup opened at {diff_bbox}. Read options in AFTER panel or call canvas.inspect_menu(target='popup')."
+    else:
+        verdict = "verified_visual_change"
+        guidance = f"Verified visual change ({roi_changed_pct:.2f}% ROI delta). Visually inspect AFTER panel (+ 100px grid)."
+
+    return {
+        "changed_pct": changed_pct,
+        "roi_changed_pct": roi_changed_pct,
+        "diff_bbox_frame": diff_bbox,
+        "stroke_coverage_pct": stroke_cov,
+        "popup_candidate": popup_cand,
+        "popup_opened": popup_cand,
+        "verdict": verdict,
+        "guidance": guidance,
+    }
+
+
+def _fallback_build_strip_jpeg(
+    before_rgb: Image.Image,
+    after_rgb: Image.Image,
+    roi_frame: tuple[int, int, int, int] | None = None,
+    diff_info: dict[str, Any] | None = None,
+    show_grid: bool = True,
+    jpeg_quality: int = 84,
+) -> tuple[str, dict[str, Any]]:
+    fw, fh = before_rgb.size
+    if after_rgb.size != (fw, fh):
+        after_rgb = after_rgb.resize((fw, fh), Image.Resampling.BILINEAR)
+    box_src = roi_frame
+    if box_src is None and isinstance((diff_info or {}).get("diff_bbox_frame"), list):
+        db = diff_info["diff_bbox_frame"]  # type: ignore[index]
+        if len(db) == 4:
+            box_src = (int(db[0]), int(db[1]), int(db[2]), int(db[3]))
+    if box_src is not None:
+        bx, by, bw, bh = box_src
+        cx = bx + bw // 2
+        cy = by + bh // 2
+        half_w = max(260, bw // 2 + 90)
+        half_h = max(190, bh // 2 + 90)
+        x0 = max(0, min(fw - min(fw, half_w * 2), cx - half_w))
+        y0 = max(0, min(fh - min(fh, half_h * 2), cy - half_h))
+        x1 = min(fw, x0 + half_w * 2)
+        y1 = min(fh, y0 + half_h * 2)
+    else:
+        x0, y0, x1, y1 = 0, 0, fw, fh
+
+    b_crop = before_rgb.crop((x0, y0, x1, y1)).convert("RGB")
+    a_crop = after_rgb.crop((x0, y0, x1, y1)).convert("RGB")
+    if show_grid:
+        dr = ImageDraw.Draw(a_crop)
+        font = _get_ruler_font()
+        start_gx = ((x0 // 100) + 1) * 100
+        for gx in range(start_gx, x1, 100):
+            lx = gx - x0
+            dr.line([(lx, 0), (lx, a_crop.height - 1)], fill=(56, 189, 248), width=1)
+            dr.text((lx + 2, 24), f"X={gx}", fill=(56, 189, 248), font=font)
+        start_gy = ((y0 // 100) + 1) * 100
+        for gy in range(start_gy, y1, 100):
+            ly = gy - y0
+            dr.line([(0, ly), (a_crop.width - 1, ly)], fill=(56, 189, 248), width=1)
+            dr.text((4, ly + 2), f"Y={gy}", fill=(56, 189, 248), font=font)
+
+    pw, ph = b_crop.size
+    strip = Image.new("RGB", (pw * 2 + 4, ph), (15, 23, 42))
+    strip.paste(b_crop, (0, 0))
+    strip.paste(a_crop, (pw + 4, 0))
+    buf = BytesIO()
+    strip.save(buf, format="JPEG", quality=jpeg_quality)
+    return base64.b64encode(buf.getvalue()).decode("ascii"), {
+        "crop_frame": [x0, y0, x1 - x0, y1 - y0],
+        "panel_size": [pw, ph],
+        "show_grid": show_grid,
+    }
 
 
 def _grab_native_crop_jpeg(
@@ -814,7 +1097,19 @@ def _win32_apis() -> tuple[Any, Any]:
         wintypes.LPARAM,
     ]
     u32.EnumChildWindows.restype = wintypes.BOOL
+    u32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+    u32.GetAncestor.restype = wintypes.HWND
+    u32.GetDesktopWindow.argtypes = []
+    u32.GetDesktopWindow.restype = wintypes.HWND
+    u32.GetShellWindow.argtypes = []
+    u32.GetShellWindow.restype = wintypes.HWND
+    u32.BringWindowToTop.argtypes = [wintypes.HWND]
+    u32.BringWindowToTop.restype = wintypes.BOOL
+    u32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+    u32.AttachThreadInput.restype = wintypes.BOOL
 
+    k32.GetCurrentThreadId.argtypes = []
+    k32.GetCurrentThreadId.restype = wintypes.DWORD
     k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     k32.OpenProcess.restype = wintypes.HANDLE
     k32.QueryFullProcessImageNameW.argtypes = [
@@ -2415,6 +2710,9 @@ class SpacediveSessionBridge:
         self._last_voice_prewarm_t: float = 0.0
         self._speculative_ax_cache: tuple[float, int, dict[str, Any]] | None = None
         self._speculative_window_cache: tuple[float, str, dict[str, Any]] | None = None
+        self._active_temporal_echo: dict[str, Any] | None = None
+        self._last_canvas_roi_frame: tuple[int, int, int, int] | None = None
+        self.last_menu_items_by_n: dict[int, dict[str, Any]] = {}
 
     def wake_capture(self, duration_s: float = 12.0) -> None:
         if self.capturer is not None:
@@ -3468,6 +3766,31 @@ class SpacediveSessionBridge:
                         with suppress(TypeError, ValueError):
                             batch_centers.append((float(pre_parsed.args["x"]), float(pre_parsed.args["y"])))
 
+        # Capture `before_snap` right BEFORE injecting the first GUI command when temporal echo is armed
+        techo = self._active_temporal_echo
+        if techo is not None and techo.get("before_snap") is None and frame is not None:
+            eff_first_mode = str((cmds[0].get("mode") if cmds else None) or self.mode)
+            if eff_first_mode in ("drive", "background"):
+                first_tbl = self._table_for_item(cmds[0]) if cmds else None
+                first_cmd = (
+                    parse_line(str(cmds[0].get("line", "")), width=frame.width, height=frame.height, elements=first_tbl)
+                    if cmds
+                    else None
+                )
+                if eff_first_mode == "drive" and isinstance(first_cmd, Command) and first_cmd.verb in ("draw_path", "two_point"):
+                    m_pre = Mapping.for_frame(frame)
+                    if first_cmd.verb == "draw_path" and "x" in first_cmd.args and "y" in first_cmd.args:
+                        fgx, fgy = m_pre.to_global(float(first_cmd.args["x"]), float(first_cmd.args["y"]))
+                        focus_pre = await asyncio.to_thread(_ensure_canvas_focus_at_phys, fgx, fgy)
+                        if focus_pre.get("activated"):
+                            await self._interruptible_sleep(0.055)
+                    elif first_cmd.verb == "two_point" and "x1" in first_cmd.args and "y1" in first_cmd.args:
+                        fgx, fgy = m_pre.to_global(float(first_cmd.args["x1"]), float(first_cmd.args["y1"]))
+                        focus_pre = await asyncio.to_thread(_ensure_canvas_focus_at_phys, fgx, fgy)
+                        if focus_pre.get("activated"):
+                            await self._interruptible_sleep(0.055)
+                techo["before_snap"] = await self._capture_before_snapshot()
+
         for item in cmds:
             cmd_id = str(item.get("cmd_id", ""))
             raw_line = str(item.get("line", ""))
@@ -3606,6 +3929,11 @@ class SpacediveSessionBridge:
                 if err_el is None and self.mode in ("drive", "background"):
                     should_push_state = True
                     async_state_target = (int(round(gcx)), int(round(gcy)))
+                    if self._active_temporal_echo is not None and parsed.verb != "el_point":
+                        self._active_temporal_echo["injected"] = True
+                        shot_el = mapping.to_shot(gcx, gcy)
+                        if shot_el is not None:
+                            self._note_temporal_click_roi(shot_el[0], shot_el[1], frame.width, frame.height)
                 results.append(
                     {
                         "cmd_id": cmd_id,
@@ -3791,13 +4119,26 @@ class SpacediveSessionBridge:
             if (
                 err is None
                 and self.mode in ("drive", "background")
-                and parsed.verb in ("open", "click", "double", "drag", "press", "wait", "move")
+                and parsed.verb in ("open", "click", "double", "drag", "press", "type", "scroll", "hold", "release", "wait", "move")
             ):
-                should_push_state = True
+                if parsed.verb not in ("type", "scroll", "hold", "release"):
+                    should_push_state = True
                 if self.mode == "background" and self.last_bg_target is not None:
                     async_state_target = self.last_bg_target
                 elif parsed.verb in ("click", "double") and target_global is not None:
                     async_state_target = (int(round(target_global[0])), int(round(target_global[1])))
+                if self._active_temporal_echo is not None and parsed.verb != "wait":
+                    self._active_temporal_echo["injected"] = True
+                    if parsed.verb == "drag" and all(k in parsed.args for k in ("x1", "y1", "x2", "y2")):
+                        dx1, dy1 = float(parsed.args["x1"]), float(parsed.args["y1"])
+                        dx2, dy2 = float(parsed.args["x2"]), float(parsed.args["y2"])
+                        d_roi, d_pts = _densify_frame_strokes([[(dx1, dy1), (dx2, dy2)]], frame.width, frame.height)
+                        if d_roi is not None:
+                            self._active_temporal_echo["rois"].append(d_roi)
+                        if d_pts:
+                            self._active_temporal_echo["stroke_pts"].extend(d_pts)
+                    elif isinstance(tgt, dict) and tgt.get("x") is not None and tgt.get("y") is not None:
+                        self._note_temporal_click_roi(int(round(float(tgt["x"]))), int(round(float(tgt["y"]))), frame.width, frame.height)
 
             res_entry: dict[str, Any] = {
                 "cmd_id": cmd_id,
@@ -3816,7 +4157,266 @@ class SpacediveSessionBridge:
         if should_push_state:
             asyncio.create_task(self._push_client_state_now(target_xy=async_state_target))
 
-    # ------------- v0.5 Windows 11 OS Symbiosis, Office Synergy & 120Hz Canvas Engine
+    # ------------- v0.6 Closed-Loop Temporal Stream, OS Symbiosis & 120Hz Canvas Engine
+    def _active_display(self, frame: Frame | None = None) -> DisplayGeometry:
+        f = frame or self.ring.newest()
+        if f is not None and f.display is not None:
+            return f.display
+        if self.capturer is not None:
+            return self.capturer.display
+        return pick_display(self.cfg.display)
+
+    def _note_temporal_click_roi(self, fx: int, fy: int, frame_w: int, frame_h: int) -> None:
+        te = self._active_temporal_echo
+        if te is None:
+            return
+        rx0 = max(0, fx - 180)
+        ry0 = max(0, fy - 140)
+        rx1 = min(frame_w, fx + 180)
+        ry1 = min(frame_h, fy + 260)
+        if rx1 > rx0 and ry1 > ry0:
+            te["rois"].append((rx0, ry0, rx1 - rx0, ry1 - ry0))
+            te["is_click_only"] = True
+
+    async def _capture_before_snapshot(self) -> dict[str, Any] | None:
+        """Capture immediate masked `before_snap` (`rgb` + `luma` + `bounds`) via `SpacediveSmartBackend`."""
+        self.wake_capture(14.0)
+        disp = self._active_display()
+        max_edge = int(getattr(self.cfg, "max_edge", 1920))
+        if self.smart_backend is not None and hasattr(self.smart_backend, "snapshot_frame"):
+            with suppress(Exception):
+                snap = await asyncio.to_thread(
+                    self.smart_backend.snapshot_frame,
+                    disp,
+                    max_edge,
+                    True,
+                )
+                if isinstance(snap, dict) and isinstance(snap.get("rgb"), Image.Image):
+                    return snap
+
+        # Fallback via DemandDrivenCapturer / newest masked frame
+        frame = await self._ensure_recent_frame(max_age_s=0.05)
+        if frame is None:
+            return None
+        try:
+            masked_jpeg = mask_jpeg_secure_rects(
+                frame.jpeg,
+                list(self.secure_rects),
+                Mapping.for_frame(frame),
+                jpeg_quality=int(getattr(self.cfg, "jpeg_quality", 82)),
+            )
+            with Image.open(BytesIO(masked_jpeg)) as im:
+                rgb = im.convert("RGB")
+            luma = rgb.convert("L").resize((96, 60), Image.Resampling.NEAREST)
+            return {
+                "ts": time.monotonic(),
+                "bounds": (int(disp.x), int(disp.y), int(disp.width_pt), int(disp.height_pt)),
+                "luma": luma,
+                "rgb": rgb,
+            }
+        except Exception:
+            return None
+
+    async def _push_rgb_to_ring(self, rgb_img: Image.Image, disp: DisplayGeometry) -> Frame | None:
+        """Push a freshly settled masked RGB snapshot into `self.ring` and stream to `Session`."""
+        try:
+            q = int(getattr(self.cfg, "jpeg_quality", 82))
+            jpeg_bytes = await asyncio.to_thread(encode_jpeg, rgb_img, q)
+            prev = self.ring.newest()
+            changed = prev is None or prev.jpeg != jpeg_bytes
+            f = Frame(
+                jpeg=jpeg_bytes,
+                width=rgb_img.width,
+                height=rgb_img.height,
+                t=self.clock.now(),
+                display=disp,
+                changed=changed,
+                meta={"backend": getattr(self.smart_backend, "name", "spacedive-smart")},
+            )
+            self.ring.push(f)
+            await self._send_frame_if_new(f)
+            return f
+        except Exception:
+            return None
+
+    async def _capture_settled_after_and_build_echo(
+        self,
+        before_snap: dict[str, Any] | None,
+        *,
+        roi_frame: tuple[int, int, int, int] | None = None,
+        stroke_points_frame: list[tuple[float, float]] | None = None,
+        show_grid: bool = True,
+        min_wait_ms: int = 75,
+        max_wait_ms: int = 240,
+        click_fallback_full: bool = False,
+    ) -> tuple[dict[str, Any], str, dict[str, Any]] | None:
+        """Wait for post-action animations/strokes to settle, compute temporal diff, and render `[BEFORE | AFTER]` JPEG."""
+        if not isinstance(before_snap, dict) or not isinstance(before_snap.get("rgb"), Image.Image):
+            return None
+        before_rgb: Image.Image = before_snap["rgb"]
+        before_luma = before_snap.get("luma")
+        disp = self._active_display()
+        max_edge = int(getattr(self.cfg, "max_edge", 1920))
+
+        after_rgb: Image.Image | None = None
+        settled_meta: dict[str, Any] = {}
+        if self.smart_backend is not None and hasattr(self.smart_backend, "wait_and_snapshot_settled"):
+            with suppress(Exception):
+                after_snap = await asyncio.to_thread(
+                    self.smart_backend.wait_and_snapshot_settled,
+                    disp,
+                    before_luma,
+                    max_edge,
+                    min_wait_ms,
+                    max_wait_ms,
+                )
+                if isinstance(after_snap, dict) and isinstance(after_snap.get("rgb"), Image.Image):
+                    after_rgb = after_snap["rgb"]
+                    settled_meta = {
+                        "settled": bool(after_snap.get("settled", True)),
+                        "settle_ms": round(float(after_snap.get("elapsed_ms", min_wait_ms)), 1),
+                    }
+
+        if after_rgb is None:
+            await asyncio.sleep(max(0.05, float(min_wait_ms) / 1000.0))
+            fb_after = await self._capture_before_snapshot()
+            if not isinstance(fb_after, dict) or not isinstance(fb_after.get("rgb"), Image.Image):
+                return None
+            after_rgb = fb_after["rgb"]
+            settled_meta = {"settled": True, "settle_ms": float(min_wait_ms)}
+
+        await self._push_rgb_to_ring(after_rgb, disp)
+
+        ts_mod = _get_temporal_stream_mod()
+        compute_fn = getattr(ts_mod, "compute_temporal_diff", None) or _fallback_compute_temporal_diff
+        strip_fn = getattr(ts_mod, "build_temporal_strip_jpeg", None) or _fallback_build_strip_jpeg
+
+        def _compute_and_render() -> tuple[dict[str, Any], str, dict[str, Any]]:
+            fw, fh = before_rgb.size
+            eff_roi = roi_frame
+            pts = stroke_points_frame if stroke_points_frame else None
+
+            diff_info = dict(compute_fn(before_rgb, after_rgb, roi_frame=eff_roi, stroke_points_frame=pts))
+
+            # Keyboard shortcut (e.g. `press control+z`) without command coords: zoom & evaluate local changed bbox
+            if pts is None and eff_roi is None:
+                db = diff_info.get("diff_bbox_frame")
+                if isinstance(db, list) and len(db) == 4 and (int(db[2]) * int(db[3])) >= 64:
+                    bx, by, bw, bh = int(db[0]), int(db[1]), int(db[2]), int(db[3])
+                    cx, cy = bx + bw // 2, by + bh // 2
+                    hw = max(120, bw // 2 + 24)
+                    hh = max(90, bh // 2 + 24)
+                    rx0 = max(0, min(fw - min(fw, hw * 2), cx - hw))
+                    ry0 = max(0, min(fh - min(fh, hh * 2), cy - hh))
+                    eff_roi = (rx0, ry0, min(fw - rx0, hw * 2), min(fh - ry0, hh * 2))
+                    diff_info = dict(compute_fn(before_rgb, after_rgb, roi_frame=eff_roi, stroke_points_frame=None))
+                elif self._last_canvas_roi_frame is not None:
+                    eff_roi = self._last_canvas_roi_frame
+
+            # Click opened a modal/panel outside the immediate button neighborhood: widen to diff_bbox_frame
+            elif (
+                pts is None
+                and click_fallback_full
+                and diff_info.get("verdict") == "no_visual_change_warning"
+                and float(diff_info.get("changed_pct") or 0.0) >= 0.08
+                and isinstance(diff_info.get("diff_bbox_frame"), list)
+            ):
+                eff_roi = None
+                diff_info = dict(compute_fn(before_rgb, after_rgb, roi_frame=None, stroke_points_frame=None))
+
+            diff_info.setdefault("popup_opened", bool(diff_info.get("popup_candidate")))
+            diff_info.update(settled_meta)
+            jpeg_b64, s_meta = strip_fn(
+                before_rgb,
+                after_rgb,
+                roi_frame=eff_roi,
+                diff_info=diff_info,
+                show_grid=show_grid,
+            )
+            if eff_roi is not None and pts is not None:
+                self._last_canvas_roi_frame = eff_roi
+            return diff_info, jpeg_b64, s_meta
+
+        return await asyncio.to_thread(_compute_and_render)
+
+    async def handle_temporal_begin(self, d: dict[str, Any]) -> None:
+        req_id = str(d.get("req_id", ""))
+        echo_id = str(d.get("echo_id", ""))
+        self._active_temporal_echo = {
+            "echo_id": echo_id,
+            "before_snap": None,
+            "rois": [],
+            "stroke_pts": [],
+            "injected": False,
+            "is_click_only": False,
+        }
+        if req_id and self.ws is not None:
+            with suppress(Exception):
+                await self.send_ws("temporal.result", req_id=req_id, result={"ok": True, "echo_id": echo_id})
+
+    async def handle_temporal_finish(self, d: dict[str, Any]) -> None:
+        req_id = str(d.get("req_id", ""))
+        echo_id = str(d.get("echo_id", ""))
+        if d.get("cancel") is True:
+            if self._active_temporal_echo and self._active_temporal_echo.get("echo_id") == echo_id:
+                self._active_temporal_echo = None
+            if req_id and self.ws is not None:
+                with suppress(Exception):
+                    await self.send_ws("temporal.result", req_id=req_id, result={"ok": False, "cancelled": True})
+            return
+
+        async with self._cmd_lock:
+            state = self._active_temporal_echo
+            if state is not None and (not echo_id or state.get("echo_id") == echo_id):
+                self._active_temporal_echo = None
+            else:
+                state = None
+
+        if (
+            state is None
+            or not state.get("injected")
+            or not isinstance(state.get("before_snap"), dict)
+        ):
+            if req_id and self.ws is not None:
+                with suppress(Exception):
+                    await self.send_ws("temporal.result", req_id=req_id, result={"ok": False, "skipped": True})
+            return
+
+        before_snap = state["before_snap"]
+        b_rgb: Image.Image = before_snap["rgb"]
+        fw, fh = b_rgb.size
+        rois: list[tuple[int, int, int, int]] = list(state.get("rois") or [])
+        stroke_pts: list[tuple[float, float]] = list(state.get("stroke_pts") or [])
+        combined_roi = _union_rois_frame(rois, fw, fh)
+        built = None
+        try:
+            built = await self._capture_settled_after_and_build_echo(
+                before_snap,
+                roi_frame=combined_roi,
+                stroke_points_frame=stroke_pts if stroke_pts else None,
+                show_grid=True,
+                min_wait_ms=75,
+                max_wait_ms=240,
+                click_fallback_full=bool(state.get("is_click_only") and not stroke_pts),
+            )
+        except Exception as exc:
+            log_err(f"handle_temporal_finish error: {exc}")
+
+        if built is None:
+            res_payload: dict[str, Any] = {"ok": False, "error": "temporal_echo_failed"}
+        else:
+            diff_meta, strip_b64, strip_meta = built
+            res_payload = {
+                "ok": True,
+                "echo_id": echo_id,
+                "temporal_verify": diff_meta,
+                "strip_meta": strip_meta,
+                "jpeg_b64": strip_b64,
+            }
+        if req_id and self.ws is not None:
+            with suppress(Exception):
+                await self.send_ws("temporal.result", req_id=req_id, result=res_payload)
+
     async def _ensure_recent_frame(self, max_age_s: float = 0.6) -> Frame | None:
         self.wake_capture(12.0)
         frame = self.ring.newest()
@@ -3974,8 +4574,26 @@ class SpacediveSessionBridge:
             self._apply_high_il_guard(True)
             return {"ok": False, "domain": "canvas", "action": "draw_path", "error": "uipi_elevated_window"}
 
+        fw_cur = int(f_eff.width) if f_eff is not None else 1920
+        fh_cur = int(f_eff.height) if f_eff is not None else 1200
+        stroke_roi, dense_stroke_pts = _densify_frame_strokes(frame_strokes, fw_cur, fh_cur)
+
         async def _run_drive_strokes() -> dict[str, Any]:
             import freefall.act.windows as _win_act
+
+            # CRITICAL Windows `WM_MOUSEACTIVATE` Auto-Canvas Focus Guard before `before_snap` & `LEFTDOWN`!
+            focus_info = await asyncio.to_thread(_ensure_canvas_focus_at_phys, first_pt[0], first_pt[1])
+            if focus_info.get("activated"):
+                if not await self._interruptible_sleep(0.055):
+                    return {"ok": False, "domain": "canvas", "action": "draw_path", "error": "stopped by kill switch"}
+                if _is_foreground_high_il_or_secure_desktop():
+                    self._apply_high_il_guard(True)
+                    return {"ok": False, "domain": "canvas", "action": "draw_path", "error": "uipi_elevated_window"}
+
+            batch_echo = self._active_temporal_echo if already_locked else None
+            local_before_snap: dict[str, Any] | None = None
+            if batch_echo is None:
+                local_before_snap = await self._capture_before_snapshot()
 
             dt_120hz = 1.0 / 120.0
             completed_strokes = 0
@@ -4081,14 +4699,38 @@ class SpacediveSessionBridge:
                 title="120Hz Vector Path",
                 detail=f"{completed_strokes} stroke(s) • {streamed_samples} samples",
             )
-            return {
+            out_dp: dict[str, Any] = {
                 "ok": True,
                 "domain": "canvas",
                 "action": "draw_path",
                 "mode": "drive",
                 "strokes": completed_strokes,
                 "samples": streamed_samples,
+                "focus_guard": focus_info,
             }
+            if batch_echo is not None:
+                batch_echo["injected"] = True
+                if stroke_roi is not None:
+                    batch_echo["rois"].append(stroke_roi)
+                if dense_stroke_pts:
+                    batch_echo["stroke_pts"].extend(dense_stroke_pts)
+            elif local_before_snap is not None:
+                echo_built = await self._capture_settled_after_and_build_echo(
+                    local_before_snap,
+                    roi_frame=stroke_roi,
+                    stroke_points_frame=dense_stroke_pts if dense_stroke_pts else None,
+                    show_grid=True,
+                    min_wait_ms=75,
+                    max_wait_ms=240,
+                )
+                if echo_built is not None:
+                    diff_meta, strip_b64, strip_meta = echo_built
+                    out_dp["temporal_verify"] = diff_meta
+                    out_dp["stroke_coverage_pct"] = diff_meta.get("stroke_coverage_pct")
+                    out_dp["verdict"] = diff_meta.get("verdict")
+                    out_dp["strip_meta"] = strip_meta
+                    out_dp["jpeg_b64"] = strip_b64
+            return out_dp
 
         if already_locked:
             return await _run_drive_strokes()
@@ -4198,7 +4840,29 @@ class SpacediveSessionBridge:
             "alt+v": "option+v",
         }
 
+        fw_tp = int(f_eff.width) if f_eff is not None else 1920
+        fh_tp = int(f_eff.height) if f_eff is not None else 1200
+        if tool_name in ("rectangle", "rect", "box", "zone"):
+            tp_strokes = [[(float(x1), float(y1)), (float(x2), float(y1)), (float(x2), float(y2)), (float(x1), float(y2)), (float(x1), float(y1))]]
+        else:
+            tp_strokes = [[(float(x1), float(y1)), (float(x2), float(y2))]]
+        tp_roi, tp_dense_pts = _densify_frame_strokes(tp_strokes, fw_tp, fh_tp)
+
         async def _run_two_point_drive() -> dict[str, Any]:
+            # CRITICAL Windows `WM_MOUSEACTIVATE` Auto-Canvas Focus Guard before `before_snap` & Anchor 1!
+            focus_info = await asyncio.to_thread(_ensure_canvas_focus_at_phys, gx1, gy1)
+            if focus_info.get("activated"):
+                if not await self._interruptible_sleep(0.055):
+                    return {"ok": False, "domain": "canvas", "action": "two_point", "error": "stopped by kill switch"}
+                if _is_foreground_high_il_or_secure_desktop():
+                    self._apply_high_il_guard(True)
+                    return {"ok": False, "domain": "canvas", "action": "two_point", "error": "uipi_elevated_window"}
+
+            batch_echo = self._active_temporal_echo if already_locked else None
+            local_before_snap: dict[str, Any] | None = None
+            if batch_echo is None:
+                local_before_snap = await self._capture_before_snapshot()
+
             chord = tool_hotkey_map.get(tool_name)
             if chord:
                 in_input, focus_desc = await self._is_text_or_order_input_focused()
@@ -4257,7 +4921,7 @@ class SpacediveSessionBridge:
                 title="2-Point CAD Placed",
                 detail=f"({x1},{y1}) → ({x2},{y2})" + (f" • {tool_name}" if tool_name else ""),
             )
-            return {
+            out_tp: dict[str, Any] = {
                 "ok": True,
                 "domain": "canvas",
                 "action": "two_point",
@@ -4265,12 +4929,747 @@ class SpacediveSessionBridge:
                 "tool": tool_name or "current",
                 "p1_phys": [round(gx1, 1), round(gy1, 1)],
                 "p2_phys": [round(gx2, 1), round(gy2, 1)],
+                "focus_guard": focus_info,
             }
+            if batch_echo is not None:
+                batch_echo["injected"] = True
+                if tp_roi is not None:
+                    batch_echo["rois"].append(tp_roi)
+                if tp_dense_pts:
+                    batch_echo["stroke_pts"].extend(tp_dense_pts)
+            elif local_before_snap is not None:
+                echo_built = await self._capture_settled_after_and_build_echo(
+                    local_before_snap,
+                    roi_frame=tp_roi,
+                    stroke_points_frame=tp_dense_pts if tp_dense_pts else None,
+                    show_grid=True,
+                    min_wait_ms=75,
+                    max_wait_ms=240,
+                )
+                if echo_built is not None:
+                    diff_meta, strip_b64, strip_meta = echo_built
+                    out_tp["temporal_verify"] = diff_meta
+                    out_tp["stroke_coverage_pct"] = diff_meta.get("stroke_coverage_pct")
+                    out_tp["verdict"] = diff_meta.get("verdict")
+                    out_tp["strip_meta"] = strip_meta
+                    out_tp["jpeg_b64"] = strip_b64
+            return out_tp
 
         if already_locked:
             return await _run_two_point_drive()
         async with self._cmd_lock:
             return await _run_two_point_drive()
+
+    async def _grab_native_region_rgb_safe(
+        self,
+        ox: int,
+        oy: int,
+        cw: int,
+        ch: int,
+        disp_bounds: tuple[int, int, int, int],
+    ) -> tuple[int, int, int, int, Image.Image] | None:
+        """Grab `1:1` physical masked `RGB` `PIL.Image` for `(ox, oy, cw, ch)` via `SpacediveSmartBackend` or fallback."""
+        if self.smart_backend is not None and hasattr(self.smart_backend, "grab_native_region_rgb"):
+            with suppress(Exception):
+                got = await asyncio.to_thread(
+                    self.smart_backend.grab_native_region_rgb,
+                    int(ox),
+                    int(oy),
+                    int(cw),
+                    int(ch),
+                    list(self.secure_rects),
+                    disp_bounds,
+                )
+                if (
+                    isinstance(got, tuple)
+                    and len(got) == 5
+                    and isinstance(got[4], Image.Image)
+                ):
+                    return int(got[0]), int(got[1]), int(got[2]), int(got[3]), got[4].convert("RGB")
+
+        cx_p = ox + cw * 0.5
+        cy_p = oy + ch * 0.5
+        patch = None
+        if self.smart_backend is not None and hasattr(self.smart_backend, "grab_native_patch"):
+            with suppress(Exception):
+                patch = await asyncio.to_thread(
+                    self.smart_backend.grab_native_patch,
+                    cx_p,
+                    cy_p,
+                    int(cw),
+                    int(ch),
+                    92,
+                    disp_bounds,
+                    list(self.secure_rects),
+                )
+        if patch is None:
+            patch = await asyncio.to_thread(
+                _grab_native_crop_jpeg,
+                cx_p,
+                cy_p,
+                int(cw),
+                int(ch),
+                disp_bounds,
+                list(self.secure_rects),
+                92,
+            )
+        if patch is None:
+            return None
+        pox, poy, pcw, pch, pb64 = patch
+        with Image.open(BytesIO(base64.b64decode(pb64))) as pim:
+            rgb_im = pim.convert("RGB")
+        return int(pox), int(poy), int(pcw), int(pch), rgb_im
+
+    async def _exec_canvas_inspect_menu(
+        self,
+        target: str = "",
+        target2: str = "",
+        limit: int = 15,
+    ) -> dict[str, Any]:
+        """1:1 HiDPI Toolbar/Ribbon/Popup Menu Inspector (`SpacediveUia.exe` `inspect_toolbar` + `#N` & `★ ACTIVE` Magnifier)."""
+        valid_regions = {"auto", "top", "left", "right", "popup", "all"}
+        raw_t = (target or "").strip()
+        raw_t2 = (target2 or "").strip()
+        if not raw_t:
+            region = "auto"
+            app_filter = raw_t2
+        elif raw_t.lower() in valid_regions:
+            region = raw_t.lower()
+            app_filter = raw_t2
+        elif not raw_t2:
+            region = "auto"
+            app_filter = raw_t
+        else:
+            region = "auto"
+            app_filter = raw_t2
+
+        max_items = 76 if int(limit or 15) <= 15 else max(1, min(80, int(limit)))
+        frame = await self._ensure_recent_frame(max_age_s=0.35)
+        disp = self._active_display(frame)
+        dx, dy, dw, dh = int(disp.x), int(disp.y), int(disp.width_pt), int(disp.height_pt)
+        disp_bounds = (dx, dy, dw, dh)
+        if frame is None:
+            mapping = Mapping(1920, 1200, dx, dy, dw, dh, disp.display_id)
+            frame_w, frame_h = 1920, 1200
+        else:
+            mapping = Mapping.for_frame(frame)
+            frame_w, frame_h = int(frame.width), int(frame.height)
+
+        target_hwnd = 0
+        win_title = ""
+        if app_filter:
+            target_hwnd, win_title = await self._resolve_window_for_background(app_filter)
+        elif self.mode == "background" and self.bg_target_hwnd > 0:
+            target_hwnd = int(self.bg_target_hwnd)
+            win_title = self.bg_target_title
+
+        uia_params: dict[str, Any] = {"region": region, "max_items": max_items}
+        if target_hwnd > 0:
+            uia_params["hwnd"] = int(target_hwnd)
+        elif app_filter:
+            uia_params["app"] = app_filter
+
+        resp = await self.uia.request("inspect_toolbar", timeout=3.0, **uia_params)
+        if not isinstance(resp, dict) or resp.get("ok") is not True:
+            # Graceful fallback via `ax_query` if `inspect_toolbar` is temporarily unavailable
+            ax_fb = await self._query_uia_ax_with_speculative_cache(target_hwnd)
+            if not isinstance(ax_fb, dict) or ax_fb.get("ok") is not True:
+                err_msg = str((resp or {}).get("error") or "inspect_toolbar_unavailable")
+                return {"ok": False, "domain": "canvas", "action": "inspect_menu", "error": err_msg}
+            fb_items: list[dict[str, Any]] = []
+            for r_el in (ax_fb.get("elements") or [])[:max_items]:
+                if not isinstance(r_el, dict) or r_el.get("is_password") is True:
+                    continue
+                rx, ry = int(r_el.get("x", 0)), int(r_el.get("y", 0))
+                rw, rh = int(r_el.get("w", 0)), int(r_el.get("h", 0))
+                if rw <= 2 or rh <= 2:
+                    continue
+                if region == "top" and (ry - dy) > int(dh * 0.32):
+                    continue
+                if region == "left" and (rx - dx) > int(dw * 0.24):
+                    continue
+                if region == "right" and (rx + rw - dx) < int(dw * 0.72):
+                    continue
+                nm = str(r_el.get("title") or "")
+                hp = str(r_el.get("help") or "")
+                aid = str(r_el.get("id") or "")
+                lbl = nm or hp or aid
+                fb_items.append(
+                    {
+                        "name": nm,
+                        "help_text": hp,
+                        "automation_id": aid,
+                        "accelerator": "",
+                        "role": str(r_el.get("role") or "Button"),
+                        "label": lbl,
+                        "is_selected": False,
+                        "is_expanded": False,
+                        "rect": [rx, ry, rw, rh],
+                    }
+                )
+            resp = {
+                "ok": True,
+                "items": fb_items,
+                "open_popups": [],
+                "secure_rects": ax_fb.get("secure_rects") or [],
+            }
+
+        if "secure_rects" in resp:
+            self._update_secure_rects_from_uia(resp.get("secure_rects"), from_full_scan=True)
+
+        raw_items = [it for it in (resp.get("items") or []) if isinstance(it, dict)]
+        raw_popups = [pp for pp in (resp.get("open_popups") or []) if isinstance(pp, dict)]
+
+        norm_items: list[dict[str, Any]] = []
+        item_boxes_phys: list[tuple[int, int, int, int]] = []
+        for it in raw_items[:max_items]:
+            raw_r = it.get("rect_phys") if isinstance(it.get("rect_phys"), (list, tuple)) else it.get("rect")
+            if not isinstance(raw_r, (list, tuple)) or len(raw_r) < 4:
+                continue
+            try:
+                rx, ry, rw, rh = int(round(float(raw_r[0]))), int(round(float(raw_r[1]))), int(round(float(raw_r[2]))), int(round(float(raw_r[3])))
+            except (TypeError, ValueError):
+                continue
+            if rw <= 1 or rh <= 1:
+                continue
+            item_boxes_phys.append((rx, ry, rw, rh))
+            nm = spacedive_win_patch.sanitize_untrusted_uia_text(it.get("name") or "", max_len=100)
+            hp = spacedive_win_patch.sanitize_untrusted_uia_text(it.get("help_text") or it.get("help") or "", max_len=140)
+            aid = spacedive_win_patch.sanitize_untrusted_uia_text(it.get("automation_id") or it.get("id") or "", max_len=100)
+            acc = spacedive_win_patch.sanitize_untrusted_uia_text(it.get("accelerator") or "", max_len=48)
+            role = spacedive_win_patch.sanitize_untrusted_uia_text(it.get("role") or "Button", max_len=48) or "Button"
+            lbl = spacedive_win_patch.sanitize_untrusted_uia_text(it.get("label") or nm or hp or aid, max_len=100)
+            norm_items.append(
+                {
+                    "name": nm,
+                    "help_text": hp,
+                    "automation_id": aid,
+                    "accelerator": acc,
+                    "role": role,
+                    "label": lbl,
+                    "is_selected": bool(it.get("is_selected", False)),
+                    "is_expanded": bool(it.get("is_expanded", False)),
+                    "rect": [rx, ry, rw, rh],
+                    "rect_phys": [rx, ry, rw, rh],
+                }
+            )
+
+        clean_popups: list[dict[str, Any]] = []
+        for pp in raw_popups[:12]:
+            pr = pp.get("rect")
+            p_rect: list[int] | None = None
+            if isinstance(pr, (list, tuple)) and len(pr) >= 4:
+                with suppress(TypeError, ValueError):
+                    px, py, pw, ph = int(round(float(pr[0]))), int(round(float(pr[1]))), int(round(float(pr[2]))), int(round(float(pr[3])))
+                    if pw > 2 and ph > 2:
+                        p_rect = [px, py, pw, ph]
+                        item_boxes_phys.append((px, py, pw, ph))
+            clean_popups.append(
+                {
+                    "hwnd": int(pp.get("hwnd") or 0),
+                    "class_name": spacedive_win_patch.sanitize_untrusted_uia_text(pp.get("class_name") or "", max_len=64),
+                    "title": spacedive_win_patch.sanitize_untrusted_uia_text(pp.get("title") or "", max_len=100),
+                    **({"rect_phys": p_rect} if p_rect else {}),
+                }
+            )
+
+        crop_r = resp.get("crop_rect_phys")
+        ox, oy, cw, ch = dx, dy, dw, min(dh, max(220, int(dh * 0.26)))
+        if isinstance(crop_r, (list, tuple)) and len(crop_r) >= 4:
+            with suppress(TypeError, ValueError):
+                cox, coy, ccw, cch = int(round(float(crop_r[0]))), int(round(float(crop_r[1]))), int(round(float(crop_r[2]))), int(round(float(crop_r[3])))
+                if ccw >= 64 and cch >= 40:
+                    ox = max(dx, min(dx + dw - 64, cox))
+                    oy = max(dy, min(dy + dh - 40, coy))
+                    cw = max(64, min(dx + dw - ox, ccw))
+                    ch = max(40, min(dy + dh - oy, cch))
+        elif item_boxes_phys:
+            bx0 = max(dx, min(b[0] for b in item_boxes_phys) - 24)
+            by0 = max(dy, min(b[1] for b in item_boxes_phys) - 28)
+            bx1 = min(dx + dw, max(b[0] + b[2] for b in item_boxes_phys) + 24)
+            by1 = min(dy + dh, max(b[1] + b[3] for b in item_boxes_phys) + 24)
+            if bx1 - bx0 >= 64 and by1 - by0 >= 40:
+                ox, oy, cw, ch = bx0, by0, bx1 - bx0, by1 - by0
+
+        grabbed_rgb = await self._grab_native_region_rgb_safe(ox, oy, cw, ch, disp_bounds)
+        if grabbed_rgb is None:
+            return {"ok": False, "domain": "canvas", "action": "inspect_menu", "error": "menu_crop_capture_failed"}
+        act_ox, act_oy, act_cw, act_ch, native_rgb = grabbed_rgb
+
+        sx_scale = float(mapping.shot_w) / max(1.0, float(mapping.width_pt))
+        sy_scale = float(mapping.shot_h) / max(1.0, float(mapping.height_pt))
+        frame_scale = (sx_scale, sy_scale, float(mapping.origin_x), float(mapping.origin_y))
+
+        ts_mod = _get_temporal_stream_mod()
+        mag_fn = getattr(ts_mod, "build_menu_magnifier_jpeg", None)
+
+        def _render_magnifier() -> tuple[str, list[dict[str, Any]]]:
+            if callable(mag_fn):
+                return mag_fn(native_rgb, (act_ox, act_oy), norm_items, frame_scale, 88)
+            # Fallback badge renderer if `temporal_stream.py` is absent
+            canvas_im = native_rgb.copy()
+            dr = ImageDraw.Draw(canvas_im)
+            font = _get_ruler_font()
+            out_list: list[dict[str, Any]] = []
+            for idx_m, m_it in enumerate(norm_items, 1):
+                rx, ry, rw, rh = m_it["rect_phys"]
+                lx, ly = rx - act_ox, ry - act_oy
+                sel = bool(m_it.get("is_selected"))
+                col = (16, 185, 129) if sel else (56, 189, 248)
+                if 0 <= lx < act_cw and 0 <= ly < act_ch:
+                    dr.rectangle([lx, ly, min(act_cw - 1, lx + rw), min(act_ch - 1, ly + rh)], outline=col, width=2 if sel else 1)
+                    tag = f"#{idx_m} ★" if sel else f"#{idx_m}"
+                    by_tag = max(0, ly - 15) if ly >= 16 else min(act_ch - 15, ly + 1)
+                    tw = 7 * len(tag) + 6
+                    bx_tag = max(0, min(act_cw - tw - 1, lx))
+                    dr.rectangle([bx_tag, by_tag, bx_tag + tw, by_tag + 14], fill=(15, 23, 42), outline=col, width=1)
+                    dr.text((bx_tag + 3, by_tag + 1), tag, fill=(248, 250, 252), font=font)
+                out_list.append({**m_it, "n": idx_m, "index": idx_m, "tag": f"#{idx_m}"})
+            buf = BytesIO()
+            canvas_im.save(buf, format="JPEG", quality=88)
+            return base64.b64encode(buf.getvalue()).decode("ascii"), out_list
+
+        mag_b64, raw_enriched = await asyncio.to_thread(_render_magnifier)
+
+        # Guarantee exact `n` (1:1 with stamped `#1..#N` badge), `frame_rect`, `frame_center: [fx, fy]`, and `#N` cache!
+        enriched_items: list[dict[str, Any]] = []
+        active_tools: list[dict[str, Any]] = []
+        self.last_menu_items_by_n.clear()
+        self._ax_table_seq += 1
+        menu_tbl = _BridgeElementTable(f"menu_{self._ax_table_seq}")
+
+        src_for_enrich = raw_enriched if isinstance(raw_enriched, list) else norm_items
+        for seq_i, it_e in enumerate(src_for_enrich, 1):
+            if not isinstance(it_e, dict):
+                continue
+            idx = int(it_e.get("index") or it_e.get("n") or seq_i)
+            r_phys = it_e.get("rect_phys") or it_e.get("rect") or [0, 0, 16, 16]
+            rx, ry, rw, rh = int(r_phys[0]), int(r_phys[1]), int(r_phys[2]), int(r_phys[3])
+            pcx = rx + rw * 0.5
+            pcy = ry + rh * 0.5
+            shot_c = mapping.to_shot(pcx, pcy)
+            sr = scale_rect_to_frame(float(rx), float(ry), float(rw), float(rh), mapping)
+            if shot_c is not None:
+                fcx, fcy = int(shot_c[0]), int(shot_c[1])
+            elif sr is not None:
+                fcx, fcy = int(sr[0] + sr[2] // 2), int(sr[1] + sr[3] // 2)
+            else:
+                fcx = max(0, min(frame_w - 1, int(round((pcx - dx) * sx_scale))))
+                fcy = max(0, min(frame_h - 1, int(round((pcy - dy) * sy_scale))))
+            f_rect = [sr[0], sr[1], sr[2], sr[3]] if sr is not None else [max(0, fcx - 8), max(0, fcy - 8), 16, 16]
+
+            lbl_s = str(it_e.get("label") or it_e.get("name") or it_e.get("help_text") or it_e.get("automation_id") or "")
+            nm_s = str(it_e.get("name") or "")
+            hp_s = str(it_e.get("help_text") or "")
+            aid_s = str(it_e.get("automation_id") or "")
+            acc_s = str(it_e.get("accelerator") or "")
+            role_s = str(it_e.get("role") or "Button")
+            is_sel = bool(it_e.get("is_selected", False))
+            is_exp = bool(it_e.get("is_expanded", False))
+
+            merged_item: dict[str, Any] = {
+                **it_e,
+                "n": idx,
+                "index": idx,
+                "tag": f"#{idx}",
+                "label": lbl_s,
+                "name": nm_s,
+                "help_text": hp_s,
+                "automation_id": aid_s,
+                "accelerator": acc_s,
+                "role": role_s,
+                "is_selected": is_sel,
+                "is_expanded": is_exp,
+                "rect_phys": [rx, ry, rw, rh],
+                "frame_rect": f_rect,
+                "rect_frame": f_rect,
+                "frame_center": [fcx, fcy],
+                "phys_center": [round(pcx, 1), round(pcy, 1)],
+            }
+            enriched_items.append(merged_item)
+            self.last_menu_items_by_n[idx] = merged_item
+            menu_tbl.by_n[idx] = {
+                "role": normalize_ax_query_role(role_s),
+                "title": lbl_s,
+                "help": hp_s,
+                "id": aid_s,
+                "x": f_rect[0],
+                "y": f_rect[1],
+                "w": f_rect[2],
+                "h": f_rect[3],
+                "enabled": True,
+            }
+            menu_tbl.phys_by_n[idx] = {
+                "x": float(rx),
+                "y": float(ry),
+                "w": float(rw),
+                "h": float(rh),
+                "role": normalize_ax_query_role(role_s),
+                "title": lbl_s,
+                "auto_id": aid_s,
+            }
+            if is_sel:
+                active_tools.append(
+                    {
+                        "n": idx,
+                        "tag": f"#{idx}",
+                        "label": lbl_s or aid_s or f"#{idx}",
+                        "automation_id": aid_s,
+                        "frame_center": [fcx, fcy],
+                        "status": "★ ACTIVE",
+                    }
+                )
+
+        if menu_tbl.by_n:
+            self.element_tables[menu_tbl.table] = menu_tbl
+            self.latest_table_id = menu_tbl.table
+            while len(self.element_tables) > 10:
+                self.element_tables.pop(next(iter(self.element_tables)), None)
+
+        win_label = spacedive_win_patch.sanitize_untrusted_uia_text(
+            resp.get("window_title") or win_title or _quick_frontmost_app_name(),
+            max_len=120,
+        )
+        return {
+            "ok": True,
+            "domain": "canvas",
+            "action": "inspect_menu",
+            "region": region,
+            "window": win_label,
+            "table_id": menu_tbl.table if menu_tbl.by_n else "",
+            "origin_phys": [act_ox, act_oy],
+            "size_phys": [act_cw, act_ch],
+            "frame_size": [frame_w, frame_h],
+            "count": len(enriched_items),
+            "active_tools": active_tools,
+            "open_popups": clean_popups,
+            "items": enriched_items,
+            "jpeg_b64": mag_b64,
+        }
+
+    async def _exec_canvas_hover_probe(
+        self,
+        target: str = "",
+        value: str = "",
+        eff_mode: str = "drive",
+    ) -> dict[str, Any]:
+        """Glide cursor (`120Hz`), hold `360ms` to trigger native tooltip, read `SpacediveUia` `read_tooltips`, and return `1:1` `560x320` crop."""
+        frame = await self._ensure_recent_frame(max_age_s=0.35)
+        disp = self._active_display(frame)
+        dx, dy, dw, dh = int(disp.x), int(disp.y), int(disp.width_pt), int(disp.height_pt)
+        disp_bounds = (dx, dy, dw, dh)
+        if frame is None:
+            mapping = Mapping(1920, 1200, dx, dy, dw, dh, disp.display_id)
+            frame_w, frame_h = 1920, 1200
+        else:
+            mapping = Mapping.for_frame(frame)
+            frame_w, frame_h = int(frame.width), int(frame.height)
+
+        fx: float | None = None
+        fy: float | None = None
+        gx: float | None = None
+        gy: float | None = None
+        matched_label = ""
+
+        # 1. Check `value="X,Y"` or `target="X,Y"`
+        for coord_src in ((value or "").strip(), (target or "").strip()):
+            if not coord_src:
+                continue
+            m_tag = re.fullmatch(r"#(\d{1,3})", coord_src)
+            if m_tag:
+                idx_n = int(m_tag.group(1))
+                cached_it = self.last_menu_items_by_n.get(idx_n)
+                if cached_it is not None:
+                    fc = cached_it.get("frame_center") or [0, 0]
+                    pc = cached_it.get("phys_center") or [0.0, 0.0]
+                    fx, fy = float(fc[0]), float(fc[1])
+                    gx, gy = float(pc[0]), float(pc[1])
+                    matched_label = str(cached_it.get("label") or f"#{idx_n}")
+                    break
+            toks = [t for t in re.split(r"[\s,]+", coord_src) if t]
+            if len(toks) == 2:
+                try:
+                    cand_x, cand_y = float(toks[0]), float(toks[1])
+                    if math.isfinite(cand_x) and math.isfinite(cand_y):
+                        fx, fy = cand_x, cand_y
+                        gx, gy = mapping.to_global(fx, fy)
+                        break
+                except ValueError:
+                    pass
+
+        # 2. Check `target="button description"` against cached `inspect_menu` items + live UIA `ax_query`
+        if (gx is None or gy is None) and (target or "").strip():
+            q_low = target.strip().lower()
+            for idx_n, m_it in self.last_menu_items_by_n.items():
+                hay = " ".join(
+                    str(m_it.get(k) or "") for k in ("label", "name", "help_text", "automation_id")
+                ).lower()
+                if q_low in hay:
+                    fc = m_it.get("frame_center") or [0, 0]
+                    pc = m_it.get("phys_center") or [0.0, 0.0]
+                    fx, fy = float(fc[0]), float(fc[1])
+                    gx, gy = float(pc[0]), float(pc[1])
+                    matched_label = str(m_it.get("label") or f"#{idx_n}")
+                    break
+
+            if gx is None or gy is None:
+                ax_resp = await self._query_uia_ax_with_speculative_cache(0)
+                if isinstance(ax_resp, dict) and ax_resp.get("ok") is True:
+                    for el in ax_resp.get("elements") or []:
+                        if not isinstance(el, dict) or el.get("is_password") is True:
+                            continue
+                        hay_el = " ".join(str(el.get(k) or "") for k in ("title", "help", "id")).lower()
+                        if q_low in hay_el and float(el.get("w", 0)) > 1 and float(el.get("h", 0)) > 1:
+                            gx = float(el["x"]) + float(el["w"]) * 0.5
+                            gy = float(el["y"]) + float(el["h"]) * 0.5
+                            shot_xy = mapping.to_shot(gx, gy)
+                            fx, fy = (float(shot_xy[0]), float(shot_xy[1])) if shot_xy else (0.0, 0.0)
+                            matched_label = spacedive_win_patch.sanitize_untrusted_uia_text(
+                                el.get("title") or el.get("help") or el.get("id") or target,
+                                max_len=80,
+                            )
+                            break
+
+        if gx is None or gy is None or fx is None or fy is None:
+            return {
+                "ok": False,
+                "domain": "canvas",
+                "action": "hover_probe",
+                "error": 'hover_probe requires value="X,Y" (frame px), "#N", or a visible target description',
+            }
+
+        if _draw_overlaps_secure_rect({"x": gx, "y": gy}, self.secure_rects):
+            return {"ok": False, "domain": "canvas", "action": "hover_probe", "error": "draw_secure_field"}
+
+        emit_ui(
+            "fly",
+            x=round(gx, 1),
+            y=round(gy, 1),
+            ripple=False,
+            hold_s=1.1,
+            summary=f"Hover probe {matched_label or f'({int(round(fx))},{int(round(fy))})'}",
+        )
+        self.last_tip = (gx, gy)
+
+        if eff_mode == "drive":
+            if _is_foreground_high_il_or_secure_desktop():
+                self._apply_high_il_guard(True)
+                return {"ok": False, "domain": "canvas", "action": "hover_probe", "error": "uipi_elevated_window"}
+            async with self._cmd_lock:
+                x0, y0 = _safe_cursor_position() or self.last_tip
+                dur = self._flight_dur(x0, y0, gx, gy)
+                glided = await self._glide_physical_cursor(gx, gy, dur)
+                if not glided:
+                    err_g = "uipi_elevated_window" if self._last_uipi_error else "stopped by kill switch"
+                    return {"ok": False, "domain": "canvas", "action": "hover_probe", "error": err_g}
+                # Hold 360ms so Win32/XAML/Qt/Chromium tooltip materializes
+                if not await self._interruptible_sleep(0.365):
+                    return {"ok": False, "domain": "canvas", "action": "hover_probe", "error": "stopped by kill switch"}
+        else:
+            await asyncio.sleep(0.06)
+
+        ix_p, iy_p = int(round(gx)), int(round(gy))
+        tt_resp = await self.uia.request("read_tooltips", timeout=1.5, x=ix_p, y=iy_p)
+        if isinstance(tt_resp, dict) and "secure_rects" in tt_resp:
+            self._update_secure_rects_from_uia(tt_resp.get("secure_rects"))
+
+        clean_tooltips: list[dict[str, Any]] = []
+        clean_popups: list[dict[str, Any]] = []
+        if isinstance(tt_resp, dict) and tt_resp.get("ok") is True:
+            for tt in (tt_resp.get("tooltips") or [])[:12]:
+                if isinstance(tt, dict):
+                    txt = spacedive_win_patch.sanitize_untrusted_uia_text(tt.get("text") or tt.get("title") or "", max_len=200)
+                    if txt:
+                        entry_tt: dict[str, Any] = {"text": txt}
+                        if isinstance(tt.get("rect"), (list, tuple)) and len(tt["rect"]) >= 4:
+                            entry_tt["rect_phys"] = [int(round(float(v))) for v in tt["rect"][:4]]
+                        clean_tooltips.append(entry_tt)
+                elif isinstance(tt, str) and tt.strip():
+                    clean_tooltips.append({"text": spacedive_win_patch.sanitize_untrusted_uia_text(tt, max_len=200)})
+            for pp in (tt_resp.get("open_popups") or [])[:10]:
+                if isinstance(pp, dict):
+                    clean_popups.append(
+                        {
+                            "hwnd": int(pp.get("hwnd") or 0),
+                            "class_name": spacedive_win_patch.sanitize_untrusted_uia_text(pp.get("class_name") or "", max_len=64),
+                            "title": spacedive_win_patch.sanitize_untrusted_uia_text(pp.get("title") or "", max_len=120),
+                            **(
+                                {"rect_phys": [int(round(float(v))) for v in pp["rect"][:4]]}
+                                if isinstance(pp.get("rect"), (list, tuple)) and len(pp["rect"]) >= 4
+                                else {}
+                            ),
+                        }
+                    )
+
+        el_at_info: dict[str, Any] | None = None
+        el_resp = await self.uia.request("element_at", timeout=0.9, lock_timeout=0.25, x=ix_p, y=iy_p, depth=2)
+        if isinstance(el_resp, dict) and el_resp.get("ok") is True:
+            chain = [c for c in (el_resp.get("chain") or []) if isinstance(c, dict)]
+            if chain:
+                top_c = chain[0]
+                el_at_info = {
+                    "role": spacedive_win_patch.sanitize_untrusted_uia_text(top_c.get("role") or "", max_len=48),
+                    "title": spacedive_win_patch.sanitize_untrusted_uia_text(top_c.get("title") or "", max_len=120),
+                    **(
+                        {"help_text": spacedive_win_patch.sanitize_untrusted_uia_text(top_c.get("help") or top_c.get("help_text") or "", max_len=140)}
+                        if (top_c.get("help") or top_c.get("help_text"))
+                        else {}
+                    ),
+                    **(
+                        {"automation_id": spacedive_win_patch.sanitize_untrusted_uia_text(top_c.get("id") or top_c.get("automation_id") or "", max_len=100)}
+                        if (top_c.get("id") or top_c.get("automation_id"))
+                        else {}
+                    ),
+                }
+
+        # Crop `1:1` physical `560x320` patch centered at `(gx, gy)` masked by `self.secure_rects`
+        crop_got: tuple[int, int, int, int, str] | None = None
+        if self.smart_backend is not None and hasattr(self.smart_backend, "grab_native_patch"):
+            with suppress(Exception):
+                crop_got = await asyncio.to_thread(
+                    self.smart_backend.grab_native_patch,
+                    gx,
+                    gy,
+                    560,
+                    320,
+                    88,
+                    disp_bounds,
+                    list(self.secure_rects),
+                )
+        if crop_got is None:
+            crop_got = await asyncio.to_thread(
+                _grab_native_crop_jpeg,
+                gx,
+                gy,
+                560,
+                320,
+                disp_bounds,
+                list(self.secure_rects),
+                88,
+            )
+        if crop_got is None:
+            return {"ok": False, "domain": "canvas", "action": "hover_probe", "error": "hover_crop_capture_failed"}
+
+        cox, coy, ccw, cch, crop_b64 = crop_got
+        return {
+            "ok": True,
+            "domain": "canvas",
+            "action": "hover_probe",
+            "mode": eff_mode,
+            "frame_xy": [int(round(fx)), int(round(fy))],
+            "phys_xy": [round(gx, 1), round(gy, 1)],
+            **({"matched_target": matched_label} if matched_label else {}),
+            "crop_origin_phys": [cox, coy],
+            "crop_size_phys": [ccw, cch],
+            "tooltips": clean_tooltips,
+            "open_popups": clean_popups,
+            **({"element_at": el_at_info} if el_at_info else {}),
+            "jpeg_b64": crop_b64,
+        }
+
+    async def _exec_canvas_verify_canvas(
+        self,
+        value: str = "",
+        amount: float = -1.0,
+    ) -> dict[str, Any]:
+        """Grab fresh masked frame and stamp AI-only spatial coordinate grid (`step_px=100` in frame px)."""
+        snap = await self._capture_before_snapshot()
+        if not isinstance(snap, dict) or not isinstance(snap.get("rgb"), Image.Image):
+            return {"ok": False, "domain": "canvas", "action": "verify_canvas", "error": "canvas_capture_failed"}
+
+        frame_rgb: Image.Image = snap["rgb"]
+        fw, fh = frame_rgb.size
+        disp = self._active_display()
+        await self._push_rgb_to_ring(frame_rgb, disp)
+        mapping = Mapping(fw, fh, disp.x, disp.y, disp.width_pt, disp.height_pt, disp.display_id)
+
+        roi_frame: tuple[int, int, int, int] | None = None
+        clean_val = (value or "").strip()
+        if clean_val:
+            toks = [t for t in re.split(r"[\s,]+", clean_val) if t]
+            if len(toks) != 4:
+                return {
+                    "ok": False,
+                    "domain": "canvas",
+                    "action": "verify_canvas",
+                    "error": 'verify_canvas value expects optional "X,Y,W,H" in frame px',
+                }
+            try:
+                rx = max(0, min(fw - 16, int(round(float(toks[0])))))
+                ry = max(0, min(fh - 16, int(round(float(toks[1])))))
+                rw = max(16, min(fw - rx, int(round(float(toks[2])))))
+                rh = max(16, min(fh - ry, int(round(float(toks[3])))))
+                roi_frame = (rx, ry, rw, rh)
+            except ValueError:
+                return {"ok": False, "domain": "canvas", "action": "verify_canvas", "error": "invalid verify_canvas ROI"}
+
+        step_px = max(25, min(400, int(round(amount)))) if (amount is not None and amount >= 25) else 100
+        ts_mod = _get_temporal_stream_mod()
+        grid_fn = getattr(ts_mod, "build_canvas_grid_jpeg", None)
+
+        def _render_grid() -> tuple[str, dict[str, Any]]:
+            if callable(grid_fn):
+                return grid_fn(frame_rgb, roi_frame=roi_frame, step_px=step_px, jpeg_quality=86)
+            x0, y0, cw, ch = roi_frame if roi_frame is not None else (0, 0, fw, fh)
+            sub = frame_rgb.crop((x0, y0, x0 + cw, y0 + ch)).convert("RGB")
+            dr = ImageDraw.Draw(sub)
+            font = _get_ruler_font()
+            start_gx = ((x0 // step_px) + (1 if x0 % step_px else 0)) * step_px
+            for gx in range(start_gx, x0 + cw, step_px):
+                lx = gx - x0
+                dr.line([(lx, 0), (lx, ch - 1)], fill=(56, 189, 248), width=1)
+                if lx >= 4:
+                    dr.rectangle([lx + 2, 2, min(cw - 1, lx + 46), 16], fill=(15, 23, 42))
+                    dr.text((lx + 4, 2), f"X={gx}", fill=(248, 250, 252), font=font)
+            start_gy = ((y0 // step_px) + (1 if y0 % step_px else 0)) * step_px
+            for gy in range(start_gy, y0 + ch, step_px):
+                ly = gy - y0
+                dr.line([(0, ly), (cw - 1, ly)], fill=(56, 189, 248), width=1)
+                if ly >= 4:
+                    dr.rectangle([2, ly + 2, min(cw - 1, 48), min(ch - 1, ly + 16)], fill=(15, 23, 42))
+                    dr.text((4, ly + 2), f"Y={gy}", fill=(248, 250, 252), font=font)
+            buf = BytesIO()
+            sub.save(buf, format="JPEG", quality=86)
+            return base64.b64encode(buf.getvalue()).decode("ascii"), {
+                "roi_frame": [x0, y0, cw, ch],
+                "step_px": step_px,
+            }
+
+        grid_b64, grid_meta = await asyncio.to_thread(_render_grid)
+
+        u32, k32 = _win32_apis()
+        fg = int(self.bg_target_hwnd) if (self.mode == "background" and self.bg_target_hwnd > 0) else int(u32.GetForegroundWindow() or 0)
+        win_frame_rect: list[int] | None = None
+        win_title = ""
+        if fg and u32.IsWindowVisible(fg) and not u32.IsIconic(fg):
+            _, pname, fpath = _hwnd_proc_info(u32, k32, fg)
+            if not _is_spacedive_own_process(pname, fpath):
+                win_title = spacedive_win_patch.sanitize_untrusted_uia_text(_hwnd_title(u32, fg) or pname, max_len=120)
+                rc = wintypes.RECT()
+                if u32.GetWindowRect(fg, ctypes.byref(rc)):
+                    sr = scale_rect_to_frame(
+                        float(rc.left),
+                        float(rc.top),
+                        float(max(0, rc.right - rc.left)),
+                        float(max(0, rc.bottom - rc.top)),
+                        mapping,
+                    )
+                    if sr is not None:
+                        win_frame_rect = [sr[0], sr[1], sr[2], sr[3]]
+
+        return {
+            "ok": True,
+            "domain": "canvas",
+            "action": "verify_canvas",
+            "frame_size": [fw, fh],
+            "display_phys": [int(disp.width_pt), int(disp.height_pt)],
+            "roi_frame": list(roi_frame) if roi_frame is not None else [0, 0, fw, fh],
+            "step_px": step_px,
+            **({"window": win_title} if win_title else {}),
+            **({"window_frame_rect": win_frame_rect} if win_frame_rect else {}),
+            "grid_meta": grid_meta,
+            "jpeg_b64": grid_b64,
+        }
 
     async def _exec_canvas_tv_timeframe(self, raw_interval: str, eff_mode: str) -> dict[str, Any]:
         interval = (raw_interval or "").strip()
@@ -4650,6 +6049,12 @@ class SpacediveSessionBridge:
                     res = await self._exec_canvas_draw_path(value, mode=eff_mode)
                 elif action == "two_point":
                     res = await self._exec_canvas_two_point(value, target=target, mode=eff_mode)
+                elif action in ("inspect_menu", "inspect_toolbar"):
+                    res = await self._exec_canvas_inspect_menu(target, target2, limit)
+                elif action == "hover_probe":
+                    res = await self._exec_canvas_hover_probe(target, value, eff_mode)
+                elif action == "verify_canvas":
+                    res = await self._exec_canvas_verify_canvas(value, amount)
                 elif action == "tv_timeframe":
                     res = await self._exec_canvas_tv_timeframe(value or target, eff_mode)
                 elif action == "chart_crop":
@@ -4822,7 +6227,7 @@ class SpacediveSessionBridge:
                         }
                     await self.send_ws(
                         "session.create",
-                        client="Spacedive/0.5.0",
+                        client="Spacedive/0.6.0",
                         platform="windows",
                         mode=self.mode,
                         modes=list(VALID_MODES),
@@ -4833,6 +6238,7 @@ class SpacediveSessionBridge:
                             "ax.elements.win",
                             "native.crop",
                             "os.call",
+                            "temporal.echo",
                             "routines",
                             "live",
                             "voice.out",
@@ -4981,6 +6387,10 @@ class SpacediveSessionBridge:
                                 asyncio.create_task(self.handle_native_crop(dict(d)))
                             elif kind == "os.call":
                                 asyncio.create_task(self.handle_os_call(dict(d)))
+                            elif kind == "temporal.begin":
+                                asyncio.create_task(self.handle_temporal_begin(dict(d)))
+                            elif kind == "temporal.finish":
+                                asyncio.create_task(self.handle_temporal_finish(dict(d)))
                     finally:
                         pump_task.cancel()
                         state_task.cancel()

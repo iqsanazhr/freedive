@@ -82,7 +82,7 @@ $uiaOutExe   = Join-Path $binDir "SpacediveUia.exe"
 $uiaSrc      = Join-Path $root "src\SpacediveUiaServer.cs"
 $osBridgeSrc = Join-Path $root "src\SpacediveOsBridge.cs"
 
-Write-Host "Compiling SpacediveUia.exe x64 (Native COM CUIAutomation8 + SetWinEventHook + All-Window IsPassword + Post-Action Escalation + v0.5 OS Symbiosis Bridge)..."
+Write-Host "Compiling SpacediveUia.exe x64 (Native COM CUIAutomation8 + SetWinEventHook + All-Window IsPassword + v0.6 Menu/Tooltip Inspector + OS Symbiosis Bridge)..."
 & $csc /nologo /target:exe /platform:x64 /optimize+ `
     "/out:$uiaOutExe" `
     /r:System.dll `

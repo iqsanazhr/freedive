@@ -366,11 +366,62 @@ namespace Spacedive
             IUIAutomationElement GetElement(int index);
         }
 
+        [ComImport, Guid("619be086-1f4e-4ee4-bafa-210128738730"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        internal interface IUIAutomationExpandCollapsePattern
+        {
+            void Expand();
+            void Collapse();
+            int CurrentExpandCollapseState { get; }
+            int CachedExpandCollapseState { get; }
+        }
+
+        [ComImport, Guid("a8efa66a-0fda-421a-9194-38021f3578ea"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        internal interface IUIAutomationSelectionItemPattern
+        {
+            void Select();
+            void AddToSelection();
+            void RemoveFromSelection();
+            int CurrentIsSelected { get; }
+            IUIAutomationElement CurrentSelectionContainer { get; }
+            int CachedIsSelected { get; }
+            IUIAutomationElement CachedSelectionContainer { get; }
+        }
+
+        [ComImport, Guid("94cf8058-9b8d-4ab9-8bfd-4cd0a33c8c70"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        internal interface IUIAutomationTogglePattern
+        {
+            void Toggle();
+            int CurrentToggleState { get; }
+            int CachedToggleState { get; }
+        }
+
         [ComImport, Guid("828055ad-355b-4435-86d5-3b51c14a9b1b"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
         internal interface IUIAutomationLegacyIAccessiblePattern
         {
             void Select(int flagsSelect);
             void DoDefaultAction();
+            void SetValue([In, MarshalAs(UnmanagedType.LPWStr)] string szValue);
+            int CurrentChildId { get; }
+            string CurrentName { [return: MarshalAs(UnmanagedType.BStr)] get; }
+            string CurrentValue { [return: MarshalAs(UnmanagedType.BStr)] get; }
+            string CurrentDescription { [return: MarshalAs(UnmanagedType.BStr)] get; }
+            uint CurrentRole { get; }
+            uint CurrentState { get; }
+            string CurrentHelp { [return: MarshalAs(UnmanagedType.BStr)] get; }
+            string CurrentKeyboardShortcut { [return: MarshalAs(UnmanagedType.BStr)] get; }
+            IUIAutomationElementArray GetCurrentSelection();
+            string CurrentDefaultAction { [return: MarshalAs(UnmanagedType.BStr)] get; }
+            int CachedChildId { get; }
+            string CachedName { [return: MarshalAs(UnmanagedType.BStr)] get; }
+            string CachedValue { [return: MarshalAs(UnmanagedType.BStr)] get; }
+            string CachedDescription { [return: MarshalAs(UnmanagedType.BStr)] get; }
+            uint CachedRole { get; }
+            uint CachedState { get; }
+            string CachedHelp { [return: MarshalAs(UnmanagedType.BStr)] get; }
+            string CachedKeyboardShortcut { [return: MarshalAs(UnmanagedType.BStr)] get; }
+            IUIAutomationElementArray GetCachedSelection();
+            string CachedDefaultAction { [return: MarshalAs(UnmanagedType.BStr)] get; }
+            IntPtr GetIAccessible();
         }
 
         [ComImport, Guid("4042c624-389c-4afc-a630-9df854a541fc"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -529,7 +580,10 @@ namespace Spacedive
         internal const int UIA_BoundingRectanglePropertyId = 30001;
         internal const int UIA_ProcessIdPropertyId = 30002;
         internal const int UIA_ControlTypePropertyId = 30003;
+        internal const int UIA_LocalizedControlTypePropertyId = 30004;
         internal const int UIA_NamePropertyId = 30005;
+        internal const int UIA_AcceleratorKeyPropertyId = 30006;
+        internal const int UIA_AccessKeyPropertyId = 30007;
         internal const int UIA_HasKeyboardFocusPropertyId = 30008;
         internal const int UIA_IsKeyboardFocusablePropertyId = 30009;
         internal const int UIA_IsEnabledPropertyId = 30010;
@@ -539,15 +593,31 @@ namespace Spacedive
         internal const int UIA_IsPasswordPropertyId = 30019;
         internal const int UIA_NativeWindowHandlePropertyId = 30020;
         internal const int UIA_IsOffscreenPropertyId = 30022;
+        internal const int UIA_IsExpandCollapsePatternAvailablePropertyId = 30028;
         internal const int UIA_IsInvokePatternAvailablePropertyId = 30031;
         internal const int UIA_IsSelectionItemPatternAvailablePropertyId = 30036;
         internal const int UIA_IsTextPatternAvailablePropertyId = 30040;
         internal const int UIA_IsTogglePatternAvailablePropertyId = 30041;
         internal const int UIA_ValueValuePropertyId = 30045;
+        internal const int UIA_ExpandCollapseExpandCollapseStatePropertyId = 30070;
+        internal const int UIA_SelectionItemIsSelectedPropertyId = 30079;
+        internal const int UIA_ToggleToggleStatePropertyId = 30086;
+        internal const int UIA_IsLegacyIAccessiblePatternAvailablePropertyId = 30090;
+        internal const int UIA_LegacyIAccessibleNamePropertyId = 30092;
+        internal const int UIA_LegacyIAccessibleDescriptionPropertyId = 30094;
+        internal const int UIA_LegacyIAccessibleStatePropertyId = 30096;
+        internal const int UIA_LegacyIAccessibleHelpPropertyId = 30097;
+        internal const int UIA_LegacyIAccessibleKeyboardShortcutPropertyId = 30098;
+        internal const int UIA_AriaRolePropertyId = 30101;
+        internal const int UIA_AriaPropertiesPropertyId = 30102;
+        internal const int UIA_FullDescriptionPropertyId = 30159;
         internal const int UIA_IsDialogPropertyId = 30174;
 
         // UIA Pattern IDs
+        internal const int UIA_ExpandCollapsePatternId = 10005;
+        internal const int UIA_SelectionItemPatternId = 10010;
         internal const int UIA_TextPatternId = 10014;
+        internal const int UIA_TogglePatternId = 10015;
         internal const int UIA_LegacyIAccessiblePatternId = 10018;
 
         // UIA TreeScope
@@ -617,10 +687,21 @@ namespace Spacedive
         private const uint DESKTOP_READOBJECTS = 0x0001;
         private const int ERROR_ACCESS_DENIED = 5;
 
+        private const int DWMWA_EXTENDED_FRAME_BOUNDS = 9;
         private const int DWMWA_CLOAKED = 14;
         private const int SW_RESTORE = 9;
         private const int GWL_STYLE = -16;
+        private const int GWL_EXSTYLE = -20;
         private const uint WS_POPUP = 0x80000000u;
+        private const uint WS_EX_TOPMOST = 0x00000008u;
+        private const uint WS_EX_TOOLWINDOW = 0x00000080u;
+        private const uint WS_EX_NOACTIVATE = 0x08000000u;
+        private const uint WM_GETTEXT = 0x000Du;
+        private const uint SMTO_ABORTIFHUNG = 0x0002u;
+        private const int SM_XVIRTUALSCREEN = 76;
+        private const int SM_YVIRTUALSCREEN = 77;
+        private const int SM_CXVIRTUALSCREEN = 78;
+        private const int SM_CYVIRTUALSCREEN = 79;
         private const int ES_PASSWORD = 0x0020;
         private const uint GW_OWNER = 4;
         private const uint GA_ROOT = 2;
@@ -852,6 +933,25 @@ namespace Spacedive
         [DllImport("dwmapi.dll")]
         private static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
 
+        [DllImport("dwmapi.dll", EntryPoint = "DwmGetWindowAttribute")]
+        private static extern int DwmGetWindowAttributeRect(IntPtr hwnd, int dwAttribute, out RECT pvAttribute, int cbAttribute);
+
+        [DllImport("user32.dll")]
+        private static extern int GetSystemMetrics(int nIndex);
+
+        [DllImport("user32.dll")]
+        private static extern bool GetCursorPos(out POINT lpPoint);
+
+        [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr SendMessageTimeoutStringW(
+            IntPtr hWnd,
+            uint Msg,
+            IntPtr wParam,
+            StringBuilder lParam,
+            uint fuFlags,
+            uint uTimeout,
+            out UIntPtr lpdwResult);
+
         [DllImport("kernel32.dll")]
         private static extern uint GetCurrentThreadId();
 
@@ -961,6 +1061,16 @@ namespace Spacedive
         private static NativeUiaCom.IUIAutomationCondition TlsPwdTrueCond;
         [ThreadStatic]
         private static NativeUiaCom.IUIAutomationCacheRequest TlsFocusCacheReq;
+        [ThreadStatic]
+        private static NativeUiaCom.IUIAutomationCacheRequest TlsToolbarSubtreeCacheReq;
+        [ThreadStatic]
+        private static NativeUiaCom.IUIAutomationCacheRequest TlsToolbarFastWebCacheReq;
+        [ThreadStatic]
+        private static NativeUiaCom.IUIAutomationCacheRequest TlsPopupRawSubtreeCacheReq;
+        [ThreadStatic]
+        private static NativeUiaCom.IUIAutomationCacheRequest TlsLivePatternProbeCacheReq;
+        [ThreadStatic]
+        private static NativeUiaCom.IUIAutomationCacheRequest TlsTooltipPointCacheReq;
 
         // ------------------------------------------------------------------
         // Ref-counted MtaWorkItem (0 ManualResetEvent leak + bounded threads)
@@ -1262,6 +1372,57 @@ namespace Spacedive
                 TlsPwdCacheReq = pwdReq;
                 TlsPwdTrueCond = pwdCond;
                 TlsFocusCacheReq = focusReq;
+
+                NativeUiaCom.IUIAutomationCondition rawFilter = uia.RawViewCondition;
+
+                var tbSubReq = uia.CreateCacheRequest();
+                AddToolbarSubtreeProperties(tbSubReq);
+                tbSubReq.TreeFilter = ctrlFilter;
+                tbSubReq.TreeScope = NativeUiaCom.TreeScope_Subtree;
+                tbSubReq.AutomationElementMode = NativeUiaCom.AutomationElementMode_None;
+
+                var popRawReq = uia.CreateCacheRequest();
+                AddToolbarSubtreeProperties(popRawReq);
+                popRawReq.TreeFilter = rawFilter;
+                popRawReq.TreeScope = NativeUiaCom.TreeScope_Subtree;
+                popRawReq.AutomationElementMode = NativeUiaCom.AutomationElementMode_None;
+
+                var livePatReq = uia.CreateCacheRequest();
+                AddToolbarSubtreeProperties(livePatReq);
+                livePatReq.AddPattern(NativeUiaCom.UIA_ExpandCollapsePatternId);
+                livePatReq.AddPattern(NativeUiaCom.UIA_SelectionItemPatternId);
+                livePatReq.AddPattern(NativeUiaCom.UIA_TogglePatternId);
+                livePatReq.AddPattern(NativeUiaCom.UIA_LegacyIAccessiblePatternId);
+                livePatReq.TreeFilter = rawFilter;
+                livePatReq.TreeScope = NativeUiaCom.TreeScope_Element;
+                livePatReq.AutomationElementMode = NativeUiaCom.AutomationElementMode_Full;
+
+                var ttPtReq = uia.CreateCacheRequest();
+                ttPtReq.AddProperty(NativeUiaCom.UIA_ProcessIdPropertyId);
+                ttPtReq.AddProperty(NativeUiaCom.UIA_ControlTypePropertyId);
+                ttPtReq.AddProperty(NativeUiaCom.UIA_NamePropertyId);
+                ttPtReq.AddProperty(NativeUiaCom.UIA_HelpTextPropertyId);
+                ttPtReq.AddProperty(NativeUiaCom.UIA_FullDescriptionPropertyId);
+                ttPtReq.AddProperty(NativeUiaCom.UIA_ClassNamePropertyId);
+                ttPtReq.AddProperty(NativeUiaCom.UIA_AriaRolePropertyId);
+                ttPtReq.AddProperty(NativeUiaCom.UIA_IsPasswordPropertyId);
+                ttPtReq.AddProperty(NativeUiaCom.UIA_IsOffscreenPropertyId);
+                ttPtReq.AddProperty(NativeUiaCom.UIA_BoundingRectanglePropertyId);
+                ttPtReq.TreeFilter = rawFilter;
+                ttPtReq.TreeScope = NativeUiaCom.TreeScope_Element;
+                ttPtReq.AutomationElementMode = NativeUiaCom.AutomationElementMode_Full;
+
+                var tbFastWebReq = uia.CreateCacheRequest();
+                AddToolbarFastNativeProperties(tbFastWebReq);
+                tbFastWebReq.TreeFilter = ctrlFilter;
+                tbFastWebReq.TreeScope = NativeUiaCom.TreeScope_Subtree;
+                tbFastWebReq.AutomationElementMode = NativeUiaCom.AutomationElementMode_None;
+
+                TlsToolbarSubtreeCacheReq = tbSubReq;
+                TlsToolbarFastWebCacheReq = tbFastWebReq;
+                TlsPopupRawSubtreeCacheReq = popRawReq;
+                TlsLivePatternProbeCacheReq = livePatReq;
+                TlsTooltipPointCacheReq = ttPtReq;
                 TlsNativeUia = uia;
             }
             catch
@@ -1270,6 +1431,36 @@ namespace Spacedive
             }
 
             return TlsNativeUia;
+        }
+
+        private static void AddToolbarFastNativeProperties(NativeUiaCom.IUIAutomationCacheRequest cr)
+        {
+            AddCoreSubtreeProperties(cr);
+            cr.AddProperty(NativeUiaCom.UIA_LocalizedControlTypePropertyId);
+            cr.AddProperty(NativeUiaCom.UIA_AcceleratorKeyPropertyId);
+            cr.AddProperty(NativeUiaCom.UIA_AccessKeyPropertyId);
+            cr.AddProperty(NativeUiaCom.UIA_NativeWindowHandlePropertyId);
+            cr.AddProperty(NativeUiaCom.UIA_IsExpandCollapsePatternAvailablePropertyId);
+            cr.AddProperty(NativeUiaCom.UIA_IsInvokePatternAvailablePropertyId);
+            cr.AddProperty(NativeUiaCom.UIA_IsSelectionItemPatternAvailablePropertyId);
+            cr.AddProperty(NativeUiaCom.UIA_IsTogglePatternAvailablePropertyId);
+            cr.AddProperty(NativeUiaCom.UIA_ExpandCollapseExpandCollapseStatePropertyId);
+            cr.AddProperty(NativeUiaCom.UIA_SelectionItemIsSelectedPropertyId);
+            cr.AddProperty(NativeUiaCom.UIA_ToggleToggleStatePropertyId);
+            cr.AddProperty(NativeUiaCom.UIA_AriaRolePropertyId);
+            cr.AddProperty(NativeUiaCom.UIA_AriaPropertiesPropertyId);
+            cr.AddProperty(NativeUiaCom.UIA_FullDescriptionPropertyId);
+        }
+
+        private static void AddToolbarSubtreeProperties(NativeUiaCom.IUIAutomationCacheRequest cr)
+        {
+            AddToolbarFastNativeProperties(cr);
+            cr.AddProperty(NativeUiaCom.UIA_IsLegacyIAccessiblePatternAvailablePropertyId);
+            cr.AddProperty(NativeUiaCom.UIA_LegacyIAccessibleNamePropertyId);
+            cr.AddProperty(NativeUiaCom.UIA_LegacyIAccessibleDescriptionPropertyId);
+            cr.AddProperty(NativeUiaCom.UIA_LegacyIAccessibleStatePropertyId);
+            cr.AddProperty(NativeUiaCom.UIA_LegacyIAccessibleHelpPropertyId);
+            cr.AddProperty(NativeUiaCom.UIA_LegacyIAccessibleKeyboardShortcutPropertyId);
         }
 
         private static void AddCoreSubtreeProperties(NativeUiaCom.IUIAutomationCacheRequest cr)
@@ -1420,6 +1611,8 @@ namespace Spacedive
         {
             if (op == "state") return 1400;
             if (op == "ax_query") return 1600;
+            if (op == "inspect_toolbar") return 950;
+            if (op == "read_tooltips") return 450;
             if (op == "find_window" || op == "selected_text" || op == "ping") return 750;
             if (op == "os" || op == "office") return 2400;
             return 1900;
@@ -3599,6 +3792,2109 @@ namespace Spacedive
                 .Add("elements", elementsList)
                 .Add("secure_rects", secureRectsList)
                 .Add("elapsed_ms", elapsed);
+        }
+
+        // ------------------------------------------------------------------
+        // 3b. op="inspect_toolbar" & op="read_tooltips" (v0.6.0 Native COM CUIAutomation8)
+        // ------------------------------------------------------------------
+        private sealed class DetectedPopupInfo
+        {
+            public IntPtr Hwnd;
+            public string ClassName;
+            public int X;
+            public int Y;
+            public int W;
+            public int H;
+            public string Title;
+            public bool IsTopLevelHwnd;
+        }
+
+        private sealed class ToolbarItemCandidate
+        {
+            public string Name;
+            public string HelpText;
+            public string AutomationId;
+            public string Accelerator;
+            public string Role;
+            public string Label;
+            public bool IsSelected;
+            public bool IsExpanded;
+            public bool Enabled;
+            public bool InPopup;
+            public bool InExplicitToolbar;
+            public bool IsCaptionChrome;
+            public int X;
+            public int Y;
+            public int W;
+            public int H;
+            public int PriorityTier;
+        }
+
+        private struct ToolbarBfsNode
+        {
+            public NativeUiaCom.IUIAutomationElement Element;
+            public int Depth;
+            public bool InPopup;
+            public bool InExplicitToolbar;
+            public bool InsidePopupRoot;
+        }
+
+        private static string GetCachedStringProp(NativeUiaCom.IUIAutomationElement el, int propId)
+        {
+            if (el == null) return "";
+            object val = null;
+            try
+            {
+                val = el.GetCachedPropertyValueEx(propId, 1);
+                string s = val as string;
+                return s ?? "";
+            }
+            catch
+            {
+                return "";
+            }
+            finally
+            {
+                if (val != null && Marshal.IsComObject(val))
+                    NativeUiaCom.SafeRelease(val);
+            }
+        }
+
+        private static int GetCachedIntProp(NativeUiaCom.IUIAutomationElement el, int propId, int fallback)
+        {
+            if (el == null) return fallback;
+            object val = null;
+            try
+            {
+                val = el.GetCachedPropertyValueEx(propId, 1);
+                if (val == null || Marshal.IsComObject(val)) return fallback;
+                if (val is int) return (int)val;
+                if (val is uint) return unchecked((int)(uint)val);
+                if (val is bool) return ((bool)val) ? 1 : 0;
+                if (val is short) return (short)val;
+                return fallback;
+            }
+            catch
+            {
+                return fallback;
+            }
+            finally
+            {
+                if (val != null && Marshal.IsComObject(val))
+                    NativeUiaCom.SafeRelease(val);
+            }
+        }
+
+        private static bool GetCachedBoolProp(NativeUiaCom.IUIAutomationElement el, int propId)
+        {
+            return GetCachedIntProp(el, propId, 0) != 0;
+        }
+
+        private static bool GetVisiblePhysicalWindowRect(IntPtr hwnd, out RECT r)
+        {
+            r = new RECT();
+            if (hwnd == IntPtr.Zero) return false;
+            try
+            {
+                RECT dr;
+                if (DwmGetWindowAttributeRect(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, out dr, Marshal.SizeOf(typeof(RECT))) == 0)
+                {
+                    if ((dr.Right - dr.Left) >= 16 && (dr.Bottom - dr.Top) >= 14)
+                    {
+                        r = dr;
+                        return true;
+                    }
+                }
+            }
+            catch { }
+            return GetWindowRect(hwnd, out r) && (r.Right - r.Left) > 0 && (r.Bottom - r.Top) > 0;
+        }
+
+        private static void GetVirtualScreenBounds(out int vx, out int vy, out int vw, out int vh)
+        {
+            vx = 0;
+            vy = 0;
+            vw = 2880;
+            vh = 1800;
+            try
+            {
+                int cw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+                int ch = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+                if (cw >= 320 && ch >= 240)
+                {
+                    vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+                    vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+                    vw = cw;
+                    vh = ch;
+                }
+            }
+            catch { }
+        }
+
+        private static string ReadWindowTextHungSafe(IntPtr hwnd, uint timeoutMs)
+        {
+            if (hwnd == IntPtr.Zero) return "";
+            try
+            {
+                var sbFast = new StringBuilder(512);
+                int fastGot = InternalGetWindowText(hwnd, sbFast, sbFast.Capacity);
+                if (fastGot > 0)
+                {
+                    string fastTxt = CleanHumanText(sbFast.ToString(0, fastGot));
+                    if (!string.IsNullOrEmpty(fastTxt))
+                        return fastTxt;
+                }
+
+                if (IsHungAppWindow(hwnd))
+                    return "";
+
+                var sb = new StringBuilder(512);
+                UIntPtr res;
+                IntPtr ok = SendMessageTimeoutStringW(
+                    hwnd,
+                    WM_GETTEXT,
+                    new IntPtr(sb.Capacity),
+                    sb,
+                    SMTO_ABORTIFHUNG,
+                    timeoutMs,
+                    out res);
+                if (ok != IntPtr.Zero && sb.Length > 0)
+                {
+                    return CleanHumanText(sb.ToString());
+                }
+            }
+            catch { }
+            return "";
+        }
+
+        internal static string CleanHumanText(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return "";
+            var sb = new StringBuilder(raw.Length);
+            bool prevSpace = true;
+            for (int i = 0; i < raw.Length; i++)
+            {
+                char c = raw[i];
+                // Strip Private Use Area icon font glyphs (Segoe MDL2 / Segoe Fluent Icons U+E000..U+F8FF) and zero-width chars
+                if ((c >= '\uE000' && c <= '\uF8FF') || c == '\u200B' || c == '\u200C' || c == '\u200D' || c == '\uFEFF')
+                    continue;
+                if (c < 32 || char.IsWhiteSpace(c))
+                {
+                    if (!prevSpace)
+                    {
+                        sb.Append(' ');
+                        prevSpace = true;
+                    }
+                    continue;
+                }
+                sb.Append(c);
+                prevSpace = false;
+            }
+            while (sb.Length > 0 && sb[sb.Length - 1] == ' ')
+                sb.Length--;
+            return sb.ToString();
+        }
+
+        private static string ExtractPrimaryTooltipLine(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return "";
+            int start = 0;
+            for (int i = 0; i <= raw.Length; i++)
+            {
+                if (i == raw.Length || raw[i] == '\r' || raw[i] == '\n')
+                {
+                    if (i > start)
+                    {
+                        string line = CleanHumanText(raw.Substring(start, i - start));
+                        if (!string.IsNullOrEmpty(line))
+                        {
+                            return line.Length > 96 ? line.Substring(0, 96).Trim() : line;
+                        }
+                    }
+                    start = i + 1;
+                }
+            }
+            string fb = CleanHumanText(raw);
+            return fb.Length > 96 ? fb.Substring(0, 96).Trim() : fb;
+        }
+
+        private static bool IsTrailingControlSuffixWord(string w)
+        {
+            if (string.IsNullOrEmpty(w)) return false;
+            return string.Equals(w, "Button", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(w, "Btn", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(w, "Tool", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(w, "Item", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(w, "Split", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(w, "Toggle", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(w, "Control", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(w, "Icon", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(w, "Radio", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(w, "AppBar", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(w, "Command", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(w, "Element", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool IsKnownUppercaseAcronym(string w)
+        {
+            if (string.IsNullOrEmpty(w)) return false;
+            return string.Equals(w, "AI", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(w, "UI", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(w, "2D", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(w, "3D", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(w, "PDF", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(w, "PNG", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(w, "JPG", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(w, "JPEG", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(w, "SVG", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(w, "RGB", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(w, "HEX", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(w, "URL", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(w, "OCR", StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static string HumanizeAutomationId(string rawId)
+        {
+            if (string.IsNullOrEmpty(rawId)) return "";
+            string s = rawId.Trim();
+            if (s.Length == 0 || s.Length > 120) return "";
+            if (s[0] == '{' && s[s.Length - 1] == '}') return "";
+
+            // Strip namespace/path qualifier if present (e.g. "Microsoft.Paint.PencilButton" -> "PencilButton")
+            int lastSep = Math.Max(s.LastIndexOf('.'), Math.Max(s.LastIndexOf('/'), s.LastIndexOf(':')));
+            if (lastSep >= 0 && lastSep + 1 < s.Length)
+            {
+                string tail = s.Substring(lastSep + 1).Trim();
+                if (tail.Length >= 2) s = tail;
+            }
+
+            // Reject pure numeric IDs or hex/GUID noise
+            bool hasAlpha = false;
+            int hexOrHyphen = 0;
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) hasAlpha = true;
+                if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || c == '-')
+                    hexOrHyphen++;
+            }
+            if (!hasAlpha) return "";
+            if (s.Length >= 24 && hexOrHyphen == s.Length) return "";
+
+            // Strip common technical prefixes
+            string[] sepPrefixes = new string[] { "PART_", "m_btn_", "m_btn", "m_", "btn_", "ico_", "cmd_", "chk_", "rdo_", "mnu_", "tab_", "tool_", "item_", "id_" };
+            for (int p = 0; p < sepPrefixes.Length; p++)
+            {
+                string pref = sepPrefixes[p];
+                if (s.Length > pref.Length && s.StartsWith(pref, StringComparison.OrdinalIgnoreCase))
+                {
+                    s = s.Substring(pref.Length);
+                    break;
+                }
+            }
+            string[] camelPrefixes = new string[] { "btn", "cmd", "chk", "rdo", "mnu", "ico" };
+            for (int p = 0; p < camelPrefixes.Length; p++)
+            {
+                string pref = camelPrefixes[p];
+                if (s.Length > pref.Length + 1 &&
+                    s.StartsWith(pref, StringComparison.Ordinal) &&
+                    char.IsUpper(s[pref.Length]))
+                {
+                    s = s.Substring(pref.Length);
+                    break;
+                }
+            }
+
+            // Tokenize on '_', '-', whitespace, CamelCase, and letter<->digit boundaries
+            var words = new List<string>(8);
+            var cur = new StringBuilder(24);
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                if (c == '_' || c == '-' || char.IsWhiteSpace(c))
+                {
+                    if (cur.Length > 0)
+                    {
+                        words.Add(cur.ToString());
+                        cur.Length = 0;
+                    }
+                    continue;
+                }
+
+                if (cur.Length > 0)
+                {
+                    char prev = cur[cur.Length - 1];
+                    bool prevLower = char.IsLower(prev);
+                    bool prevUpper = char.IsUpper(prev);
+                    bool prevDigit = char.IsDigit(prev);
+                    bool curUpper = char.IsUpper(c);
+                    bool curDigit = char.IsDigit(c);
+                    bool nextLower = (i + 1 < s.Length) && char.IsLower(s[i + 1]);
+
+                    bool splitHere =
+                        (prevLower && curUpper) ||
+                        (prevDigit && !curDigit && !(cur.Length == 1 && (c == 'D' || c == 'd'))) ||
+                        (!prevDigit && curDigit) ||
+                        (prevUpper && curUpper && nextLower && cur.Length > 1);
+
+                    if (splitHere)
+                    {
+                        words.Add(cur.ToString());
+                        cur.Length = 0;
+                    }
+                }
+                cur.Append(c);
+            }
+            if (cur.Length > 0)
+                words.Add(cur.ToString());
+
+            // Strip trailing UI control class suffixes (e.g. "FillWithColorButton" -> "Fill with color", "BrushesSplitButton" -> "Brushes")
+            while (words.Count > 1 && IsTrailingControlSuffixWord(words[words.Count - 1]))
+            {
+                words.RemoveAt(words.Count - 1);
+            }
+            while (words.Count > 1 &&
+                   (string.Equals(words[0], "Button", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(words[0], "Tool", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(words[0], "Item", StringComparison.OrdinalIgnoreCase)))
+            {
+                words.RemoveAt(0);
+            }
+
+            if (words.Count == 0) return "";
+            if (words.Count == 1)
+            {
+                bool onlyDigits = true;
+                for (int i = 0; i < words[0].Length; i++)
+                {
+                    if (!char.IsDigit(words[0][i])) { onlyDigits = false; break; }
+                }
+                if (onlyDigits || IsTrailingControlSuffixWord(words[0]))
+                    return "";
+            }
+
+            var outSb = new StringBuilder(32);
+            for (int i = 0; i < words.Count; i++)
+            {
+                string w = words[i];
+                if (string.IsNullOrEmpty(w)) continue;
+                if (outSb.Length > 0) outSb.Append(' ');
+
+                if (IsKnownUppercaseAcronym(w) || (w.Length >= 2 && w.Length <= 4 && string.Equals(w, w.ToUpperInvariant(), StringComparison.Ordinal) && !string.Equals(w, rawId, StringComparison.Ordinal)))
+                {
+                    outSb.Append(w.ToUpperInvariant());
+                }
+                else if (i == 0)
+                {
+                    outSb.Append(char.ToUpperInvariant(w[0]));
+                    if (w.Length > 1)
+                        outSb.Append(w.Substring(1).ToLowerInvariant());
+                }
+                else
+                {
+                    outSb.Append(w.ToLowerInvariant());
+                }
+            }
+            return CleanHumanText(outSb.ToString());
+        }
+
+        private static string SynthesizeToolbarLabel(string name, string helpText, string autoId, string legName)
+        {
+            string cleanName = CleanHumanText(name);
+            if (!string.IsNullOrEmpty(cleanName))
+                return cleanName;
+
+            string primaryHelp = ExtractPrimaryTooltipLine(helpText);
+            if (!string.IsNullOrEmpty(primaryHelp))
+                return primaryHelp;
+
+            string humanizedId = HumanizeAutomationId(autoId);
+            if (!string.IsNullOrEmpty(humanizedId))
+                return humanizedId;
+
+            string cleanLeg = CleanHumanText(legName);
+            if (!string.IsNullOrEmpty(cleanLeg))
+                return cleanLeg;
+
+            return "";
+        }
+
+        private static string FormatToolbarControlRole(int ctId, bool hasToggle, bool hasSelectionItem)
+        {
+            switch (ctId)
+            {
+                case NativeUiaCom.UIA_ButtonControlTypeId:
+                    return hasToggle ? "ToggleButton" : "Button";
+                case NativeUiaCom.UIA_SplitButtonControlTypeId:
+                    return "SplitButton";
+                case NativeUiaCom.UIA_MenuItemControlTypeId:
+                    return "MenuItem";
+                case NativeUiaCom.UIA_TabItemControlTypeId:
+                    return "TabItem";
+                case NativeUiaCom.UIA_ComboBoxControlTypeId:
+                    return "ComboBox";
+                case NativeUiaCom.UIA_CheckBoxControlTypeId:
+                    return "CheckBox";
+                case NativeUiaCom.UIA_RadioButtonControlTypeId:
+                    return "RadioButton";
+                case NativeUiaCom.UIA_ListItemControlTypeId:
+                    return "ListItem";
+                case NativeUiaCom.UIA_TreeItemControlTypeId:
+                    return "TreeItem";
+                case NativeUiaCom.UIA_DataItemControlTypeId:
+                    return "DataItem";
+                case NativeUiaCom.UIA_SliderControlTypeId:
+                    return "Slider";
+                case NativeUiaCom.UIA_SpinnerControlTypeId:
+                    return "Spinner";
+                case NativeUiaCom.UIA_EditControlTypeId:
+                    return "Edit";
+                case NativeUiaCom.UIA_HyperlinkControlTypeId:
+                    return "Hyperlink";
+                case NativeUiaCom.UIA_ToolTipControlTypeId:
+                    return "ToolTip";
+                case NativeUiaCom.UIA_CustomControlTypeId:
+                case NativeUiaCom.UIA_GroupControlTypeId:
+                    if (hasToggle) return "ToggleButton";
+                    if (hasSelectionItem) return "ListItem";
+                    return "Custom";
+                default:
+                    return "Button";
+            }
+        }
+
+        private static bool AriaHasFlagTrue(string ariaProps, string key)
+        {
+            if (string.IsNullOrEmpty(ariaProps) || string.IsNullOrEmpty(key))
+                return false;
+            string pattern = key + "=true";
+            int idx = ariaProps.IndexOf(pattern, StringComparison.OrdinalIgnoreCase);
+            if (idx < 0) return false;
+            bool leftOk = (idx == 0) || ariaProps[idx - 1] == ';' || char.IsWhiteSpace(ariaProps[idx - 1]);
+            int end = idx + pattern.Length;
+            bool rightOk = (end >= ariaProps.Length) || ariaProps[end] == ';' || char.IsWhiteSpace(ariaProps[end]);
+            return leftOk && rightOk;
+        }
+
+        private static bool TryProbeLiveToolbarPatterns(
+            NativeUiaCom.IUIAutomationElement liveEl,
+            out bool isSelected,
+            out bool isExpanded,
+            out string legDesc,
+            out string legHelp,
+            out string legShortcut)
+        {
+            isSelected = false;
+            isExpanded = false;
+            legDesc = "";
+            legHelp = "";
+            legShortcut = "";
+            if (liveEl == null || TlsLivePatternProbeCacheReq == null)
+                return false;
+
+            NativeUiaCom.IUIAutomationElement snap = null;
+            object selPatObj = null;
+            object togPatObj = null;
+            object expPatObj = null;
+            object legPatObj = null;
+            try
+            {
+                snap = liveEl.BuildUpdatedCache(TlsLivePatternProbeCacheReq);
+                if (snap == null) return false;
+
+                try
+                {
+                    selPatObj = snap.GetCachedPattern(NativeUiaCom.UIA_SelectionItemPatternId);
+                    var selPat = selPatObj as NativeUiaCom.IUIAutomationSelectionItemPattern;
+                    if (selPat != null && selPat.CachedIsSelected != 0)
+                        isSelected = true;
+                }
+                catch { }
+
+                try
+                {
+                    togPatObj = snap.GetCachedPattern(NativeUiaCom.UIA_TogglePatternId);
+                    var togPat = togPatObj as NativeUiaCom.IUIAutomationTogglePattern;
+                    if (togPat != null && togPat.CachedToggleState == 1)
+                        isSelected = true;
+                }
+                catch { }
+
+                try
+                {
+                    expPatObj = snap.GetCachedPattern(NativeUiaCom.UIA_ExpandCollapsePatternId);
+                    var expPat = expPatObj as NativeUiaCom.IUIAutomationExpandCollapsePattern;
+                    if (expPat != null && expPat.CachedExpandCollapseState == 1)
+                        isExpanded = true;
+                }
+                catch { }
+
+                try
+                {
+                    legPatObj = snap.GetCachedPattern(NativeUiaCom.UIA_LegacyIAccessiblePatternId);
+                    var legPat = legPatObj as NativeUiaCom.IUIAutomationLegacyIAccessiblePattern;
+                    if (legPat != null)
+                    {
+                        uint st = legPat.CachedState;
+                        if ((st & (0x02u | 0x08u | 0x10u)) != 0)
+                            isSelected = true;
+                        legDesc = legPat.CachedDescription ?? "";
+                        legHelp = legPat.CachedHelp ?? "";
+                        legShortcut = legPat.CachedKeyboardShortcut ?? "";
+                    }
+                }
+                catch { }
+
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                NativeUiaCom.SafeRelease(legPatObj);
+                NativeUiaCom.SafeRelease(expPatObj);
+                NativeUiaCom.SafeRelease(togPatObj);
+                NativeUiaCom.SafeRelease(selPatObj);
+                NativeUiaCom.SafeRelease(snap);
+            }
+        }
+
+        private static bool IsPopupOrTooltipWindowClass(string cls)
+        {
+            if (string.IsNullOrEmpty(cls)) return false;
+            if (string.Equals(cls, "SysShadow", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(cls, "MsoCommandBarShadow", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(cls, "IME", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(cls, "MSCTFIME UI", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+            if (string.Equals(cls, "#32768", StringComparison.Ordinal) ||
+                string.Equals(cls, "tooltips_class32", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(cls, "XamlExplorerHostIslandWindow", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(cls, "PopupHost", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(cls, "Xaml_WindowedPopupClass", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(cls, "QTipLabel", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(cls, "OfficeTooltip", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+            return cls.IndexOf("PopupWindowSiteBridge", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   cls.IndexOf("ToolTip", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   cls.IndexOf("Popup", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   cls.IndexOf("Flyout", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   cls.IndexOf("DropDown", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   cls.IndexOf("ContextMenu", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        private static bool IsSystemPopupOrTooltipClass(string cls)
+        {
+            if (string.IsNullOrEmpty(cls)) return false;
+            return string.Equals(cls, "#32768", StringComparison.Ordinal) ||
+                   string.Equals(cls, "tooltips_class32", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(cls, "XamlExplorerHostIslandWindow", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(cls, "PopupHost", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(cls, "Xaml_WindowedPopupClass", StringComparison.OrdinalIgnoreCase) ||
+                   cls.IndexOf("PopupWindowSiteBridge", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        private static bool IsInTreePopupContainer(int ctId, string clsName, string autoId, bool insidePopupRoot)
+        {
+            if (ctId == NativeUiaCom.UIA_ToolTipControlTypeId ||
+                ctId == NativeUiaCom.UIA_MenuControlTypeId)
+            {
+                return true;
+            }
+            if (!string.IsNullOrEmpty(clsName))
+            {
+                if (clsName.IndexOf("MenuFlyoutPresenter", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    clsName.IndexOf("FlyoutPresenter", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    clsName.IndexOf("TeachingTip", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    clsName.IndexOf("ToolTip", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    clsName.IndexOf("ContextMenu", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    (insidePopupRoot && string.Equals(clsName, "Popup", StringComparison.OrdinalIgnoreCase)))
+                {
+                    return true;
+                }
+            }
+            if (!string.IsNullOrEmpty(autoId))
+            {
+                if (autoId.IndexOf("TeachingTip", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    autoId.IndexOf("FlyoutPresenter", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static void AddOrUpdateDetectedPopup(
+            List<DetectedPopupInfo> popups,
+            IntPtr hwnd,
+            string className,
+            int x,
+            int y,
+            int w,
+            int h,
+            string title,
+            bool isTopLevelHwnd)
+        {
+            if (w < 12 || h < 10) return;
+            string cleanTitle = CleanHumanText(title);
+            for (int i = 0; i < popups.Count; i++)
+            {
+                DetectedPopupInfo ex = popups[i];
+                if (Math.Abs(ex.X - x) <= 8 &&
+                    Math.Abs(ex.Y - y) <= 8 &&
+                    Math.Abs(ex.W - w) <= 12 &&
+                    Math.Abs(ex.H - h) <= 12)
+                {
+                    if (string.IsNullOrEmpty(ex.Title) && !string.IsNullOrEmpty(cleanTitle))
+                        ex.Title = cleanTitle;
+                    return;
+                }
+            }
+            var info = new DetectedPopupInfo();
+            info.Hwnd = hwnd;
+            info.ClassName = className ?? "";
+            info.X = x;
+            info.Y = y;
+            info.W = w;
+            info.H = h;
+            info.Title = cleanTitle;
+            info.IsTopLevelHwnd = isTopLevelHwnd;
+            popups.Add(info);
+        }
+
+        private static List<DetectedPopupInfo> DetectTopLevelOpenPopups(
+            IntPtr targetHwnd,
+            RECT targetRect,
+            bool hasTargetRect,
+            uint rawTargetPid,
+            uint resolvedTargetPid)
+        {
+            var popups = new List<DetectedPopupInfo>(4);
+            int vx, vy, vw, vh;
+            GetVirtualScreenBounds(out vx, out vy, out vw, out vh);
+
+            EnumWindows(delegate(IntPtr hWnd, IntPtr lParam)
+            {
+                if (hWnd == targetHwnd) return true;
+                if (!IsWindowVisible(hWnd) || IsIconic(hWnd) || IsWindowCloaked(hWnd))
+                    return true;
+                if (IsSpacediveWindow(hWnd))
+                    return true;
+
+                string cls = GetWindowClass(hWnd);
+                if (string.Equals(cls, "SysShadow", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(cls, "MsoCommandBarShadow", StringComparison.OrdinalIgnoreCase) ||
+                    cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd")
+                {
+                    return true;
+                }
+
+                RECT r;
+                if (!GetWindowRect(hWnd, out r))
+                    return true;
+                int pw = r.Right - r.Left;
+                int ph = r.Bottom - r.Top;
+                if (pw < 12 || ph < 10)
+                    return true;
+                // Exclude windows completely outside the virtual desktop or full-screen desktop overlays
+                if (r.Right <= vx || r.Bottom <= vy || r.Left >= vx + vw || r.Top >= vy + vh)
+                    return true;
+                if (pw >= (int)(vw * 0.96) && ph >= (int)(vh * 0.94))
+                    return true;
+
+                uint wPid;
+                GetWindowThreadProcessId(hWnd, out wPid);
+                IntPtr owner = GetWindow(hWnd, GW_OWNER);
+                IntPtr ownerRoot = owner != IntPtr.Zero ? GetAncestor(owner, GA_ROOT) : IntPtr.Zero;
+                uint style = unchecked((uint)GetWindowLongW(hWnd, GWL_STYLE));
+                uint exStyle = unchecked((uint)GetWindowLongW(hWnd, GWL_EXSTYLE));
+
+                bool isPopupStyle = (style & WS_POPUP) != 0;
+                bool isTopmostOrNoAct = (exStyle & (WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) != 0;
+                bool sameOwnerOrPid =
+                    (targetHwnd != IntPtr.Zero && (owner == targetHwnd || ownerRoot == targetHwnd)) ||
+                    (wPid != 0 && (wPid == rawTargetPid || wPid == resolvedTargetPid));
+
+                bool isPopupCls = IsPopupOrTooltipWindowClass(cls);
+                bool isSysPopupCls = IsSystemPopupOrTooltipClass(cls);
+                bool isModalOwnedDialog = string.Equals(cls, "#32770", StringComparison.Ordinal) && sameOwnerOrPid;
+
+                bool nearTarget = true;
+                if (hasTargetRect)
+                {
+                    nearTarget =
+                        r.Right >= targetRect.Left - 120 &&
+                        r.Left <= targetRect.Right + 120 &&
+                        r.Bottom >= targetRect.Top - 120 &&
+                        r.Top <= targetRect.Bottom + 160;
+                }
+
+                bool match = false;
+                if (string.Equals(cls, "#32768", StringComparison.Ordinal) ||
+                    string.Equals(cls, "tooltips_class32", StringComparison.OrdinalIgnoreCase))
+                {
+                    match = true;
+                }
+                else if (sameOwnerOrPid && (isPopupCls || isModalOwnedDialog || (isPopupStyle && (isTopmostOrNoAct || owner == targetHwnd))))
+                {
+                    match = true;
+                }
+                else if (isSysPopupCls && isTopmostOrNoAct && nearTarget && pw <= 1400 && ph <= 1100)
+                {
+                    match = true;
+                }
+
+                if (match)
+                {
+                    string title = ReadWindowTextHungSafe(hWnd, 8);
+                    if (!IsIgnoredShellWindow(hWnd, title, cls))
+                    {
+                        AddOrUpdateDetectedPopup(popups, hWnd, cls, r.Left, r.Top, pw, ph, title, true);
+                    }
+                }
+                return true;
+            }, IntPtr.Zero);
+
+            return popups;
+        }
+
+        private static bool IsCaptionChromeControl(string autoId, string clsName, string label, int ex, int ey, int ew, int eh, RECT winRect)
+        {
+            if ((ey - winRect.Top) > 84 || ew > 120 || eh > 76)
+                return false;
+            bool nearTopRight = ex >= (winRect.Right - 280);
+            if (!string.IsNullOrEmpty(clsName) && clsName.IndexOf("CaptionButton", StringComparison.OrdinalIgnoreCase) >= 0)
+                return true;
+            if (!string.IsNullOrEmpty(autoId))
+            {
+                if (string.Equals(autoId, "Minimize", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(autoId, "Maximize", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(autoId, "Restore", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(autoId, "Close", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(autoId, "MinimizeButton", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(autoId, "MaximizeButton", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(autoId, "CloseButton", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+            if (nearTopRight && !string.IsNullOrEmpty(label))
+            {
+                if (string.Equals(label, "Minimize", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(label, "Maximize", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(label, "Restore", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(label, "Close", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static void PeekCachedChildLabelsAndCount(
+            NativeUiaCom.IUIAutomationElement parent,
+            int maxDepth,
+            List<object> toRelease,
+            ref string rescuedName,
+            ref string rescuedHelp,
+            out int interactiveChildCount)
+        {
+            interactiveChildCount = 0;
+            if (parent == null || maxDepth <= 0) return;
+
+            NativeUiaCom.IUIAutomationElementArray kids = null;
+            try { kids = parent.GetCachedChildren(); }
+            catch { return; }
+            if (kids == null) return;
+            toRelease.Add(kids);
+
+            int len = 0;
+            try { len = kids.Length; } catch { return; }
+            int cap = Math.Min(len, 10);
+
+            for (int i = 0; i < cap; i++)
+            {
+                NativeUiaCom.IUIAutomationElement ch = null;
+                try { ch = kids.GetElement(i); } catch { continue; }
+                if (ch == null) continue;
+                toRelease.Add(ch);
+
+                bool isPwd = false;
+                int ctId = 0;
+                try
+                {
+                    isPwd = ch.CachedIsPassword != 0;
+                    ctId = ch.CachedControlType;
+                }
+                catch { continue; }
+                if (isPwd) continue;
+
+                if (ctId == NativeUiaCom.UIA_ButtonControlTypeId ||
+                    ctId == NativeUiaCom.UIA_SplitButtonControlTypeId ||
+                    ctId == NativeUiaCom.UIA_MenuItemControlTypeId ||
+                    ctId == NativeUiaCom.UIA_TabItemControlTypeId ||
+                    ctId == NativeUiaCom.UIA_RadioButtonControlTypeId ||
+                    ctId == NativeUiaCom.UIA_CheckBoxControlTypeId ||
+                    ctId == NativeUiaCom.UIA_ComboBoxControlTypeId ||
+                    ctId == NativeUiaCom.UIA_ListItemControlTypeId)
+                {
+                    interactiveChildCount++;
+                }
+
+                if (string.IsNullOrEmpty(rescuedName))
+                {
+                    string cn = "";
+                    try { cn = CleanHumanText(ch.CachedName ?? ""); } catch { }
+                    if (!string.IsNullOrEmpty(cn))
+                        rescuedName = cn;
+                }
+
+                if (string.IsNullOrEmpty(rescuedHelp))
+                {
+                    string chHelp = "";
+                    try { chHelp = CleanHumanText(ch.CachedHelpText ?? ""); } catch { }
+                    if (string.IsNullOrEmpty(chHelp))
+                        chHelp = CleanHumanText(GetCachedStringProp(ch, NativeUiaCom.UIA_FullDescriptionPropertyId));
+                    if (!string.IsNullOrEmpty(chHelp))
+                        rescuedHelp = chHelp;
+                }
+
+                if (maxDepth > 1 && (string.IsNullOrEmpty(rescuedName) || string.IsNullOrEmpty(rescuedHelp)))
+                {
+                    int subInteractive;
+                    PeekCachedChildLabelsAndCount(ch, maxDepth - 1, toRelease, ref rescuedName, ref rescuedHelp, out subInteractive);
+                    interactiveChildCount += subInteractive;
+                }
+            }
+        }
+
+        private static bool IsToolbarControlCandidate(
+            int ctId,
+            bool hasInvoke,
+            bool hasToggle,
+            bool hasSelectionItem,
+            bool hasExpandCollapse,
+            bool isSelected,
+            int interactiveChildCount,
+            int ew,
+            int eh,
+            int winW,
+            int winH)
+        {
+            if (ew < 8 || eh < 8) return false;
+            int maxW = Math.Max(640, (int)(winW * 0.78));
+            int maxH = Math.Max(280, (int)(winH * 0.62));
+            if (ew > maxW || eh > maxH) return false;
+
+            switch (ctId)
+            {
+                case NativeUiaCom.UIA_ButtonControlTypeId:
+                case NativeUiaCom.UIA_SplitButtonControlTypeId:
+                case NativeUiaCom.UIA_MenuItemControlTypeId:
+                case NativeUiaCom.UIA_TabItemControlTypeId:
+                case NativeUiaCom.UIA_ComboBoxControlTypeId:
+                case NativeUiaCom.UIA_CheckBoxControlTypeId:
+                case NativeUiaCom.UIA_RadioButtonControlTypeId:
+                case NativeUiaCom.UIA_ListItemControlTypeId:
+                case NativeUiaCom.UIA_ToolTipControlTypeId:
+                    return true;
+                case NativeUiaCom.UIA_TreeItemControlTypeId:
+                case NativeUiaCom.UIA_DataItemControlTypeId:
+                case NativeUiaCom.UIA_SliderControlTypeId:
+                case NativeUiaCom.UIA_SpinnerControlTypeId:
+                    return ew <= 480 && eh <= 140;
+                case NativeUiaCom.UIA_HyperlinkControlTypeId:
+                    return ew <= 360 && eh <= 96;
+                case NativeUiaCom.UIA_EditControlTypeId:
+                    return ew <= 420 && eh <= 76;
+                case NativeUiaCom.UIA_CustomControlTypeId:
+                case NativeUiaCom.UIA_GroupControlTypeId:
+                    if (interactiveChildCount >= 2)
+                        return false; // Skip ribbon group containers wrapping multiple buttons
+                    if (ew > 480 || eh > 160)
+                        return false;
+                    return hasInvoke || hasToggle || hasSelectionItem || hasExpandCollapse || isSelected;
+                default:
+                    return false;
+            }
+        }
+
+        private static bool WalkToolbarCachedSubtree(
+            NativeUiaCom.IUIAutomation uia,
+            IntPtr rootHwnd,
+            bool useRawView,
+            bool useFastWebReq,
+            bool rootIsPopup,
+            RECT mainWinRect,
+            string region,
+            int topH,
+            int leftW,
+            int rightW,
+            Stopwatch sw,
+            long deadlineMs,
+            List<DetectedPopupInfo> detectedPopups,
+            List<ToolbarItemCandidate> candidates,
+            List<int[]> outPwdRects)
+        {
+            if (uia == null || rootHwnd == IntPtr.Zero || IsHungAppWindow(rootHwnd))
+                return false;
+            if (sw.ElapsedMilliseconds >= deadlineMs)
+                return false;
+
+            NativeUiaCom.IUIAutomationCacheRequest req = useRawView
+                ? TlsPopupRawSubtreeCacheReq
+                : (useFastWebReq ? (TlsToolbarFastWebCacheReq ?? TlsToolbarSubtreeCacheReq) : TlsToolbarSubtreeCacheReq);
+            if (req == null) return false;
+
+            NativeUiaCom.IUIAutomationElement cachedRoot = null;
+            var toRelease = new List<object>(256);
+            try
+            {
+                cachedRoot = uia.ElementFromHandleBuildCache(rootHwnd, req);
+                if (cachedRoot == null)
+                    return false;
+                toRelease.Add(cachedRoot);
+
+                // Never discard an already-completed single-RPC cache at visited==0; allow at least 65ms of local RAM traversal!
+                long inMemoryWalkLimitMs = Math.Max(deadlineMs, sw.ElapsedMilliseconds + 65);
+
+                int winW = Math.Max(320, mainWinRect.Right - mainWinRect.Left);
+                int winH = Math.Max(240, mainWinRect.Bottom - mainWinRect.Top);
+
+                var queue = new Queue<ToolbarBfsNode>(256);
+                var start = new ToolbarBfsNode();
+                start.Element = cachedRoot;
+                start.Depth = 0;
+                start.InPopup = rootIsPopup;
+                start.InExplicitToolbar = false;
+                start.InsidePopupRoot = false;
+                queue.Enqueue(start);
+
+                int maxDepth = useRawView ? 20 : 28;
+                int maxVisited = useRawView ? 1200 : 4800;
+                int visited = 0;
+
+                while (queue.Count > 0 && visited < maxVisited)
+                {
+                    if (visited > 0 && (visited & 63) == 0 && sw.ElapsedMilliseconds >= inMemoryWalkLimitMs)
+                        break;
+
+                    ToolbarBfsNode cur = queue.Dequeue();
+                    if (cur.Depth >= maxDepth) continue;
+
+                    NativeUiaCom.IUIAutomationElementArray kids = null;
+                    try { kids = cur.Element.GetCachedChildren(); }
+                    catch { continue; }
+                    if (kids == null) continue;
+                    toRelease.Add(kids);
+
+                    int count = 0;
+                    try { count = kids.Length; } catch { continue; }
+
+                    for (int i = 0; i < count && visited < maxVisited; i++)
+                    {
+                        visited++;
+                        NativeUiaCom.IUIAutomationElement child = null;
+                        try { child = kids.GetElement(i); } catch { continue; }
+                        if (child == null) continue;
+                        toRelease.Add(child);
+
+                        int ctId = 0;
+                        string rawName = "";
+                        string autoId = "";
+                        string rawHelp = "";
+                        string clsName = "";
+                        string accel = "";
+                        string accessKey = "";
+                        bool enabled = true;
+                        bool offscreen = false;
+                        bool isPwd = false;
+                        IntPtr nativeNh = IntPtr.Zero;
+                        int ex = 0, ey = 0, ew = 0, eh = 0;
+                        bool hasRect = false;
+
+                        try
+                        {
+                            ctId = child.CachedControlType;
+                            rawName = child.CachedName ?? "";
+                            autoId = child.CachedAutomationId ?? "";
+                            rawHelp = child.CachedHelpText ?? "";
+                            clsName = child.CachedClassName ?? "";
+                            accel = child.CachedAcceleratorKey ?? "";
+                            accessKey = child.CachedAccessKey ?? "";
+                            enabled = child.CachedIsEnabled != 0;
+                            offscreen = child.CachedIsOffscreen != 0;
+                            isPwd = child.CachedIsPassword != 0;
+                            nativeNh = child.CachedNativeWindowHandle;
+                            hasRect = TryUnpackTagRect(child.CachedBoundingRectangle, out ex, out ey, out ew, out eh);
+                        }
+                        catch { continue; }
+
+                        if (isPwd)
+                        {
+                            if (!offscreen && hasRect && ew > 1 && eh > 1 && outPwdRects != null)
+                                AddUniquePwdRect(outPwdRects, ex, ey, ew, eh);
+                            continue;
+                        }
+
+                        bool isPopupRootNode =
+                            cur.InsidePopupRoot ||
+                            string.Equals(clsName, "PopupRoot", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(autoId, "PopupRoot", StringComparison.OrdinalIgnoreCase);
+
+                        bool nodeIsInTreePopup = IsInTreePopupContainer(ctId, clsName, autoId, cur.InsidePopupRoot);
+                        bool childInPopup = cur.InPopup || nodeIsInTreePopup;
+
+                        if (nodeIsInTreePopup && !offscreen && hasRect && ew >= 14 && eh >= 12)
+                        {
+                            bool fullWinOverlay = (ew >= (int)(winW * 0.92) && eh >= (int)(winH * 0.90));
+                            if (!fullWinOverlay)
+                            {
+                                IntPtr popHwnd = nativeNh != IntPtr.Zero ? nativeNh : rootHwnd;
+                                string popCls = !string.IsNullOrEmpty(clsName) ? clsName : (ctId == NativeUiaCom.UIA_ToolTipControlTypeId ? "ToolTip" : "Menu");
+                                AddOrUpdateDetectedPopup(detectedPopups, popHwnd, popCls, ex, ey, ew, eh, rawName, false);
+                            }
+                        }
+
+                        bool childInExplicitToolbar =
+                            cur.InExplicitToolbar ||
+                            ctId == NativeUiaCom.UIA_ToolBarControlTypeId ||
+                            ctId == NativeUiaCom.UIA_MenuBarControlTypeId ||
+                            ctId == NativeUiaCom.UIA_TabControlTypeId ||
+                            (!string.IsNullOrEmpty(clsName) &&
+                             (clsName.IndexOf("Ribbon", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                              clsName.IndexOf("CommandBar", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                              clsName.IndexOf("ToolBar", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                              clsName.IndexOf("MenuBar", StringComparison.OrdinalIgnoreCase) >= 0));
+
+                        if (!offscreen && hasRect && ew >= 8 && eh >= 8)
+                        {
+                            // Fast spatial pre-filter: skip 11-property COM Variant unpacking on out-of-band leaf controls
+                            bool canMatchBand = true;
+                            if (!childInPopup && !childInExplicitToolbar && ctId != NativeUiaCom.UIA_ToolTipControlTypeId && region != "all")
+                            {
+                                int midX = ex + ew / 2;
+                                int midY = ey + eh / 2;
+                                if (region == "popup")
+                                    canMatchBand = false;
+                                else if (region == "top")
+                                    canMatchBand = midY <= (mainWinRect.Top + topH + 32);
+                                else if (region == "left")
+                                    canMatchBand = midX <= (mainWinRect.Left + leftW + 32);
+                                else if (region == "right")
+                                    canMatchBand = midX >= (mainWinRect.Right - rightW - 32);
+                                else // "auto"
+                                    canMatchBand = (midY <= (mainWinRect.Top + topH + 32)) || (midX <= (mainWinRect.Left + leftW + 32));
+                            }
+
+                            if (canMatchBand)
+                            {
+                            bool hasInvoke = GetCachedBoolProp(child, NativeUiaCom.UIA_IsInvokePatternAvailablePropertyId);
+                            bool hasToggle = GetCachedBoolProp(child, NativeUiaCom.UIA_IsTogglePatternAvailablePropertyId);
+                            bool hasSelect = GetCachedBoolProp(child, NativeUiaCom.UIA_IsSelectionItemPatternAvailablePropertyId);
+                            bool hasExpand = GetCachedBoolProp(child, NativeUiaCom.UIA_IsExpandCollapsePatternAvailablePropertyId);
+
+                            bool selItemSelected = GetCachedBoolProp(child, NativeUiaCom.UIA_SelectionItemIsSelectedPropertyId);
+                            int toggleState = GetCachedIntProp(child, NativeUiaCom.UIA_ToggleToggleStatePropertyId, 0);
+                            int expandState = GetCachedIntProp(child, NativeUiaCom.UIA_ExpandCollapseExpandCollapseStatePropertyId, 0);
+                            uint legState = unchecked((uint)GetCachedIntProp(child, NativeUiaCom.UIA_LegacyIAccessibleStatePropertyId, 0));
+                            string ariaProps = GetCachedStringProp(child, NativeUiaCom.UIA_AriaPropertiesPropertyId);
+
+                            bool isSelected =
+                                selItemSelected ||
+                                (toggleState == 1) ||
+                                ((legState & (0x02u | 0x08u | 0x10u)) != 0) ||
+                                AriaHasFlagTrue(ariaProps, "selected") ||
+                                AriaHasFlagTrue(ariaProps, "pressed") ||
+                                AriaHasFlagTrue(ariaProps, "checked");
+
+                            bool isExpanded =
+                                (expandState == 1) ||
+                                AriaHasFlagTrue(ariaProps, "expanded");
+
+                            string rescuedName = "";
+                            string rescuedHelp = "";
+                            int interactiveKids = 0;
+                            if (ctId == NativeUiaCom.UIA_CustomControlTypeId ||
+                                ctId == NativeUiaCom.UIA_GroupControlTypeId ||
+                                ctId == NativeUiaCom.UIA_ToolTipControlTypeId ||
+                                string.IsNullOrEmpty(CleanHumanText(rawName)) ||
+                                string.IsNullOrEmpty(CleanHumanText(rawHelp)))
+                            {
+                                PeekCachedChildLabelsAndCount(child, 2, toRelease, ref rescuedName, ref rescuedHelp, out interactiveKids);
+                            }
+
+                            if (IsToolbarControlCandidate(ctId, hasInvoke, hasToggle, hasSelect, hasExpand, isSelected, interactiveKids, ew, eh, winW, winH))
+                            {
+                                string cleanName = CleanHumanText(rawName);
+                                if (string.IsNullOrEmpty(cleanName) && !string.IsNullOrEmpty(rescuedName))
+                                    cleanName = rescuedName;
+
+                                string helpText = CleanHumanText(rawHelp);
+                                if (string.IsNullOrEmpty(helpText))
+                                    helpText = CleanHumanText(GetCachedStringProp(child, NativeUiaCom.UIA_FullDescriptionPropertyId));
+                                if (string.IsNullOrEmpty(helpText))
+                                    helpText = CleanHumanText(GetCachedStringProp(child, NativeUiaCom.UIA_LegacyIAccessibleDescriptionPropertyId));
+                                if (string.IsNullOrEmpty(helpText))
+                                    helpText = CleanHumanText(GetCachedStringProp(child, NativeUiaCom.UIA_LegacyIAccessibleHelpPropertyId));
+                                if (string.IsNullOrEmpty(helpText) && !string.IsNullOrEmpty(rescuedHelp) && !string.Equals(rescuedHelp, cleanName, StringComparison.OrdinalIgnoreCase))
+                                    helpText = rescuedHelp;
+
+                                string finalAccel = CleanHumanText(accel);
+                                if (string.IsNullOrEmpty(finalAccel))
+                                    finalAccel = CleanHumanText(accessKey);
+                                if (string.IsNullOrEmpty(finalAccel))
+                                    finalAccel = CleanHumanText(GetCachedStringProp(child, NativeUiaCom.UIA_LegacyIAccessibleKeyboardShortcutPropertyId));
+
+                                string legName = GetCachedStringProp(child, NativeUiaCom.UIA_LegacyIAccessibleNamePropertyId);
+                                string synthLabel = SynthesizeToolbarLabel(cleanName, helpText, autoId, legName);
+
+                                // Include labeled controls (name, help_text, or humanized/non-empty automation_id) PLUS compact icon-only buttons for hover_probe
+                                bool hasAnyMetadata =
+                                    !string.IsNullOrEmpty(synthLabel) ||
+                                    !string.IsNullOrEmpty(autoId) ||
+                                    !string.IsNullOrEmpty(helpText) ||
+                                    isSelected;
+                                bool isCompactIconBtn =
+                                    enabled &&
+                                    (ctId == NativeUiaCom.UIA_ButtonControlTypeId ||
+                                     ctId == NativeUiaCom.UIA_SplitButtonControlTypeId ||
+                                     ctId == NativeUiaCom.UIA_RadioButtonControlTypeId ||
+                                     ctId == NativeUiaCom.UIA_TabItemControlTypeId ||
+                                     ctId == NativeUiaCom.UIA_MenuItemControlTypeId) &&
+                                    ew >= 12 && ew <= 160 && eh >= 12 && eh <= 130;
+
+                                if (ctId == NativeUiaCom.UIA_ToolTipControlTypeId && string.IsNullOrEmpty(synthLabel))
+                                {
+                                    // Skip empty tooltip shells with zero text
+                                }
+                                else if (hasAnyMetadata || isCompactIconBtn)
+                                {
+                                    var item = new ToolbarItemCandidate();
+                                    item.Name = cleanName;
+                                    item.HelpText = helpText;
+                                    item.AutomationId = (autoId ?? "").Trim();
+                                    item.Accelerator = finalAccel;
+                                    item.Role = FormatToolbarControlRole(ctId, hasToggle, hasSelect);
+                                    item.Label = synthLabel;
+                                    item.IsSelected = isSelected;
+                                    item.IsExpanded = isExpanded;
+                                    item.Enabled = enabled;
+                                    item.InPopup = childInPopup;
+                                    item.InExplicitToolbar = childInExplicitToolbar;
+                                    item.IsCaptionChrome = !childInPopup && IsCaptionChromeControl(item.AutomationId, clsName, synthLabel, ex, ey, ew, eh, mainWinRect);
+                                    item.X = ex;
+                                    item.Y = ey;
+                                    item.W = ew;
+                                    item.H = eh;
+
+                                    if (item.InPopup || ctId == NativeUiaCom.UIA_ToolTipControlTypeId)
+                                        item.PriorityTier = 0;
+                                    else if (item.IsSelected || item.IsExpanded)
+                                        item.PriorityTier = 1;
+                                    else if (item.IsCaptionChrome)
+                                        item.PriorityTier = 4;
+                                    else if (!string.IsNullOrEmpty(item.Label))
+                                        item.PriorityTier = 2;
+                                    else
+                                        item.PriorityTier = 3;
+
+                                    candidates.Add(item);
+
+                                    if (rootIsPopup && !string.IsNullOrEmpty(synthLabel))
+                                    {
+                                        for (int pIdx = 0; pIdx < detectedPopups.Count; pIdx++)
+                                        {
+                                            if (detectedPopups[pIdx].Hwnd == rootHwnd && string.IsNullOrEmpty(detectedPopups[pIdx].Title))
+                                            {
+                                                detectedPopups[pIdx].Title = synthLabel;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            }
+                        }
+
+                        if (cur.Depth + 1 < maxDepth)
+                        {
+                            var next = new ToolbarBfsNode();
+                            next.Element = child;
+                            next.Depth = cur.Depth + 1;
+                            next.InPopup = childInPopup;
+                            next.InExplicitToolbar = childInExplicitToolbar;
+                            next.InsidePopupRoot = isPopupRootNode;
+                            queue.Enqueue(next);
+                        }
+                    }
+                }
+
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                for (int i = toRelease.Count - 1; i >= 0; i--)
+                {
+                    NativeUiaCom.SafeRelease(toRelease[i]);
+                }
+            }
+        }
+
+        private static string NormalizeToolbarRegion(string raw)
+        {
+            string r = (raw ?? "").Trim().ToLowerInvariant();
+            if (r == "top" || r == "ribbon" || r == "toolbar" || r == "menubar" || r == "header")
+                return "top";
+            if (r == "left" || r == "sidebar" || r == "palette" || r == "rail")
+                return "left";
+            if (r == "right" || r == "inspector" || r == "properties")
+                return "right";
+            if (r == "popup" || r == "flyout" || r == "menu" || r == "dropdown" || r == "context")
+                return "popup";
+            if (r == "all" || r == "full" || r == "window")
+                return "all";
+            return "auto";
+        }
+
+        private static bool ItemMatchesPopupBounds(ToolbarItemCandidate it, List<DetectedPopupInfo> popups)
+        {
+            if (it.InPopup) return true;
+            int cx = it.X + it.W / 2;
+            int cy = it.Y + it.H / 2;
+            for (int i = 0; i < popups.Count; i++)
+            {
+                DetectedPopupInfo p = popups[i];
+                if (cx >= p.X - 4 && cx <= p.X + p.W + 4 &&
+                    cy >= p.Y - 4 && cy <= p.Y + p.H + 4)
+                {
+                    it.InPopup = true;
+                    if (it.PriorityTier > 0) it.PriorityTier = 0;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static int ScoreToolbarCandidateQuality(ToolbarItemCandidate it)
+        {
+            int s = 0;
+            if (it.IsSelected) s += 40;
+            if (it.IsExpanded) s += 20;
+            if (!string.IsNullOrEmpty(it.Label)) s += 16;
+            if (!string.IsNullOrEmpty(it.HelpText)) s += 10;
+            if (!string.IsNullOrEmpty(it.AutomationId)) s += 8;
+            if (!string.IsNullOrEmpty(it.Accelerator)) s += 4;
+            if (!string.Equals(it.Role, "Custom", StringComparison.Ordinal)) s += 6;
+            return s;
+        }
+
+        internal static JsonObj HandleInspectToolbar(string id, Dictionary<string, object> req)
+        {
+            Stopwatch sw = Stopwatch.StartNew();
+            const long HardDeadlineMs = 320;
+
+            string rawRegion = GetString(req, "region", "");
+            if (string.IsNullOrEmpty(rawRegion))
+            {
+                string tCandidate = GetString(req, "target", "").Trim().ToLowerInvariant();
+                if (tCandidate == "auto" || tCandidate == "top" || tCandidate == "left" ||
+                    tCandidate == "right" || tCandidate == "popup" || tCandidate == "all" ||
+                    tCandidate == "ribbon" || tCandidate == "toolbar" || tCandidate == "menubar" ||
+                    tCandidate == "flyout" || tCandidate == "menu" || tCandidate == "dropdown")
+                {
+                    rawRegion = tCandidate;
+                }
+            }
+            string region = NormalizeToolbarRegion(rawRegion);
+
+            int maxItems = HasNumber(req, "max_items")
+                ? GetInt(req, "max_items", 48)
+                : (HasNumber(req, "limit") ? GetInt(req, "limit", 48) : 48);
+            if (maxItems < 1) maxItems = 1;
+            if (maxItems > 80) maxItems = 80;
+
+            long requestedHwndVal = GetLong(req, "hwnd", 0L);
+            IntPtr targetHwnd = IntPtr.Zero;
+            if (requestedHwndVal != 0)
+            {
+                targetHwnd = new IntPtr(requestedHwndVal);
+            }
+            else
+            {
+                string winFilter = GetString(req, "app", "");
+                if (string.IsNullOrEmpty(winFilter)) winFilter = GetString(req, "window", "");
+                if (string.IsNullOrEmpty(winFilter)) winFilter = GetString(req, "target2", "");
+                if (!string.IsNullOrEmpty(winFilter))
+                {
+                    string matchedTitle;
+                    targetHwnd = FindExistingMatchingWindow(winFilter, true, out matchedTitle);
+                }
+                if (targetHwnd == IntPtr.Zero)
+                {
+                    targetHwnd = GetRealForegroundWindow();
+                }
+            }
+
+            if (targetHwnd == IntPtr.Zero || !IsWindow(targetHwnd) || IsSpacediveWindow(targetHwnd))
+            {
+                List<object> emptyPwds = ScanAllVisiblePasswordRects(IntPtr.Zero, null);
+                return MakeOk(id)
+                    .Add("hwnd", 0L)
+                    .Add("app", "")
+                    .Add("title", "")
+                    .Add("region", region)
+                    .Add("window_rect", new List<object>(4) { 0, 0, 0, 0 })
+                    .Add("crop_rect_phys", new List<object>(4) { 0, 0, 0, 0 })
+                    .Add("open_popups", new List<object>(0))
+                    .Add("active_tools", new List<object>(0))
+                    .Add("items", new List<object>(0))
+                    .Add("count", 0)
+                    .Add("secure_rects", emptyPwds)
+                    .Add("elapsed_ms", (int)sw.ElapsedMilliseconds);
+            }
+
+            RECT winRect;
+            bool hasWinRect = GetVisiblePhysicalWindowRect(targetHwnd, out winRect);
+            int wx = hasWinRect ? winRect.Left : 0;
+            int wy = hasWinRect ? winRect.Top : 0;
+            int ww = hasWinRect ? Math.Max(1, winRect.Right - winRect.Left) : 1280;
+            int wh = hasWinRect ? Math.Max(1, winRect.Bottom - winRect.Top) : 800;
+
+            uint rawPid = 0;
+            GetWindowThreadProcessId(targetHwnd, out rawPid);
+            uint resolvedPid = rawPid;
+            string appName = ResolveWindowProcessBaseName(targetHwnd, ref resolvedPid);
+            string winTitle = GetWindowTitle(targetHwnd);
+
+            // Step A: Open Popup / Flyout / ContextMenu / Tooltip Priority Detection
+            List<DetectedPopupInfo> detectedPopups = DetectTopLevelOpenPopups(targetHwnd, winRect, hasWinRect, rawPid, resolvedPid);
+
+            // Discover composite child HWNDs (WinUI 3 DesktopWindowXamlSource / DesktopChildSiteBridge / Chromium render widget)
+            var compositeChildren = new List<IntPtr>(4);
+            IntPtr chromiumRenderChild = IntPtr.Zero;
+            try
+            {
+                EnumChildWindows(targetHwnd, delegate(IntPtr ch, IntPtr lp)
+                {
+                    if (!IsWindowVisible(ch)) return true;
+                    string ccls = GetWindowClass(ch);
+                    if (IsCompositeContentChildClass(ccls))
+                    {
+                        compositeChildren.Add(ch);
+                        if (chromiumRenderChild == IntPtr.Zero &&
+                            ccls.IndexOf("Chrome_RenderWidgetHostHWND", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            chromiumRenderChild = ch;
+                        }
+                    }
+                    return true;
+                }, IntPtr.Zero);
+            }
+            catch { }
+
+            NativeUiaCom.IUIAutomation uia = GetNativeUia();
+            if (uia != null && chromiumRenderChild != IntPtr.Zero && !ProbedChromiumHwnds.Contains(chromiumRenderChild))
+            {
+                if (ProbedChromiumHwnds.Count > 128) ProbedChromiumHwnds.Clear();
+                ProbedChromiumHwnds.Add(chromiumRenderChild);
+                RECT rrc;
+                if (GetWindowRect(chromiumRenderChild, out rrc) && (rrc.Right - rrc.Left) > 40 && (rrc.Bottom - rrc.Top) > 40)
+                {
+                    var pt = new NativeUiaCom.tagPOINT();
+                    pt.x = rrc.Left + (rrc.Right - rrc.Left) / 2;
+                    pt.y = rrc.Top + Math.Min(48, (rrc.Bottom - rrc.Top) / 4);
+                    NativeUiaCom.IUIAutomationElement pe = null;
+                    try { pe = uia.ElementFromPoint(pt); } catch { }
+                    finally { NativeUiaCom.SafeRelease(pe); }
+                }
+            }
+
+            // Band geometry thresholds (top 28% min 260px, left 18% min 180px, right 24% min 240px)
+            int topH = Math.Min(wh, Math.Max(260, (int)Math.Round(wh * 0.28)));
+            int leftW = Math.Min(ww, Math.Max(180, (int)Math.Round(ww * 0.18)));
+            int rightW = Math.Min(ww, Math.Max(240, (int)Math.Round(ww * 0.24)));
+
+            var rawCandidates = new List<ToolbarItemCandidate>(128);
+            var targetPwdRects = new List<int[]>(4);
+
+            if (uia != null)
+            {
+                // 1. Walk open top-level popup/flyout/menu/tooltip HWNDs FIRST using RawViewCondition
+                bool hasChromiumChild = (chromiumRenderChild != IntPtr.Zero);
+                int initialPopupCount = detectedPopups.Count;
+                for (int p = 0; p < initialPopupCount && sw.ElapsedMilliseconds < HardDeadlineMs; p++)
+                {
+                    DetectedPopupInfo pop = detectedPopups[p];
+                    if (!pop.IsTopLevelHwnd || pop.Hwnd == IntPtr.Zero) continue;
+                    var popPwds = new List<int[]>(2);
+                    WalkToolbarCachedSubtree(
+                        uia,
+                        pop.Hwnd,
+                        true,
+                        false,
+                        true,
+                        winRect,
+                        region,
+                        topH,
+                        leftW,
+                        rightW,
+                        sw,
+                        HardDeadlineMs,
+                        detectedPopups,
+                        rawCandidates,
+                        popPwds);
+                    for (int k = 0; k < popPwds.Count; k++)
+                        AddUniquePwdRect(targetPwdRects, popPwds[k][0], popPwds[k][1], popPwds[k][2], popPwds[k][3]);
+                }
+
+                // 2. Walk main targetHwnd using single-RPC ControlViewCondition cache (FastWeb Req when Chromium DOM is attached!)
+                if (sw.ElapsedMilliseconds < HardDeadlineMs)
+                {
+                    WalkToolbarCachedSubtree(
+                        uia,
+                        targetHwnd,
+                        false,
+                        hasChromiumChild,
+                        false,
+                        winRect,
+                        region,
+                        topH,
+                        leftW,
+                        rightW,
+                        sw,
+                        HardDeadlineMs,
+                        detectedPopups,
+                        rawCandidates,
+                        targetPwdRects);
+                }
+
+                // 3. Fallback: if any composite XAML Island / CoreWindow child HWND wasn't bridged into targetHwnd's tree, walk it directly
+                for (int c = 0; c < compositeChildren.Count && sw.ElapsedMilliseconds < (HardDeadlineMs - 30); c++)
+                {
+                    IntPtr chHwnd = compositeChildren[c];
+                    RECT cr;
+                    if (!GetWindowRect(chHwnd, out cr) || (cr.Right - cr.Left) < 24 || (cr.Bottom - cr.Top) < 20)
+                        continue;
+                    bool hasAnyFromChild = false;
+                    for (int i = 0; i < rawCandidates.Count; i++)
+                    {
+                        ToolbarItemCandidate cand = rawCandidates[i];
+                        int cx = cand.X + cand.W / 2;
+                        int cy = cand.Y + cand.H / 2;
+                        if (cx >= cr.Left && cx <= cr.Right && cy >= cr.Top && cy <= cr.Bottom)
+                        {
+                            hasAnyFromChild = true;
+                            break;
+                        }
+                    }
+                    if (!hasAnyFromChild)
+                    {
+                        WalkToolbarCachedSubtree(
+                            uia,
+                            chHwnd,
+                            false,
+                            chHwnd == chromiumRenderChild,
+                            false,
+                            winRect,
+                            region,
+                            topH,
+                            leftW,
+                            rightW,
+                            sw,
+                            HardDeadlineMs,
+                            detectedPopups,
+                            rawCandidates,
+                            targetPwdRects);
+                    }
+                }
+            }
+
+            int vx, vy, vw, vh;
+            GetVirtualScreenBounds(out vx, out vy, out vw, out vh);
+
+            var bandFiltered = new List<ToolbarItemCandidate>(rawCandidates.Count);
+            for (int i = 0; i < rawCandidates.Count; i++)
+            {
+                ToolbarItemCandidate it = rawCandidates[i];
+                if (it.X + it.W <= vx || it.Y + it.H <= vy || it.X >= vx + vw || it.Y >= vy + vh)
+                    continue;
+
+                bool inPopup = ItemMatchesPopupBounds(it, detectedPopups);
+                int cx = it.X + it.W / 2;
+                int cy = it.Y + it.H / 2;
+
+                bool inWinBounds =
+                    cx >= wx - 16 && cx <= wx + ww + 16 &&
+                    cy >= wy - 16 && cy <= wy + wh + 16;
+
+                bool inTopBand = inWinBounds && cy <= (wy + topH);
+                bool inLeftBand = inWinBounds && cx <= (wx + leftW);
+                bool inRightBand = inWinBounds && cx >= (wx + ww - rightW);
+
+                bool keep = false;
+                if (region == "popup")
+                    keep = inPopup;
+                else if (region == "top")
+                    keep = inTopBand || (inPopup && cy <= wy + topH + 360);
+                else if (region == "left")
+                    keep = inLeftBand || (inPopup && cx <= wx + leftW + 320);
+                else if (region == "right")
+                    keep = inRightBand || (inPopup && cx >= wx + ww - rightW - 320);
+                else if (region == "all")
+                    keep = inPopup || inWinBounds;
+                else // "auto"
+                    keep = inPopup || inTopBand || inLeftBand || (inWinBounds && it.InExplicitToolbar);
+
+                if (keep)
+                    bandFiltered.Add(it);
+            }
+
+            // Deduplicate exact-same-rect wrapper/child pairs (±3px), keeping the richer candidate
+            var deduped = new List<ToolbarItemCandidate>(bandFiltered.Count);
+            for (int i = 0; i < bandFiltered.Count; i++)
+            {
+                ToolbarItemCandidate cand = bandFiltered[i];
+                int dupIdx = -1;
+                for (int j = 0; j < deduped.Count; j++)
+                {
+                    ToolbarItemCandidate ex = deduped[j];
+                    if (Math.Abs(ex.X - cand.X) <= 3 &&
+                        Math.Abs(ex.Y - cand.Y) <= 3 &&
+                        Math.Abs(ex.W - cand.W) <= 4 &&
+                        Math.Abs(ex.H - cand.H) <= 4)
+                    {
+                        dupIdx = j;
+                        break;
+                    }
+                }
+                if (dupIdx < 0)
+                {
+                    deduped.Add(cand);
+                }
+                else
+                {
+                    ToolbarItemCandidate prev = deduped[dupIdx];
+                    if (cand.IsSelected) prev.IsSelected = true;
+                    if (cand.IsExpanded) prev.IsExpanded = true;
+                    if (ScoreToolbarCandidateQuality(cand) > ScoreToolbarCandidateQuality(prev))
+                    {
+                        if (string.IsNullOrEmpty(cand.HelpText)) cand.HelpText = prev.HelpText;
+                        if (string.IsNullOrEmpty(cand.AutomationId)) cand.AutomationId = prev.AutomationId;
+                        if (string.IsNullOrEmpty(cand.Accelerator)) cand.Accelerator = prev.Accelerator;
+                        if (prev.IsSelected) cand.IsSelected = true;
+                        if (prev.IsExpanded) cand.IsExpanded = true;
+                        deduped[dupIdx] = cand;
+                    }
+                    else
+                    {
+                        if (string.IsNullOrEmpty(prev.HelpText)) prev.HelpText = cand.HelpText;
+                        if (string.IsNullOrEmpty(prev.AutomationId)) prev.AutomationId = cand.AutomationId;
+                        if (string.IsNullOrEmpty(prev.Accelerator)) prev.Accelerator = cand.Accelerator;
+                    }
+                }
+            }
+
+            // Select top maxItems by priority tier (open_popups -> active/selected -> labeled tools -> icon-only -> window caption chrome)
+            deduped.Sort(delegate(ToolbarItemCandidate a, ToolbarItemCandidate b)
+            {
+                int cmpTier = a.PriorityTier.CompareTo(b.PriorityTier);
+                if (cmpTier != 0) return cmpTier;
+                int rowA = a.Y / 18;
+                int rowB = b.Y / 18;
+                int cmpRow = rowA.CompareTo(rowB);
+                if (cmpRow != 0) return cmpRow;
+                return a.X.CompareTo(b.X);
+            });
+
+            if (deduped.Count > maxItems)
+            {
+                deduped.RemoveRange(maxItems, deduped.Count - maxItems);
+            }
+
+            // Sort selected items into crisp visual badge order: open popups first, then natural top-to-bottom / left-to-right reading order
+            deduped.Sort(delegate(ToolbarItemCandidate a, ToolbarItemCandidate b)
+            {
+                if (a.InPopup != b.InPopup)
+                    return a.InPopup ? -1 : 1;
+                int rowA = a.Y / 18;
+                int rowB = b.Y / 18;
+                int cmpRow = rowA.CompareTo(rowB);
+                if (cmpRow != 0) return cmpRow;
+                return a.X.CompareTo(b.X);
+            });
+
+            // Compute tight padded crop_rect_phys enclosing discovered items / popup band
+            int minX = int.MaxValue, minY = int.MaxValue, maxX = int.MinValue, maxY = int.MinValue;
+            for (int i = 0; i < deduped.Count; i++)
+            {
+                ToolbarItemCandidate it = deduped[i];
+                if (it.X < minX) minX = it.X;
+                if (it.Y < minY) minY = it.Y;
+                if (it.X + it.W > maxX) maxX = it.X + it.W;
+                if (it.Y + it.H > maxY) maxY = it.Y + it.H;
+            }
+            if (region == "popup" || deduped.Count == 0)
+            {
+                for (int p = 0; p < detectedPopups.Count; p++)
+                {
+                    DetectedPopupInfo pop = detectedPopups[p];
+                    if (pop.X < minX) minX = pop.X;
+                    if (pop.Y < minY) minY = pop.Y;
+                    if (pop.X + pop.W > maxX) maxX = pop.X + pop.W;
+                    if (pop.Y + pop.H > maxY) maxY = pop.Y + pop.H;
+                }
+            }
+
+            int cropX, cropY, cropW, cropH;
+            if (minX < maxX && minY < maxY)
+            {
+                // Generous 28px top pad so #N badges drawn above the top row of ribbon icons are never clipped!
+                int x1 = Math.Max(vx, minX - 20);
+                int y1 = Math.Max(vy, minY - 28);
+                int x2 = Math.Min(vx + vw, maxX + 20);
+                int y2 = Math.Min(vy + vh, maxY + 20);
+                cropX = x1;
+                cropY = y1;
+                cropW = Math.Max(64, Math.Min(vx + vw - cropX, x2 - x1));
+                cropH = Math.Max(64, Math.Min(vy + vh - cropY, y2 - y1));
+            }
+            else
+            {
+                // Fallback band rect when 0 UIA items were exposed (e.g. pure DirectX/OpenGL custom-drawn toolbar)
+                if (region == "left")
+                {
+                    cropX = wx; cropY = wy; cropW = leftW; cropH = wh;
+                }
+                else if (region == "right")
+                {
+                    cropX = wx + ww - rightW; cropY = wy; cropW = rightW; cropH = wh;
+                }
+                else if (region == "all")
+                {
+                    cropX = wx; cropY = wy; cropW = ww; cropH = wh;
+                }
+                else
+                {
+                    cropX = wx; cropY = wy; cropW = ww; cropH = topH;
+                }
+                cropX = Math.Max(vx, Math.Min(vx + vw - 64, cropX));
+                cropY = Math.Max(vy, Math.Min(vy + vh - 64, cropY));
+                cropW = Math.Max(64, Math.Min(vx + vw - cropX, cropW));
+                cropH = Math.Max(64, Math.Min(vy + vh - cropY, cropH));
+            }
+
+            var popupsJson = new List<object>(detectedPopups.Count);
+            for (int i = 0; i < detectedPopups.Count; i++)
+            {
+                DetectedPopupInfo pop = detectedPopups[i];
+                popupsJson.Add(new JsonObj()
+                    .Add("hwnd", (long)pop.Hwnd)
+                    .Add("class_name", pop.ClassName ?? "")
+                    .Add("rect", new List<object>(4) { pop.X, pop.Y, pop.W, pop.H })
+                    .Add("title", pop.Title ?? ""));
+            }
+
+            var itemsJson = new List<object>(deduped.Count);
+            var activeToolsJson = new List<object>(4);
+            for (int i = 0; i < deduped.Count; i++)
+            {
+                ToolbarItemCandidate it = deduped[i];
+                var rectList = new List<object>(4) { it.X, it.Y, it.W, it.H };
+                itemsJson.Add(new JsonObj()
+                    .Add("name", it.Name ?? "")
+                    .Add("help_text", it.HelpText ?? "")
+                    .Add("automation_id", it.AutomationId ?? "")
+                    .Add("accelerator", it.Accelerator ?? "")
+                    .Add("role", it.Role ?? "Button")
+                    .Add("label", it.Label ?? "")
+                    .Add("is_selected", it.IsSelected)
+                    .Add("is_expanded", it.IsExpanded)
+                    .Add("enabled", it.Enabled)
+                    .Add("in_popup", it.InPopup)
+                    .Add("rect", rectList)
+                    .Add("rect_phys", rectList));
+
+                if (it.IsSelected && !string.IsNullOrEmpty(it.Label))
+                {
+                    activeToolsJson.Add(it.Label);
+                }
+            }
+
+            List<object> secureRects = ScanAllVisiblePasswordRects(targetHwnd, targetPwdRects);
+
+            return MakeOk(id)
+                .Add("hwnd", (long)targetHwnd)
+                .Add("app", appName ?? "")
+                .Add("title", winTitle ?? "")
+                .Add("region", region)
+                .Add("window_rect", new List<object>(4) { wx, wy, ww, wh })
+                .Add("crop_rect_phys", new List<object>(4) { cropX, cropY, cropW, cropH })
+                .Add("open_popups", popupsJson)
+                .Add("active_tools", activeToolsJson)
+                .Add("items", itemsJson)
+                .Add("count", itemsJson.Count)
+                .Add("secure_rects", secureRects)
+                .Add("elapsed_ms", (int)sw.ElapsedMilliseconds);
+        }
+
+        private static double DistancePointToRect(int px, int py, int rx, int ry, int rw, int rh)
+        {
+            int right = rx + rw;
+            int bottom = ry + rh;
+            int dx = (px < rx) ? (rx - px) : ((px > right) ? (px - right) : 0);
+            int dy = (py < ry) ? (ry - py) : ((py > bottom) ? (py - bottom) : 0);
+            return Math.Sqrt((double)dx * dx + (double)dy * dy);
+        }
+
+        private static void AddUniqueTooltipEntry(List<object> tooltips, List<string> seenTexts, string text, int x, int y, int w, int h)
+        {
+            string clean = CleanHumanText(text);
+            if (string.IsNullOrEmpty(clean) || w < 6 || h < 6)
+                return;
+            if (clean.Length > 320)
+                clean = clean.Substring(0, 320).Trim();
+            for (int i = 0; i < seenTexts.Count; i++)
+            {
+                if (string.Equals(seenTexts[i], clean, StringComparison.OrdinalIgnoreCase))
+                    return;
+            }
+            seenTexts.Add(clean);
+            tooltips.Add(new JsonObj()
+                .Add("text", clean)
+                .Add("rect", new List<object>(4) { x, y, w, h }));
+        }
+
+        private static string ExtractPopupSubtreeTooltipText(
+            NativeUiaCom.IUIAutomation uia,
+            IntPtr popHwnd,
+            out bool hasMenuItems,
+            out string firstAnyText)
+        {
+            hasMenuItems = false;
+            firstAnyText = "";
+            if (uia == null || TlsPopupRawSubtreeCacheReq == null || popHwnd == IntPtr.Zero || IsHungAppWindow(popHwnd))
+                return "";
+
+            NativeUiaCom.IUIAutomationElement root = null;
+            var toRelease = new List<object>(32);
+            try
+            {
+                root = uia.ElementFromHandleBuildCache(popHwnd, TlsPopupRawSubtreeCacheReq);
+                if (root == null) return "";
+                toRelease.Add(root);
+
+                var sb = new StringBuilder(128);
+                var parts = new List<string>(4);
+                var queue = new Queue<NativeUiaCom.IUIAutomationElement>(16);
+                queue.Enqueue(root);
+
+                int visited = 0;
+                while (queue.Count > 0 && visited < 48)
+                {
+                    NativeUiaCom.IUIAutomationElement cur = queue.Dequeue();
+                    visited++;
+
+                    bool isPwd = false;
+                    int ctId = 0;
+                    string nm = "";
+                    string hlp = "";
+                    string cls = "";
+                    try
+                    {
+                        isPwd = cur.CachedIsPassword != 0;
+                        ctId = cur.CachedControlType;
+                        nm = cur.CachedName ?? "";
+                        hlp = cur.CachedHelpText ?? "";
+                        cls = cur.CachedClassName ?? "";
+                    }
+                    catch { continue; }
+                    if (isPwd) continue;
+
+                    if (ctId == NativeUiaCom.UIA_MenuItemControlTypeId ||
+                        ctId == NativeUiaCom.UIA_ListItemControlTypeId ||
+                        (!string.IsNullOrEmpty(cls) && cls.IndexOf("MenuFlyoutPresenter", StringComparison.OrdinalIgnoreCase) >= 0))
+                    {
+                        hasMenuItems = true;
+                    }
+
+                    string candidate = CleanHumanText(nm);
+                    if (string.IsNullOrEmpty(candidate) && ctId == NativeUiaCom.UIA_ToolTipControlTypeId)
+                        candidate = CleanHumanText(hlp);
+
+                    if (!string.IsNullOrEmpty(candidate))
+                    {
+                        if (string.IsNullOrEmpty(firstAnyText))
+                            firstAnyText = candidate;
+
+                        if (ctId == NativeUiaCom.UIA_ToolTipControlTypeId ||
+                            ctId == NativeUiaCom.UIA_TextControlTypeId ||
+                            (!hasMenuItems && visited <= 12))
+                        {
+                            bool dup = false;
+                            for (int p = 0; p < parts.Count; p++)
+                            {
+                                if (parts[p].IndexOf(candidate, StringComparison.OrdinalIgnoreCase) >= 0)
+                                {
+                                    dup = true;
+                                    break;
+                                }
+                                if (candidate.IndexOf(parts[p], StringComparison.OrdinalIgnoreCase) >= 0)
+                                {
+                                    parts[p] = candidate;
+                                    dup = true;
+                                    break;
+                                }
+                            }
+                            if (!dup && parts.Count < 4)
+                                parts.Add(candidate);
+                        }
+                    }
+
+                    NativeUiaCom.IUIAutomationElementArray kids = null;
+                    try { kids = cur.GetCachedChildren(); } catch { continue; }
+                    if (kids == null) continue;
+                    toRelease.Add(kids);
+
+                    int len = 0;
+                    try { len = kids.Length; } catch { continue; }
+                    for (int i = 0; i < len && visited + queue.Count < 48; i++)
+                    {
+                        NativeUiaCom.IUIAutomationElement ch = null;
+                        try { ch = kids.GetElement(i); } catch { continue; }
+                        if (ch != null)
+                        {
+                            toRelease.Add(ch);
+                            queue.Enqueue(ch);
+                        }
+                    }
+                }
+
+                for (int i = 0; i < parts.Count; i++)
+                {
+                    if (sb.Length > 0) sb.Append(" — ");
+                    sb.Append(parts[i]);
+                }
+                return sb.ToString();
+            }
+            catch
+            {
+                return "";
+            }
+            finally
+            {
+                for (int i = toRelease.Count - 1; i >= 0; i--)
+                {
+                    NativeUiaCom.SafeRelease(toRelease[i]);
+                }
+            }
+        }
+
+        private static List<object> ReadFastCachedSecureRects()
+        {
+            lock (StateCacheLock)
+            {
+                if (CachedState != null && CachedState.SecureRects != null)
+                    return CachedState.SecureRects;
+            }
+            var unionRects = new List<int[]>(4);
+            foreach (KeyValuePair<IntPtr, WindowPwdCacheEntry> kv in WindowPwdCache)
+            {
+                if (kv.Value != null && kv.Value.Rects != null)
+                {
+                    for (int i = 0; i < kv.Value.Rects.Count; i++)
+                    {
+                        int[] r = kv.Value.Rects[i];
+                        AddUniquePwdRect(unionRects, r[0], r[1], r[2], r[3]);
+                    }
+                }
+            }
+            var outList = new List<object>(unionRects.Count);
+            for (int i = 0; i < unionRects.Count; i++)
+            {
+                int[] ur = unionRects[i];
+                outList.Add(new List<object>(4) { ur[0], ur[1], ur[2], ur[3] });
+            }
+            return outList;
+        }
+
+        internal static JsonObj HandleReadTooltips(string id, Dictionary<string, object> req)
+        {
+            Stopwatch sw = Stopwatch.StartNew();
+
+            POINT curPt;
+            if (!GetCursorPos(out curPt))
+            {
+                curPt.X = 0;
+                curPt.Y = 0;
+            }
+
+            int px = HasNumber(req, "x") ? GetInt(req, "x", curPt.X) : curPt.X;
+            int py = HasNumber(req, "y") ? GetInt(req, "y", curPt.Y) : curPt.Y;
+            int radiusPx = HasNumber(req, "radius_px")
+                ? GetInt(req, "radius_px", 320)
+                : (HasNumber(req, "radius") ? GetInt(req, "radius", 320) : 320);
+            if (radiusPx < 32) radiusPx = 32;
+            if (radiusPx > 1200) radiusPx = 1200;
+
+            IntPtr targetHwnd = IntPtr.Zero;
+            long reqHwnd = GetLong(req, "hwnd", 0L);
+            if (reqHwnd > 0)
+            {
+                targetHwnd = new IntPtr(reqHwnd);
+            }
+            else
+            {
+                targetHwnd = FindTopLevelNonSpacediveAtPoint(px, py);
+                if (targetHwnd == IntPtr.Zero)
+                    targetHwnd = GetRealForegroundWindow();
+            }
+
+            RECT targetRect = new RECT();
+            bool hasTargetRect = targetHwnd != IntPtr.Zero && GetWindowRect(targetHwnd, out targetRect);
+            uint rawPid = 0;
+            if (targetHwnd != IntPtr.Zero)
+                GetWindowThreadProcessId(targetHwnd, out rawPid);
+            uint resolvedPid = rawPid;
+            if (targetHwnd != IntPtr.Zero && string.Equals(GetWindowClass(targetHwnd), "ApplicationFrameHostWindow", StringComparison.OrdinalIgnoreCase))
+                ResolveWindowProcessBaseName(targetHwnd, ref resolvedPid);
+
+            List<DetectedPopupInfo> popups = DetectTopLevelOpenPopups(targetHwnd, targetRect, hasTargetRect, rawPid, resolvedPid);
+            var tooltips = new List<object>(4);
+            var seenTexts = new List<string>(4);
+            NativeUiaCom.IUIAutomation uia = GetNativeUia();
+
+            // 1. Fast Win32 tooltips_class32 + WinUI 3 PopupWindowSiteBridge / Qt / Chromium tooltip HWNDs near (px, py) (<1.5ms)
+            for (int i = 0; i < popups.Count; i++)
+            {
+                DetectedPopupInfo pop = popups[i];
+                double dist = DistancePointToRect(px, py, pop.X, pop.Y, pop.W, pop.H);
+                bool isExplicitTipClass =
+                    string.Equals(pop.ClassName, "tooltips_class32", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(pop.ClassName, "QTipLabel", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(pop.ClassName, "OfficeTooltip", StringComparison.OrdinalIgnoreCase) ||
+                    (!string.IsNullOrEmpty(pop.ClassName) && pop.ClassName.IndexOf("ToolTip", StringComparison.OrdinalIgnoreCase) >= 0);
+
+                if (dist <= radiusPx)
+                {
+                    if (!string.IsNullOrEmpty(pop.Title) && isExplicitTipClass)
+                    {
+                        AddUniqueTooltipEntry(tooltips, seenTexts, pop.Title, pop.X, pop.Y, pop.W, pop.H);
+                        continue;
+                    }
+
+                    if (uia != null && pop.Hwnd != IntPtr.Zero && pop.W <= 960 && pop.H <= 540 && sw.ElapsedMilliseconds < 15)
+                    {
+                        bool hasMenuItems;
+                        string firstAny;
+                        string subText = ExtractPopupSubtreeTooltipText(uia, pop.Hwnd, out hasMenuItems, out firstAny);
+                        if (string.IsNullOrEmpty(pop.Title) && !string.IsNullOrEmpty(firstAny))
+                            pop.Title = firstAny;
+
+                        if (!string.IsNullOrEmpty(subText) && (isExplicitTipClass || (!hasMenuItems && pop.H <= 240)))
+                        {
+                            AddUniqueTooltipEntry(tooltips, seenTexts, subText, pop.X, pop.Y, pop.W, pop.H);
+                        }
+                    }
+                    else if (!string.IsNullOrEmpty(pop.Title) && pop.H <= 160 && pop.W <= 720 &&
+                             !string.Equals(pop.ClassName, "#32768", StringComparison.Ordinal) &&
+                             !string.Equals(pop.ClassName, "#32770", StringComparison.Ordinal))
+                    {
+                        AddUniqueTooltipEntry(tooltips, seenTexts, pop.Title, pop.X, pop.Y, pop.W, pop.H);
+                    }
+                }
+            }
+
+            // 2. Fast inline XAML PopupRoot / UIA ToolTip (50022) probe ONLY when WindowFromPoint near cursor is a popup/XAML island (avoids 6ms Blink DOM hit-test when no tooltip is open!)
+            if (tooltips.Count == 0 && uia != null && TlsTooltipPointCacheReq != null && sw.ElapsedMilliseconds < 2)
+            {
+                POINT probeWinPt;
+                probeWinPt.X = px + 10;
+                probeWinPt.Y = py + 28;
+                IntPtr hitHwnd = WindowFromPoint(probeWinPt);
+                string hitCls = hitHwnd != IntPtr.Zero ? GetWindowClass(hitHwnd) : "";
+                bool skipHeavyBlinkDom = !string.IsNullOrEmpty(hitCls) &&
+                    hitCls.IndexOf("Chrome_RenderWidgetHostHWND", StringComparison.OrdinalIgnoreCase) >= 0;
+
+                if (!skipHeavyBlinkDom)
+                {
+                    var pt = new NativeUiaCom.tagPOINT();
+                    pt.x = probeWinPt.X;
+                    pt.y = probeWinPt.Y;
+                    NativeUiaCom.IUIAutomationElement hit = null;
+                    try
+                    {
+                        hit = uia.ElementFromPointBuildCache(pt, TlsTooltipPointCacheReq);
+                        if (hit != null && !IsSpacedivePid((uint)hit.CachedProcessId) && hit.CachedIsPassword == 0 && hit.CachedIsOffscreen == 0)
+                        {
+                            int ctId = hit.CachedControlType;
+                            string cls = hit.CachedClassName ?? "";
+                            string ariaRole = GetCachedStringProp(hit, NativeUiaCom.UIA_AriaRolePropertyId);
+                            bool isTipEl =
+                                ctId == NativeUiaCom.UIA_ToolTipControlTypeId ||
+                                string.Equals(ariaRole, "tooltip", StringComparison.OrdinalIgnoreCase) ||
+                                (!string.IsNullOrEmpty(cls) &&
+                                 (cls.IndexOf("ToolTip", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                  cls.IndexOf("TeachingTip", StringComparison.OrdinalIgnoreCase) >= 0));
+
+                            if (isTipEl)
+                            {
+                                int tx, ty, tw, th;
+                                if (TryUnpackTagRect(hit.CachedBoundingRectangle, out tx, out ty, out tw, out th) &&
+                                    tw >= 8 && th >= 8 &&
+                                    DistancePointToRect(px, py, tx, ty, tw, th) <= radiusPx)
+                                {
+                                    string tipTxt = CleanHumanText(hit.CachedName ?? "");
+                                    if (string.IsNullOrEmpty(tipTxt))
+                                        tipTxt = CleanHumanText(hit.CachedHelpText ?? "");
+                                    if (string.IsNullOrEmpty(tipTxt))
+                                        tipTxt = CleanHumanText(GetCachedStringProp(hit, NativeUiaCom.UIA_FullDescriptionPropertyId));
+                                    if (!string.IsNullOrEmpty(tipTxt))
+                                    {
+                                        AddUniqueTooltipEntry(tooltips, seenTexts, tipTxt, tx, ty, tw, th);
+                                        AddOrUpdateDetectedPopup(popups, targetHwnd, !string.IsNullOrEmpty(cls) ? cls : "ToolTip", tx, ty, tw, th, tipTxt, false);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    catch { }
+                    finally
+                    {
+                        NativeUiaCom.SafeRelease(hit);
+                    }
+                }
+            }
+
+            var popupsJson = new List<object>(popups.Count);
+            for (int i = 0; i < popups.Count; i++)
+            {
+                DetectedPopupInfo pop = popups[i];
+                popupsJson.Add(new JsonObj()
+                    .Add("hwnd", (long)pop.Hwnd)
+                    .Add("class_name", pop.ClassName ?? "")
+                    .Add("rect", new List<object>(4) { pop.X, pop.Y, pop.W, pop.H })
+                    .Add("title", pop.Title ?? ""));
+            }
+
+            return MakeOk(id)
+                .Add("x", px)
+                .Add("y", py)
+                .Add("radius_px", radiusPx)
+                .Add("tooltips", tooltips)
+                .Add("open_popups", popupsJson)
+                .Add("secure_rects", ReadFastCachedSecureRects())
+                .Add("elapsed_ms", (int)sw.ElapsedMilliseconds);
         }
 
         // ------------------------------------------------------------------
@@ -6131,16 +8427,127 @@ namespace Spacedive
             }
             catch { }
 
+            bool menuInspectOk = false;
+            try
+            {
+                JsonObj menuCheck = RunOnMtaWorker("selftest_menu", delegate()
+                {
+                    bool humanizeOk =
+                        HumanizeAutomationId("PencilButton") == "Pencil" &&
+                        HumanizeAutomationId("FillWithColorButton") == "Fill with color" &&
+                        HumanizeAutomationId("RectangleTool") == "Rectangle" &&
+                        HumanizeAutomationId("BrushesSplitButton") == "Brushes" &&
+                        HumanizeAutomationId("1042") == "" &&
+                        CleanHumanText("\uED63 Pencil") == "Pencil" &&
+                        CleanHumanText("\uE70F") == "";
+
+                    // Exercise live COM pattern probe helper (SelectionItem / Toggle / ExpandCollapse / LegacyIAccessible)
+                    NativeUiaCom.IUIAutomation uia = GetNativeUia();
+                    bool livePatHygieneOk = (uia != null);
+                    if (uia != null)
+                    {
+                        NativeUiaCom.IUIAutomationElement rootEl = null;
+                        try
+                        {
+                            IntPtr fg = GetRealForegroundWindow();
+                            if (fg != IntPtr.Zero && !IsHungAppWindow(fg))
+                            {
+                                rootEl = uia.ElementFromHandle(fg);
+                                if (rootEl != null)
+                                {
+                                    bool isSel, isExp;
+                                    string lDesc, lHelp, lKey;
+                                    TryProbeLiveToolbarPatterns(rootEl, out isSel, out isExp, out lDesc, out lHelp, out lKey);
+                                }
+                            }
+                        }
+                        catch { }
+                        finally
+                        {
+                            NativeUiaCom.SafeRelease(rootEl);
+                        }
+                    }
+
+                    // Warmup 1 pass then check JSON round-trip + COM handle release hygiene across repeated runs
+                    var tbInvalidReq = new Dictionary<string, object>();
+                    tbInvalidReq["hwnd"] = -1L;
+                    tbInvalidReq["region"] = "top";
+                    tbInvalidReq["max_items"] = 24;
+                    JsonObj tbEmpty = HandleInspectToolbar("tb_empty", tbInvalidReq);
+
+                    var tbLiveReq = new Dictionary<string, object>();
+                    tbLiveReq["region"] = "auto";
+                    tbLiveReq["max_items"] = 32;
+                    JsonObj tbLive = HandleInspectToolbar("tb_live", tbLiveReq);
+
+                    var ttReq = new Dictionary<string, object>();
+                    ttReq["x"] = 400;
+                    ttReq["y"] = 100;
+                    ttReq["radius_px"] = 320;
+                    JsonObj ttLive = HandleReadTooltips("tt_live", ttReq);
+
+                    string tbJson = MiniJson.Serialize(tbLive);
+                    Dictionary<string, object> tbParsed = MiniJson.ParseObject(tbJson);
+                    string ttJson = MiniJson.Serialize(ttLive);
+                    Dictionary<string, object> ttParsed = MiniJson.ParseObject(ttJson);
+
+                    bool jsonOk =
+                        GetJsonBoolField(tbEmpty, "ok") &&
+                        GetJsonBoolField(tbLive, "ok") &&
+                        HasJsonField(tbLive, "items") &&
+                        HasJsonField(tbLive, "open_popups") &&
+                        HasJsonField(tbLive, "crop_rect_phys") &&
+                        HasJsonField(tbLive, "secure_rects") &&
+                        GetJsonBoolField(ttLive, "ok") &&
+                        HasJsonField(ttLive, "tooltips") &&
+                        HasJsonField(ttLive, "open_popups") &&
+                        tbParsed != null && tbParsed.ContainsKey("items") && tbParsed.ContainsKey("open_popups") &&
+                        ttParsed != null && ttParsed.ContainsKey("tooltips") && ttParsed.ContainsKey("open_popups");
+
+                    GC.Collect();
+                    GC.WaitForPendingFinalizers();
+                    GC.Collect();
+                    int handlesBefore;
+                    using (Process self = Process.GetCurrentProcess())
+                    {
+                        handlesBefore = self.HandleCount;
+                    }
+
+                    for (int iter = 0; iter < 4; iter++)
+                    {
+                        JsonObj r1 = HandleInspectToolbar("tb_loop", tbInvalidReq);
+                        JsonObj r2 = HandleReadTooltips("tt_loop", ttReq);
+                        if (!GetJsonBoolField(r1, "ok") || !GetJsonBoolField(r2, "ok"))
+                            jsonOk = false;
+                    }
+
+                    GC.Collect();
+                    GC.WaitForPendingFinalizers();
+                    GC.Collect();
+                    int handlesAfter;
+                    using (Process self = Process.GetCurrentProcess())
+                    {
+                        handlesAfter = self.HandleCount;
+                    }
+                    bool noHandleLeak = (handlesAfter - handlesBefore) <= 24;
+
+                    return new JsonObj().Add("ok", humanizeOk && livePatHygieneOk && jsonOk && noHandleLeak);
+                }, 5500);
+                menuInspectOk = GetJsonBoolField(menuCheck, "ok");
+            }
+            catch { }
+
             Console.WriteLine(string.Format(
                 CultureInfo.InvariantCulture,
-                "SELFTEST UIA={0} CLIPBOARD={1} RESOLVER={2} V03_SECURITY={3} OS_BRIDGE={4}",
+                "SELFTEST UIA={0} CLIPBOARD={1} RESOLVER={2} V03_SECURITY={3} OS_BRIDGE={4} MENU_INSPECT={5}",
                 uiaOk,
                 clipboardOk,
                 resolverOk,
                 v03SecurityOk,
-                osBridgeOk));
+                osBridgeOk,
+                menuInspectOk));
 
-            return (uiaOk && clipboardOk && resolverOk && v03SecurityOk && osBridgeOk) ? 0 : 1;
+            return (uiaOk && clipboardOk && resolverOk && v03SecurityOk && osBridgeOk && menuInspectOk) ? 0 : 1;
         }
 
         private static JsonObj DispatchMtaOp(string id, string op, Dictionary<string, object> req)
@@ -6153,6 +8560,10 @@ namespace Spacedive
                     return HandleElementAt(id, req);
                 case "ax_query":
                     return HandleAxQuery(id, req);
+                case "inspect_toolbar":
+                    return HandleInspectToolbar(id, req);
+                case "read_tooltips":
+                    return HandleReadTooltips(id, req);
                 case "ax_act":
                     return HandleAxAct(id, req);
                 case "bg_click":

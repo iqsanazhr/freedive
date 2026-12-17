@@ -104,6 +104,8 @@
   // Top-Center Pelagic Liquid Sphere + Alice Live Voice Transcript State
   let showAliceVoiceOrb = true;
   let voiceOpen = false;
+  let voiceChatActive = false;
+  let audioVoiceOpen = false;
   let micLevel = 0;
   let aliceLevel = 0;
   let targetBands = [0, 0, 0];
@@ -114,10 +116,20 @@
   let lqCyVel = 0;
   let lqEnergy = 0.28;
 
+  const VOICE_CAPTION_IDLE_HIDE_SEC = 3.2;
+  const VOICE_END_HOLD_SEC = 1.8;
+
   let voiceWho = "alice";
   let voiceText = "";
   let voicePrevUser = "";
   let voiceLastTextUpdateSec = 0;
+  let lastSeenVoiceSig = "";
+  let dismissedVoiceSig = "";
+  let voiceLastActiveSec = 0;
+  let voiceAutoHideTimer = 0;
+  let voiceEndHoldUntilSec = 0;
+  let voiceEndHoldTimer = 0;
+  let trailingWordSettleTimer = 0;
   let demoVoiceUntilSec = 0;
   let demoVoiceEnergy = 0;
 
@@ -128,13 +140,104 @@
       .replace(/>/g, "&gt;");
   }
 
+  function clearVoiceAutoHideTimer() {
+    if (voiceAutoHideTimer) {
+      clearTimeout(voiceAutoHideTimer);
+      voiceAutoHideTimer = 0;
+    }
+  }
+
+  function scheduleVoiceCaptionAutoHide(nowSec) {
+    clearVoiceAutoHideTimer();
+    const refNow = typeof nowSec === "number" ? nowSec : performance.now() / 1000;
+    const elapsed = Math.max(0, refNow - voiceLastActiveSec);
+    const remSec = Math.max(0.02, VOICE_CAPTION_IDLE_HIDE_SEC - elapsed);
+    voiceAutoHideTimer = setTimeout(() => {
+      voiceAutoHideTimer = 0;
+      renderAliceCaptionCard(performance.now() / 1000);
+    }, Math.ceil(remSec * 1000) + 20);
+  }
+
+  function clearVoiceEndHoldTimer() {
+    if (voiceEndHoldTimer) {
+      clearTimeout(voiceEndHoldTimer);
+      voiceEndHoldTimer = 0;
+    }
+    voiceEndHoldUntilSec = 0;
+  }
+
+  function isCaptionCardVisible() {
+    return Boolean(aliceCaptionCard && aliceCaptionCard.classList.contains("visible"));
+  }
+
+  function isVoiceKineticallyActive(nowSec) {
+    if (nowSec < demoVoiceUntilSec) return true;
+    if (aliceLevel >= 0.02) return true;
+    if (voiceOpen && micLevel >= 0.02) return true;
+    if (isCaptionCardVisible()) return true;
+    return false;
+  }
+
   function renderAliceCaptionCard(nowSec) {
     if (!aliceCaptionCard) return;
     const isDemo = nowSec < demoVoiceUntilSec;
-    const active = (voiceOpen || isDemo) && Boolean(voiceText && voiceText.trim().length > 0);
+    const inEndHold = !voiceOpen && nowSec < voiceEndHoldUntilSec;
+    const cleanText = voiceText ? voiceText.trim() : "";
+    const active = (voiceOpen || isDemo || inEndHold) && cleanText.length > 0;
     if (!active || !showAliceVoiceOrb) {
+      if (trailingWordSettleTimer) {
+        clearTimeout(trailingWordSettleTimer);
+        trailingWordSettleTimer = 0;
+      }
+      clearVoiceAutoHideTimer();
+      if (!voiceOpen && !isDemo && !inEndHold) {
+        lastSeenVoiceSig = "";
+        dismissedVoiceSig = "";
+      }
+      const wasVis = aliceCaptionCard.classList.contains("visible");
       aliceCaptionCard.classList.remove("visible");
+      if (wasVis) {
+        orbNeedsDraw = true;
+        requestSettleLoop();
+      }
       return;
+    }
+
+    const sig = `${voiceWho}:${cleanText}`;
+    if (sig !== lastSeenVoiceSig) {
+      lastSeenVoiceSig = sig;
+      dismissedVoiceSig = "";
+      voiceLastActiveSec = nowSec;
+      scheduleVoiceCaptionAutoHide(nowSec);
+    } else if (
+      sig !== dismissedVoiceSig &&
+      (isDemo ||
+        (voiceOpen &&
+          ((voiceWho === "alice" && aliceLevel > 0.045) ||
+            (voiceWho === "you" && micLevel > 0.055))))
+    ) {
+      voiceLastActiveSec = nowSec;
+      scheduleVoiceCaptionAutoHide(nowSec);
+    }
+
+    if (!isDemo && (sig === dismissedVoiceSig || nowSec - voiceLastActiveSec >= VOICE_CAPTION_IDLE_HIDE_SEC)) {
+      dismissedVoiceSig = sig;
+      if (trailingWordSettleTimer) {
+        clearTimeout(trailingWordSettleTimer);
+        trailingWordSettleTimer = 0;
+      }
+      clearVoiceAutoHideTimer();
+      const wasVis = aliceCaptionCard.classList.contains("visible");
+      aliceCaptionCard.classList.remove("visible");
+      if (wasVis) {
+        orbNeedsDraw = true;
+        requestSettleLoop();
+      }
+      return;
+    }
+
+    if (!isDemo && !voiceAutoHideTimer) {
+      scheduleVoiceCaptionAutoHide(nowSec);
     }
 
     const pal = currentPalette;
@@ -143,7 +246,6 @@
     const nameColor = isYou ? "rgba(60, 60, 67, 0.68)" : pal.accentHex;
     const speakerLabel = isYou ? "YOU" : "ALICE";
 
-    const cleanText = voiceText.trim();
     const words = cleanText.split(/\s+/);
     const recentlyStreaming = nowSec - voiceLastTextUpdateSec < 0.75 && words.length >= 2;
     let bodyHtml;
@@ -151,6 +253,11 @@
       const head = escapeVoiceHtml(words.slice(0, -1).join(" "));
       const tail = escapeVoiceHtml(words[words.length - 1]);
       bodyHtml = `${head} <span class="alice-trailing-word">${tail}</span>`;
+      if (trailingWordSettleTimer) clearTimeout(trailingWordSettleTimer);
+      trailingWordSettleTimer = setTimeout(() => {
+        trailingWordSettleTimer = 0;
+        renderAliceCaptionCard(performance.now() / 1000);
+      }, 760);
     } else {
       bodyHtml = escapeVoiceHtml(cleanText);
     }
@@ -185,7 +292,6 @@
     orbNeedsDraw = true;
     renderAliceCaptionCard(performance.now() / 1000);
   }
-  applyOverlayMascotColor("cyan");
 
   // MANDATORY ergonomic side-of-cursor resting offset
   const REST_OFFSET_X = 28;
@@ -239,6 +345,7 @@
   let rafId = 0;
   let lastTs = performance.now();
   let fpsSmooth = 120;
+  applyOverlayMascotColor("cyan");
 
   // Cached Pill DOMRects — updated ONLY on show/hide/resize, never inside onCursor or 120Hz frameLoop!
   let cachedMiniDockRect = null;
@@ -318,12 +425,16 @@
     lastActivityAt = performance.now() / 1000;
   }
 
-  function wakeLoop() {
-    markActivity();
-    if (!rafId && overlayVisible) {
+  function requestSettleLoop() {
+    if (!rafId && overlayVisible && typeof requestAnimationFrame === "function") {
       lastTs = performance.now();
       rafId = requestAnimationFrame(frameLoop);
     }
+  }
+
+  function wakeLoop() {
+    markActivity();
+    requestSettleLoop();
   }
 
   window.addEventListener("resize", () => {
@@ -1029,6 +1140,7 @@
       if (typeof cfg.showAliceVoiceOrb === "boolean") {
         showAliceVoiceOrb = cfg.showAliceVoiceOrb;
         if (aliceVoiceStage) aliceVoiceStage.style.display = showAliceVoiceOrb ? "flex" : "none";
+        renderAliceCaptionCard(performance.now() / 1000);
         orbNeedsDraw = true;
       }
       if (typeof cfg.followPointer === "boolean") followPointer = cfg.followPointer;
@@ -1057,7 +1169,8 @@
         if (!v) return;
         const nowSec = performance.now() / 1000;
         if (v.ev === "audio") {
-          voiceOpen = Boolean(v.voiceOpen);
+          audioVoiceOpen = Boolean(v.voiceOpen);
+          voiceOpen = voiceChatActive || audioVoiceOpen;
           micLevel = Number(v.mic || 0);
           aliceLevel = Number(v.alice || 0);
           if (Array.isArray(v.bands) && v.bands.length >= 3) {
@@ -1065,19 +1178,44 @@
             targetBands[1] = Number(v.bands[1] || 0);
             targetBands[2] = Number(v.bands[2] || 0);
           }
-          if (!voiceOpen && nowSec >= demoVoiceUntilSec) {
-            aliceCaptionCard.classList.remove("visible");
+          const curClean = voiceText ? voiceText.trim() : "";
+          const curSig = curClean ? `${voiceWho}:${curClean}` : "";
+          if (
+            voiceOpen &&
+            curSig &&
+            curSig !== dismissedVoiceSig &&
+            ((voiceWho === "alice" && aliceLevel > 0.045) || (voiceWho === "you" && micLevel > 0.055))
+          ) {
+            voiceLastActiveSec = nowSec;
+            scheduleVoiceCaptionAutoHide(nowSec);
+          }
+          if (!voiceOpen && nowSec >= demoVoiceUntilSec && nowSec >= voiceEndHoldUntilSec) {
+            clearVoiceAutoHideTimer();
+            lastSeenVoiceSig = "";
+            dismissedVoiceSig = "";
+            if (aliceCaptionCard) aliceCaptionCard.classList.remove("visible");
           }
         } else if (v.ev === "you_partial") {
-          if (voiceOpen && typeof v.text === "string" && v.text.trim()) {
+          if (typeof v.text === "string" && v.text.trim()) {
+            clearVoiceEndHoldTimer();
+            voiceChatActive = true;
+            voiceOpen = true;
+            const nextText = v.text.trim();
+            if (nextText !== voiceText || voiceWho !== "you") {
+              voiceLastTextUpdateSec = nowSec;
+            }
             voiceWho = "you";
-            voiceText = v.text.trim();
-            voiceLastTextUpdateSec = nowSec;
+            voiceText = nextText;
             renderAliceCaptionCard(nowSec);
           }
         } else if (v.ev === "voice_chat") {
-          voiceOpen = Boolean(v.active);
-          if (voiceOpen) {
+          voiceChatActive = Boolean(v.active);
+          if (!voiceChatActive) {
+            audioVoiceOpen = false;
+          }
+          voiceOpen = voiceChatActive || audioVoiceOpen;
+          if (voiceChatActive) {
+            clearVoiceEndHoldTimer();
             const nextWho = v.who === "you" ? "you" : "alice";
             const nextText = String(v.text || "");
             if (nextText !== voiceText || nextWho !== voiceWho) {
@@ -1088,22 +1226,63 @@
             voicePrevUser = String(v.prevUser || "");
             renderAliceCaptionCard(nowSec);
           } else if (nowSec >= demoVoiceUntilSec) {
-            voiceText = "";
-            voicePrevUser = "";
-            aliceCaptionCard.classList.remove("visible");
+            const curClean = voiceText ? voiceText.trim() : "";
+            const curSig = curClean ? `${voiceWho}:${curClean}` : "";
+            const stillUnread =
+              curClean.length > 0 &&
+              curSig !== dismissedVoiceSig &&
+              nowSec - voiceLastActiveSec < VOICE_CAPTION_IDLE_HIDE_SEC;
+            if (stillUnread) {
+              // Hold final spoken subtitle for up to VOICE_END_HOLD_SEC (1.8s) before auto-fading cleanly to 0% Kinetic Sleep
+              clearVoiceEndHoldTimer();
+              const remIdle = Math.max(0.2, VOICE_CAPTION_IDLE_HIDE_SEC - (nowSec - voiceLastActiveSec));
+              const holdDur = Math.min(VOICE_END_HOLD_SEC, remIdle);
+              voiceEndHoldUntilSec = nowSec + holdDur;
+              renderAliceCaptionCard(nowSec);
+              voiceEndHoldTimer = setTimeout(() => {
+                voiceEndHoldTimer = 0;
+                voiceEndHoldUntilSec = 0;
+                if (!voiceOpen && performance.now() / 1000 >= demoVoiceUntilSec) {
+                  clearVoiceAutoHideTimer();
+                  voiceText = "";
+                  voicePrevUser = "";
+                  lastSeenVoiceSig = "";
+                  dismissedVoiceSig = "";
+                  if (aliceCaptionCard) aliceCaptionCard.classList.remove("visible");
+                  orbNeedsDraw = true;
+                  requestSettleLoop();
+                }
+              }, Math.ceil(holdDur * 1000) + 20);
+            } else {
+              clearVoiceEndHoldTimer();
+              clearVoiceAutoHideTimer();
+              voiceText = "";
+              voicePrevUser = "";
+              lastSeenVoiceSig = "";
+              dismissedVoiceSig = "";
+              if (aliceCaptionCard) aliceCaptionCard.classList.remove("visible");
+              orbNeedsDraw = true;
+              requestSettleLoop();
+            }
           }
         } else if (v.ev === "demo_voice") {
+          clearVoiceEndHoldTimer();
           if (v.active === false) {
             demoVoiceUntilSec = 0;
             demoVoiceEnergy = 0;
             if (!voiceOpen) {
+              clearVoiceAutoHideTimer();
               voiceText = "";
               voicePrevUser = "";
-              aliceCaptionCard.classList.remove("visible");
+              lastSeenVoiceSig = "";
+              dismissedVoiceSig = "";
+              if (aliceCaptionCard) aliceCaptionCard.classList.remove("visible");
             }
           } else {
             demoVoiceUntilSec = nowSec + Number(v.hold_s || 3.4);
             demoVoiceEnergy = Number(v.energy ?? 0.92);
+            lastSeenVoiceSig = "";
+            dismissedVoiceSig = "";
             voiceWho = v.who === "you" ? "you" : "alice";
             voiceText = String(v.text || "");
             voicePrevUser = String(v.prevUser || "");
@@ -1111,8 +1290,13 @@
             renderAliceCaptionCard(nowSec);
           }
         }
-        if (voiceOpen || nowSec < demoVoiceUntilSec || aliceLevel > 0.012) {
+        if (isVoiceKineticallyActive(nowSec)) {
           wakeLoop();
+        } else if (
+          showAliceVoiceOrb &&
+          (Math.abs(lqRadius - 29.0) > 0.15 || Math.abs(lqCy - 54.0) > 0.15)
+        ) {
+          requestSettleLoop();
         }
       });
     }
@@ -1402,7 +1586,7 @@
 
     // Top-Center Pelagic Liquid Sphere Canvas (only draws while active or settling!)
     const isDemoVoice = now < demoVoiceUntilSec;
-    const activeVoiceSession = voiceOpen || isDemoVoice || aliceLevel > 0.012;
+    const activeVoiceSession = isVoiceKineticallyActive(now);
     if (showAliceVoiceOrb && liquidCtx) {
       const orbSettling = Math.abs(lqRadius - 29.0) > 0.12 || Math.abs(lqCy - 54.0) > 0.12 || Math.abs(lqRadiusVel) > 0.08;
       if (activeVoiceSession || orbSettling || orbNeedsDraw) {
@@ -1469,7 +1653,10 @@
         demoVoiceEnergy = 0;
         orbNeedsDraw = true;
         if (!voiceOpen) {
-          aliceCaptionCard.classList.remove("visible");
+          clearVoiceAutoHideTimer();
+          lastSeenVoiceSig = "";
+          dismissedVoiceSig = "";
+          if (aliceCaptionCard) aliceCaptionCard.classList.remove("visible");
         }
       }
     }
@@ -1702,7 +1889,7 @@
     if (
       instSpeed < 0.15 &&
       !activeFlight &&
-      !voiceOpen &&
+      !activeVoiceSession &&
       inks.length === 0 &&
       !confirmState &&
       !speechState &&

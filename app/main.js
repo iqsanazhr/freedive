@@ -263,6 +263,8 @@ if (cliSkinIdx >= 0 && args[cliSkinIdx + 1] && VALID_SKINS.includes(args[cliSkin
 }
 
 let lastBridgeConnected = null;
+let lastVoiceChatEvent = null;
+let lastVoiceAudioEvent = null;
 
 function isDriveTaskActivelyRunning() {
   if (!bridgeTaskActive) return false;
@@ -523,7 +525,11 @@ function handleVoiceSyncEvent(evObj) {
     }
     return;
   }
-  if (evObj.ev === "you_partial") {
+  if (evObj.ev === "voice_chat") {
+    lastVoiceChatEvent = evObj;
+  } else if (evObj.ev === "audio") {
+    lastVoiceAudioEvent = evObj;
+  } else if (evObj.ev === "you_partial") {
     if (typeof evObj.text === "string" && evObj.text.trim()) {
       sendToBridge({ op: "voice_partial", text: evObj.text.trim() });
     }
@@ -532,11 +538,16 @@ function handleVoiceSyncEvent(evObj) {
 }
 
 function startAliceVoiceSyncDaemon() {
-  if (!fs.existsSync(VOICE_SYNC_EXE)) return;
+  if (!fs.existsSync(VOICE_SYNC_EXE)) {
+    appendBridgeLog(`[spacedive] SpacediveVoiceSync missing at ${VOICE_SYNC_EXE}`);
+    return;
+  }
   try {
     voiceSyncProc = spawn(VOICE_SYNC_EXE, [], {
+      cwd: ROOT_DIR,
       windowsHide: true,
       stdio: ["pipe", "pipe", "ignore"],
+      env: { ...process.env },
     });
     win32.assignProcessToJob(voiceSyncProc);
 
@@ -817,6 +828,12 @@ function createOverlayWindow() {
     applyOverlayHardening();
     broadcastConfig();
     if (lastBridgeConnected) overlayWin.webContents.send("spacedive:event", lastBridgeConnected);
+    if (lastVoiceAudioEvent && lastVoiceAudioEvent.voiceOpen) {
+      overlayWin.webContents.send("spacedive:voice", lastVoiceAudioEvent);
+    }
+    if (lastVoiceChatEvent) {
+      overlayWin.webContents.send("spacedive:voice", lastVoiceChatEvent);
+    }
   });
 }
 

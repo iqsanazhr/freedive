@@ -475,7 +475,7 @@
       const deciderShort = String(connectedDecider || "local").split(":").pop();
       const deciderLabel =
         deciderShort === "local" ? "Local safety decider ready" : `Safety gate (${escapeHtml(deciderShort)})`;
-      const deciderMetric = deciderShort === "local" ? "0 ms" : "v0.5";
+      const deciderMetric = deciderShort === "local" ? "0 ms" : "v0.6";
       telemetryRows.innerHTML = `
         <div class="t-row">
           <span class="t-left"><span class="mark-ok">✓</span>&nbsp; 120Hz GPU DirectComposition</span>
@@ -489,7 +489,7 @@
           <span class="t-left">${connected ? "✓" : "●"}&nbsp; ${
         connected ? `Session 127.0.0.1:${connectedPort} connected` : "Linking local session bridge..."
       }</span>
-          <span class="tnum">${connected ? "v0.5" : String(connectedPort)}</span>
+          <span class="tnum">${connected ? "v0.6" : String(connectedPort)}</span>
         </div>`;
       return;
     }
@@ -844,7 +844,7 @@
             }
             const stepSummary = detail ? `${rawTitle} • ${detail}` : rawTitle;
             if (!taskTitle) {
-              taskTitle = "OS Symbiosis • v0.5";
+              taskTitle = "OS Symbiosis • v0.6";
               taskState = "done";
               taskStartSec = performance.now() / 1000;
             }

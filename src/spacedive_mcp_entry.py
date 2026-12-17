@@ -1,4 +1,4 @@
-"""Spacedive MCP server entrypoint on Windows 11 (v0.5.0).
+"""Spacedive MCP server entrypoint on Windows 11 (v0.6.0).
 
 1. Applies `spacedive_win_patch.apply()` so runtime modules use the Spacedive
    config/state paths (`~/.config/spacedive/config.toml`, `~/.spacedive`),
@@ -552,9 +552,14 @@ def build(
         return await bridge.call("tasks")
 
     @m.tool()
-    async def spacedive_act(lines: list[str] | str, mode: str | None = None) -> list[str]:
+    async def spacedive_act(
+        lines: list[str] | str,
+        mode: str | None = None,
+        verify: bool = True,
+    ):
         """Run validated command lines in order through safety in `mode` (switching mode automatically
-        if provided while idle) or in the session's current mode. Coordinates are JPEG pixels."""
+        if provided while idle) or in the session's current mode. Coordinates are JPEG pixels.
+        When `verify=True` (default), returns `[BEFORE | AFTER + 100px Grid]` visual echo JPEG + `temporal_verify` telemetry."""
         clean_mode = _normalize_mode(mode)
         clean_lines = _normalize_lines(lines)
         if clean_mode is not None:
@@ -562,18 +567,38 @@ def build(
                 await bridge.ensure_mode(clean_mode)
             else:
                 await bridge.call("set_mode", mode=clean_mode)
-        return await bridge.call("act", lines=clean_lines)
+        act_kwargs: dict[str, Any] = {"lines": clean_lines}
+        if verify:
+            act_kwargs["verify"] = True
+        res = await bridge.call("act", **act_kwargs)
+        if verify and isinstance(res, dict) and res.get("jpeg_b64"):
+            strip_jpeg_b64 = str(res["jpeg_b64"])
+            text_payload: dict[str, Any] = {
+                "results": res.get("results"),
+                "temporal_verify": res.get("temporal_verify") or {},
+            }
+            if isinstance(res.get("strip_meta"), dict):
+                text_payload["strip_meta"] = res["strip_meta"]
+            return [
+                TextContent(type="text", text=json.dumps(text_payload)),
+                ImageContent(type="image", data=strip_jpeg_b64, mimeType="image/jpeg"),
+            ]
+        if isinstance(res, dict) and "results" in res:
+            return res["results"]
+        return res
 
     @m.tool()
     async def spacedive_point(
         instruction: str,
         action: str = "click",
         mode: str | None = None,
-    ) -> list[str]:
+        verify: bool = True,
+    ):
         """Resolve and act on one named UI target (e.g. 'lagu Everything You Are paling atas',
         'tombol Play', 'kolom pencarian') via Spacedive's 4-Tier Windows Hybrid Pointer
         (Tier 1: SpacediveUia <15ms -> Tier 1.5: Text Choice -> Tier 2: Mixed-Omni Set-of-Mark #N -> Tier 3: 1:1 HiDPI Zoom).
-        Set `action="double"` for media track rows or file items, and `mode="drive"` for single-call Voice Mode."""
+        Set `action="double"` for media track rows or file items, `mode="drive"` for single-call Voice Mode,
+        and `verify=True` (default) to receive `[BEFORE | AFTER]` post-click visual verification."""
         clean_mode = _normalize_mode(mode)
         if clean_mode is not None:
             if isinstance(bridge, SpacediveMcpBridge):
@@ -604,7 +629,25 @@ def build(
         }.get(act_clean, "")
         full_inst = prefix + instruction.strip()
         quoted = full_inst.replace("\\", "\\\\").replace('"', '\\"')
-        return await bridge.call("act", lines=[f'point "{quoted}"'])
+        act_kwargs: dict[str, Any] = {"lines": [f'point "{quoted}"']}
+        if verify:
+            act_kwargs["verify"] = True
+        res = await bridge.call("act", **act_kwargs)
+        if verify and isinstance(res, dict) and res.get("jpeg_b64"):
+            strip_jpeg_b64 = str(res["jpeg_b64"])
+            text_payload = {
+                "results": res.get("results"),
+                "temporal_verify": res.get("temporal_verify") or {},
+            }
+            if isinstance(res.get("strip_meta"), dict):
+                text_payload["strip_meta"] = res["strip_meta"]
+            return [
+                TextContent(type="text", text=json.dumps(text_payload)),
+                ImageContent(type="image", data=strip_jpeg_b64, mimeType="image/jpeg"),
+            ]
+        if isinstance(res, dict) and "results" in res:
+            return res["results"]
+        return res
 
     @m.tool()
     async def spacedive_decide(questions: list[Decision]) -> list[dict]:
@@ -644,7 +687,7 @@ def build(
         - `window`: `list` | `snap` (`target` app/fg, `value` in left|right|top|bottom|top-left|top-right|bottom-left|bottom-right|center|maximize|minimize|restore) | `split` (`target` App A, `target2` App B, `amount=0.5`) | `pin` (`value="on"|"off"|"toggle"`) | `focus_mode` (`value="on"|"restore"`) | `close` (`SafetyGate` confirm).
         - `app`: `catalog` (`target` filter) | `launch` (`target` Win32/MSIX/UWP/PWA name or AUMID) | `open_uri` (`target` allowlisted URI e.g. "spotify:search:...") | `ide_goto` (`target` local path, `value="line:col"`, `target2="code"|"antigravity"|"cursor"`).
         - `office`: `status` | `read` (`target` range/"selection"/"used_range"/"outline", `target2` sheet/slide) | `write` (`target` cell/range/shape, `value` plain text or `=FORMULA`) | `undo` (flies 120Hz Manta + Liquid Glass `highlight` to `rect_phys`).
-        - `canvas`: `draw_path` (`value` SVG M/L/H/V/Q/C/Z or JSON `[[[x,y],...]]` 120Hz cursor vector drawing) | `two_point` (`value="X1,Y1,X2,Y2"`, optional `target`="rectangle"|"trendline"|"fib" 2-click CAD placement) | `tv_timeframe` (`value`="1"|"5"|"15"|"1H"|"4H"|"1D"|"1W") | `chart_crop` (returns 1:1 HiDPI Price-Axis JPEG strip stamped with `Y=` frame ruler ticks) | `capcut_drafts` (`target` optional draft name) | `capcut_action` (`target`="play_pause"|"split"|"split_all"|"ripple_trim_left"|"ripple_trim_right"|"step_frame"|"prev_cut"|"next_cut"|"zoom_in"|"zoom_out"|"zoom_fit"|"marker"|"undo"|"scrub")."""
+        - `canvas`: `inspect_menu` (`target`="auto"|"top"|"left"|"right"|"popup"|"all", optional `target2` app filter -> returns 1:1 HiDPI `#N` + `★ ACTIVE` ribbon/popup JPEG + `HelpText`/`AutomationId` + `frame_center`) | `hover_probe` (`value`="X,Y" frame px or `#N` or `target` button description -> glides cursor 360ms, reads live tooltip + 1:1 `560x320` crop JPEG) | `verify_canvas` (optional `value`="X,Y,W,H" -> AI-only `100px` coordinate grid JPEG) | `draw_path` (`value` SVG M/L/H/V/Q/C/Z or JSON `[[[x,y],...]]` 120Hz cursor vector drawing with Auto-Canvas Focus Guard + `[BEFORE | AFTER + Grid]` visual echo) | `two_point` (`value="X1,Y1,X2,Y2"`, optional `target`="rectangle"|"trendline"|"fib" 2-click CAD placement + `[BEFORE | AFTER + Grid]` visual echo) | `tv_timeframe` (`value`="1"|"5"|"15"|"1H"|"4H"|"1D"|"1W") | `chart_crop` (returns 1:1 HiDPI Price-Axis JPEG strip stamped with `Y=` frame ruler ticks) | `capcut_drafts` (`target` optional draft name) | `capcut_action` (`target`="play_pause"|"split"|"split_all"|"ripple_trim_left"|"ripple_trim_right"|"step_frame"|"prev_cut"|"next_cut"|"zoom_in"|"zoom_out"|"zoom_fit"|"marker"|"undo"|"scrub")."""
         clean_domain = str(domain or "").strip().lower()
         if clean_domain not in VALID_OS_DOMAINS:
             raise ValueError(f"Unsupported domain {domain!r}; expected one of {VALID_OS_DOMAINS}")
@@ -674,7 +717,16 @@ def build(
         )
         if (
             clean_domain == "canvas"
-            and clean_action == "chart_crop"
+            and clean_action
+            in (
+                "chart_crop",
+                "inspect_menu",
+                "inspect_toolbar",
+                "hover_probe",
+                "verify_canvas",
+                "draw_path",
+                "two_point",
+            )
             and isinstance(res, dict)
             and res.get("jpeg_b64")
         ):

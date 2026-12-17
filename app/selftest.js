@@ -6,6 +6,7 @@
 
 const fs = require("fs");
 const path = require("path");
+const vm = require("vm");
 const Engine = require("./physics");
 const win32 = require("./win32");
 
@@ -203,6 +204,290 @@ check(
   skinsRegistryOk && preloadContractOk && assetsAndSettingsOk,
   `skins=${skinsRegistryOk}, preload=${preloadContractOk}, assets=${assetsAndSettingsOk}`
 );
+
+// 12. Voice Caption HUD Stage, IPC Replay, Auto-Hide & Trailing-Word Settle Contract
+const mainSrc = fs.readFileSync(path.join(__dirname, "main.js"), "utf8");
+const overlayHtmlSrc = fs.readFileSync(path.join(__dirname, "overlay.html"), "utf8");
+const overlayJsSrc = fs.readFileSync(path.join(__dirname, "overlay.js"), "utf8");
+const voiceSyncCsSrc = fs.readFileSync(path.join(rootDir, "src", "VoiceSyncDaemon.cs"), "utf8");
+const voiceStageContractOk =
+  overlayHtmlSrc.includes('id="aliceVoiceStage"') &&
+  overlayHtmlSrc.includes('id="aliceCaptionCard"') &&
+  overlayHtmlSrc.includes(".alice-caption-card.visible") &&
+  overlayHtmlSrc.includes("opacity 180ms cubic-bezier(0.23, 1, 0.32, 1)") &&
+  overlayHtmlSrc.includes("transform 180ms cubic-bezier(0.23, 1, 0.32, 1)") &&
+  !overlayHtmlSrc.includes("transition: all") &&
+  mainSrc.includes("lastVoiceChatEvent") &&
+  overlayJsSrc.includes("const VOICE_CAPTION_IDLE_HIDE_SEC = 3.2;") &&
+  overlayJsSrc.includes("const VOICE_END_HOLD_SEC = 1.8;") &&
+  overlayJsSrc.includes("lastSeenVoiceSig") &&
+  overlayJsSrc.includes("dismissedVoiceSig") &&
+  overlayJsSrc.includes("scheduleVoiceCaptionAutoHide") &&
+  overlayJsSrc.includes("voiceChatActive") &&
+  overlayJsSrc.includes("trailingWordSettleTimer") &&
+  overlayJsSrc.includes("voiceEndHoldTimer") &&
+  overlayJsSrc.includes("const REST_OFFSET_X = 28;") &&
+  overlayJsSrc.includes("const REST_OFFSET_Y = 26;") &&
+  voiceSyncCsSrc.includes("StaleUnclosedSessionMaxAgeSec = 8.0") &&
+  voiceSyncCsSrc.includes("IsUnclosedSessionAlive");
+check(
+  "VoiceCaptionHudAndKineticSleepContract",
+  voiceStageContractOk,
+  `stageDom=ok, autoHide3.2s=ok, staleJson8.0s=ok, restOffset=(28,26)`
+);
+
+// 13. Isolated VM Behavioral Verification of #aliceCaptionCard 3.2s Auto-Hide, Anti-Reappear Guard & Kinetic Sleep
+const vmVoiceCheck = (() => {
+  let fakeNowMs = 1000;
+  let nextTimerId = 1;
+  let nextRafId = 1;
+  const timers = new Map();
+  const rafs = new Map();
+  let onVoiceCb = null;
+
+  function makeClassList() {
+    const set = new Set();
+    return {
+      add(...cls) {
+        for (const c of cls) set.add(c);
+      },
+      remove(...cls) {
+        for (const c of cls) set.delete(c);
+      },
+      toggle(c, force) {
+        const shouldAdd = typeof force === "boolean" ? force : !set.has(c);
+        if (shouldAdd) set.add(c);
+        else set.delete(c);
+        return shouldAdd;
+      },
+      contains(c) {
+        return set.has(c);
+      },
+    };
+  }
+
+  function makeMockCtx() {
+    const grad = { addColorStop() {} };
+    return new Proxy(
+      {
+        createLinearGradient: () => grad,
+        createRadialGradient: () => grad,
+      },
+      {
+        get(target, prop) {
+          if (prop in target) return target[prop];
+          return () => {};
+        },
+        set(target, prop, val) {
+          target[prop] = val;
+          return true;
+        },
+      }
+    );
+  }
+
+  const elements = new Map();
+  function makeMockEl(id) {
+    return {
+      id: id || "",
+      innerHTML: "",
+      textContent: "",
+      className: "",
+      width: 244,
+      height: 146,
+      offsetWidth: 180,
+      offsetHeight: 40,
+      style: { setProperty() {} },
+      classList: makeClassList(),
+      addEventListener() {},
+      setAttribute() {},
+      appendChild() {},
+      remove() {},
+      getBoundingClientRect: () => ({ left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }),
+      getContext: () => makeMockCtx(),
+    };
+  }
+
+  const mockDoc = {
+    documentElement: { style: { setProperty() {} } },
+    body: { style: {}, classList: makeClassList() },
+    createElement: (tag) => makeMockEl(tag),
+    getElementById: (id) => {
+      if (!elements.has(id)) elements.set(id, makeMockEl(id));
+      return elements.get(id);
+    },
+  };
+
+  const mockWin = {
+    PelagicEngine: Engine,
+    SpacediveSkins: globalThis.SpacediveSkins || {},
+    devicePixelRatio: 1,
+    innerWidth: 1440,
+    innerHeight: 900,
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    addEventListener() {},
+    spacediveBridge: {
+      onCursor() {},
+      onState() {},
+      onEvent() {},
+      onVoice(fn) {
+        onVoiceCb = fn;
+      },
+      setOverlayInteractive() {},
+      sendAction() {},
+    },
+  };
+
+  const sandbox = {
+    window: mockWin,
+    document: mockDoc,
+    performance: { now: () => fakeNowMs },
+    setTimeout(fn, delay) {
+      const id = nextTimerId++;
+      timers.set(id, { dueMs: fakeNowMs + Math.max(0, Number(delay || 0)), fn });
+      return id;
+    },
+    clearTimeout(id) {
+      timers.delete(id);
+    },
+    requestAnimationFrame(fn) {
+      const id = nextRafId++;
+      rafs.set(id, fn);
+      return id;
+    },
+    cancelAnimationFrame(id) {
+      rafs.delete(id);
+    },
+    Math,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Object,
+  };
+
+  vm.runInNewContext(overlayJsSrc, sandbox, { filename: "overlay.js" });
+
+  function flushDueTimers(targetMs) {
+    while (true) {
+      let nextKey = null;
+      let nextEntry = null;
+      for (const [k, v] of timers.entries()) {
+        if (v.dueMs <= targetMs && (!nextEntry || v.dueMs < nextEntry.dueMs)) {
+          nextKey = k;
+          nextEntry = v;
+        }
+      }
+      if (!nextEntry) break;
+      timers.delete(nextKey);
+      fakeNowMs = nextEntry.dueMs;
+      nextEntry.fn();
+    }
+    fakeNowMs = targetMs;
+  }
+
+  function stepRafFrames(totalMs, frameStepMs) {
+    const endMs = fakeNowMs + totalMs;
+    while (fakeNowMs < endMs) {
+      const nextMs = Math.min(endMs, fakeNowMs + frameStepMs);
+      flushDueTimers(nextMs);
+      const pending = Array.from(rafs.entries());
+      rafs.clear();
+      for (const [, cb] of pending) {
+        cb(fakeNowMs);
+      }
+    }
+  }
+
+  const captionEl = mockDoc.getElementById("aliceCaptionCard");
+  if (typeof onVoiceCb !== "function") {
+    return { ok: false, detail: "onVoice not registered" };
+  }
+
+  const stripHtml = (html) => String(html || "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+
+  // (a) Shows immediately on new speech (with trailing-word span during first 750ms)
+  onVoiceCb({
+    ev: "voice_chat",
+    active: true,
+    who: "alice",
+    text: "Halo, saya siap membantu Anda.",
+    prevUser: "Halo Alice",
+  });
+  const shownOnSpeech =
+    captionEl.classList.contains("visible") &&
+    stripHtml(captionEl.innerHTML).includes("Halo, saya siap membantu Anda.");
+
+  // (b) Stays visible past 3.2s while Alice's voice audio is still actively playing (aliceLevel > 0.045)
+  flushDueTimers(fakeNowMs + 2000);
+  onVoiceCb({ ev: "audio", voiceOpen: true, mic: 0.002, alice: 0.22, bands: [0.4, 0.5, 0.3] });
+  flushDueTimers(fakeNowMs + 2000);
+  onVoiceCb({ ev: "audio", voiceOpen: true, mic: 0.002, alice: 0.19, bands: [0.35, 0.45, 0.25] });
+  flushDueTimers(fakeNowMs + 600); // 4.6s since text arrived, only 0.6s since active speech audio
+  const keptWhileSpeaking = captionEl.classList.contains("visible");
+
+  // (c) Hides deterministically after 3.2s of silence even when zero rAF frames execute (pure setTimeout auto-hide)
+  onVoiceCb({ ev: "audio", voiceOpen: true, mic: 0.001, alice: 0.001, bands: [0, 0, 0] });
+  flushDueTimers(fakeNowMs + 3300); // Advance timers ONLY without stepping rAF
+  const hiddenAfterSilence = !captionEl.classList.contains("visible");
+
+  // (d) Anti-Reappear Guard: repeated identical voice_chat & audio heartbeat ticks while open MUST keep it hidden
+  onVoiceCb({
+    ev: "voice_chat",
+    active: true,
+    who: "alice",
+    text: "Halo, saya siap membantu Anda.",
+    prevUser: "Halo Alice",
+  });
+  onVoiceCb({ ev: "audio", voiceOpen: true, mic: 0.004, alice: 0.003, bands: [0, 0, 0] });
+  const stayedHiddenOnRepeat = !captionEl.classList.contains("visible");
+
+  // (e) Kinetic Sleep: silent open call (mic < 0.02, alice < 0.02, caption hidden) settles to 0 active rAF frames
+  stepRafFrames(9000, 16);
+  onVoiceCb({ ev: "audio", voiceOpen: true, mic: 0.003, alice: 0.002, bands: [0, 0, 0] });
+  const kineticSleepReached = rafs.size === 0;
+
+  // (f) Re-shows immediately when new words arrive
+  onVoiceCb({
+    ev: "voice_chat",
+    active: true,
+    who: "alice",
+    text: "Silakan beri tahu langkah berikutnya.",
+    prevUser: "Halo Alice",
+  });
+  const reshownOnNewWords =
+    captionEl.classList.contains("visible") &&
+    stripHtml(captionEl.innerHTML).includes("Silakan beri tahu langkah berikutnya.") &&
+    rafs.size > 0;
+
+  // (g) Auto-hides second turn after 3.2s silence, and call hang-up does NOT flash already-dismissed text back on screen
+  flushDueTimers(fakeNowMs + 3300);
+  onVoiceCb({ ev: "voice_chat", active: false, who: "alice", text: "", prevUser: "" });
+  const stayedHiddenOnDismissedHangup = !captionEl.classList.contains("visible");
+
+  // (h) Unread speech followed immediately by call hang-up holds for VOICE_END_HOLD_SEC (1.8s) then hides cleanly
+  onVoiceCb({ ev: "you_partial", text: "Terima kasih Alice" });
+  onVoiceCb({ ev: "voice_chat", active: false, who: "you", text: "Terima kasih Alice", prevUser: "" });
+  flushDueTimers(fakeNowMs + 900); // 0.9s < 1.8s end hold
+  const heldOnUnreadHangup = captionEl.classList.contains("visible");
+  flushDueTimers(fakeNowMs + 1100); // 2.0s > 1.8s end hold
+  const hiddenAfterEndHold = !captionEl.classList.contains("visible");
+
+  return {
+    ok:
+      shownOnSpeech &&
+      keptWhileSpeaking &&
+      hiddenAfterSilence &&
+      stayedHiddenOnRepeat &&
+      kineticSleepReached &&
+      reshownOnNewWords &&
+      stayedHiddenOnDismissedHangup &&
+      heldOnUnreadHangup &&
+      hiddenAfterEndHold,
+    detail: `show=${shownOnSpeech}, holdAudio=${keptWhileSpeaking}, hide3.2s=${hiddenAfterSilence}, antiReappear=${stayedHiddenOnRepeat}, kineticSleep=${kineticSleepReached}, reshowNew=${reshownOnNewWords}, hangupClean=${stayedHiddenOnDismissedHangup && heldOnUnreadHangup && hiddenAfterEndHold}`,
+  };
+})();
+check("VoiceCaptionAutoHideVmBehavior", vmVoiceCheck.ok, vmVoiceCheck.detail);
 
 lines.push(`SUMMARY: ${failures} failure(s)`);
 const report = lines.join("\r\n") + "\r\n";

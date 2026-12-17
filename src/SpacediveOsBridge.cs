@@ -51,6 +51,8 @@ namespace Spacedive
         internal static bool BridgeTryGetKnownProcessStems(string q, out string[] stems) { return KnownProcessStems.TryGetValue(q, out stems); }
         internal static bool BridgeGetJsonBoolField(JsonObj obj, string key) { return GetJsonBoolField(obj, key); }
         internal static bool BridgeHasJsonField(JsonObj obj, string key) { return HasJsonField(obj, key); }
+        internal static JsonObj BridgeHandleInspectToolbar(string id, Dictionary<string, object> req) { return HandleInspectToolbar(id, req); }
+        internal static JsonObj BridgeHandleReadTooltips(string id, Dictionary<string, object> req) { return HandleReadTooltips(id, req); }
     }
 
     internal static partial class SpacediveOsBridge
@@ -869,6 +871,11 @@ namespace Spacedive
                 case "office":
                     res = HandleOfficeDomain(id, string.IsNullOrEmpty(action) ? "status" : action, target, target2, value, limit, mode);
                     break;
+                case "canvas":
+                case "toolbar":
+                case "menu":
+                    res = HandleCanvasToolbarBridgeDomain(id, domain, string.IsNullOrEmpty(action) ? "inspect_toolbar" : action, req, target, target2, value, amount, limit);
+                    break;
                 default:
                     return SpacediveUiaProgram.BridgeMakeError(id, "unknown_os_domain: " + domain);
             }
@@ -879,6 +886,80 @@ namespace Spacedive
                 res.Add("elapsed_ms", (int)elapsed);
             }
             return res;
+        }
+
+        private static JsonObj HandleCanvasToolbarBridgeDomain(
+            string id,
+            string domain,
+            string action,
+            Dictionary<string, object> rawReq,
+            string target,
+            string target2,
+            string value,
+            double amount,
+            int limit)
+        {
+            var subReq = new Dictionary<string, object>(StringComparer.Ordinal);
+            if (rawReq != null)
+            {
+                foreach (KeyValuePair<string, object> kv in rawReq)
+                {
+                    subReq[kv.Key] = kv.Value;
+                }
+            }
+
+            if (action == "inspect_toolbar" || action == "inspect_menu" || action == "status")
+            {
+                if (!subReq.ContainsKey("region") && !string.IsNullOrEmpty(target))
+                    subReq["region"] = target;
+                if (!subReq.ContainsKey("app") && !string.IsNullOrEmpty(target2))
+                    subReq["app"] = target2;
+                if (!subReq.ContainsKey("max_items") && rawReq != null && rawReq.ContainsKey("limit"))
+                    subReq["max_items"] = limit;
+
+                JsonObj tb = SpacediveUiaProgram.BridgeHandleInspectToolbar(id, subReq);
+                if (tb != null)
+                {
+                    if (!SpacediveUiaProgram.BridgeHasJsonField(tb, "domain"))
+                        tb.Add("domain", domain);
+                    if (!SpacediveUiaProgram.BridgeHasJsonField(tb, "action"))
+                        tb.Add("action", action);
+                }
+                return tb;
+            }
+
+            if (action == "read_tooltips" || action == "hover_probe" || action == "tooltips")
+            {
+                string coords = !string.IsNullOrEmpty(value) ? value : target;
+                if ((!subReq.ContainsKey("x") || !subReq.ContainsKey("y")) && !string.IsNullOrEmpty(coords))
+                {
+                    string[] parts = coords.Split(new char[] { ',', ' ', ';' }, StringSplitOptions.RemoveEmptyEntries);
+                    if (parts.Length >= 2)
+                    {
+                        double px, py;
+                        if (double.TryParse(parts[0], NumberStyles.Float, CultureInfo.InvariantCulture, out px) &&
+                            double.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out py))
+                        {
+                            subReq["x"] = px;
+                            subReq["y"] = py;
+                        }
+                    }
+                }
+                if (!subReq.ContainsKey("radius_px") && amount >= 32.0)
+                    subReq["radius_px"] = (int)Math.Round(amount);
+
+                JsonObj tt = SpacediveUiaProgram.BridgeHandleReadTooltips(id, subReq);
+                if (tt != null)
+                {
+                    if (!SpacediveUiaProgram.BridgeHasJsonField(tt, "domain"))
+                        tt.Add("domain", domain);
+                    if (!SpacediveUiaProgram.BridgeHasJsonField(tt, "action"))
+                        tt.Add("action", action);
+                }
+                return tt;
+            }
+
+            return SpacediveUiaProgram.BridgeMakeError(id, "unknown_canvas_uia_action: " + action);
         }
 
         // ==================================================================
@@ -7169,6 +7250,26 @@ namespace Spacedive
                     !SpacediveUiaProgram.BridgeHasJsonField(ctx, "foreground") ||
                     !SpacediveUiaProgram.BridgeHasJsonField(ctx, "system") ||
                     !SpacediveUiaProgram.BridgeHasJsonField(ctx, "clipboard"))
+                    return false;
+
+                var canvasTbReq = new Dictionary<string, object>();
+                canvasTbReq["domain"] = "canvas";
+                canvasTbReq["action"] = "inspect_menu";
+                canvasTbReq["target"] = "top";
+                canvasTbReq["hwnd"] = -1L;
+                JsonObj canvasTb = HandleOs("st_cv_tb", canvasTbReq);
+                if (!SpacediveUiaProgram.BridgeGetJsonBoolField(canvasTb, "ok") ||
+                    !SpacediveUiaProgram.BridgeHasJsonField(canvasTb, "items") ||
+                    !SpacediveUiaProgram.BridgeHasJsonField(canvasTb, "crop_rect_phys"))
+                    return false;
+
+                var canvasTtReq = new Dictionary<string, object>();
+                canvasTtReq["domain"] = "canvas";
+                canvasTtReq["action"] = "read_tooltips";
+                canvasTtReq["value"] = "400,100";
+                JsonObj canvasTt = HandleOs("st_cv_tt", canvasTtReq);
+                if (!SpacediveUiaProgram.BridgeGetJsonBoolField(canvasTt, "ok") ||
+                    !SpacediveUiaProgram.BridgeHasJsonField(canvasTt, "tooltips"))
                     return false;
 
                 return true;
