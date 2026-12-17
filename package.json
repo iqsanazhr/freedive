@@ -1,7 +1,7 @@
 {
-  "name": "freedive-prism",
-  "version": "1.0.0",
-  "description": "Freedive PRISM — 120Hz GPU Obsidian Smoked Prism & Pelagic Manta Windows 11 Desktop Overlay (Hermes + Antigravity MCP)",
+  "name": "spacedive",
+  "version": "0.4.0",
+  "description": "Spacedive — 120Hz Native Windows 11 Desktop Computer-Use & Voice Companion",
   "main": "app/main.js",
   "private": true,
   "scripts": {

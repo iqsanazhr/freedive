@@ -4,10 +4,10 @@ using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
 
-namespace FreedivePrism
+namespace Spacedive
 {
     /// <summary>
-    /// Freedive PRISM — Obsidian Smoked Prism Liquid Glass & Pelagic Manta 3D Renderer (x64 unsafe).
+    /// Spacedive — Obsidian Smoked Prism Liquid Glass & Pelagic Manta 3D Renderer (x64 unsafe).
     /// - Real-time SDF meniscus lens refraction + RGB chromatic edge dispersion + 3-pass separable Gaussian vibrancy.
     /// - Desain 1 Pelagic Cyan (#00E5FF), Deep Sapphire (#2563EB / #3B82F6) & Abyss Violet (#A855F7) Fresnel rims.
     /// - True Gaussian-blurred whisper-soft anisotropic Pelagic Manta shadow (26% wide near -> 9% narrow far).
@@ -183,7 +183,7 @@ namespace FreedivePrism
             else if (style.Mode == RimMode.PrismThumb)
             {
                 RectangleF glowR = RectangleF.Inflate(destRect, 2.5f, 2.5f);
-                using (GraphicsPath gp = FreediveOverlayWindow.RoundedRect(glowR, r + 2.5f))
+                using (GraphicsPath gp = SpacediveOverlayWindow.RoundedRect(glowR, r + 2.5f))
                 using (SolidBrush gb = new SolidBrush(Color.FromArgb(30, 0, 212, 255)))
                 {
                     g.FillPath(gb, gp);
@@ -194,10 +194,10 @@ namespace FreedivePrism
                 // Dual chromatic outer halo (-2,-2 Bio Cyan + +2,+2 Abyss Violet)
                 RectangleF cyanHalo = new RectangleF(destRect.X - 2.0f, destRect.Y - 2.0f, destRect.Width + 2.5f, destRect.Height + 2.5f);
                 RectangleF violetHalo = new RectangleF(destRect.X - 0.5f, destRect.Y - 0.5f, destRect.Width + 2.5f, destRect.Height + 2.5f);
-                using (GraphicsPath cp = FreediveOverlayWindow.RoundedRect(cyanHalo, r + 2))
+                using (GraphicsPath cp = SpacediveOverlayWindow.RoundedRect(cyanHalo, r + 2))
                 using (Pen cPen = new Pen(Color.FromArgb(68, 0, 229, 255), 2.8f))
                     g.DrawPath(cPen, cp);
-                using (GraphicsPath vp = FreediveOverlayWindow.RoundedRect(violetHalo, r + 2))
+                using (GraphicsPath vp = SpacediveOverlayWindow.RoundedRect(violetHalo, r + 2))
                 using (Pen vPen = new Pen(Color.FromArgb(64, 168, 85, 247), 2.8f))
                     g.DrawPath(vPen, vp);
             }
@@ -350,7 +350,7 @@ namespace FreedivePrism
                                         vb += cAdd * (1.15f + 1.25f * coolW + 1.15f * violetW);
                                     }
 
-                                    // Freedive Obsidian Prism Pelagic Rim (2.2px optical feather)
+                                    // Spacedive Obsidian Prism Pelagic Rim (2.2px optical feather)
                                     if (dIn < 2.25f && style.SpecularIntensity > 0.001f)
                                     {
                                         float edge = 1.0f - (dIn / 2.25f);
@@ -938,7 +938,7 @@ namespace FreedivePrism
                 float offsetY = i * 1.6f;
                 int alpha = (int)(12 * (layers + 1 - i) / 1.5f);
                 RectangleF sr = new RectangleF(rect.X - spread, rect.Y - spread * 0.45f + offsetY, rect.Width + spread * 2.0f, rect.Height + spread * 1.45f);
-                using (GraphicsPath sp = FreediveOverlayWindow.RoundedRect(sr, radius + spread * 0.8f))
+                using (GraphicsPath sp = SpacediveOverlayWindow.RoundedRect(sr, radius + spread * 0.8f))
                 using (SolidBrush sb = new SolidBrush(Color.FromArgb(Math.Max(2, Math.Min(48, alpha)), 1, 4, 14)))
                 {
                     g.FillPath(sb, sp);

@@ -1,30 +1,27 @@
 "use strict";
 
 /**
- * Freedive PRISM — 120Hz GPU Full-Screen Pelagic Manta Overlay Controller.
- * - Slipstream wake anchored to exact forward-matrix worldTail (0.00px alignment at all angles & wingbeats)
- * - Dynamic userSpaceOnUse wakeGrad (oldest tail fade -> bright #00E5FF right at the live tail vertex)
+ * Spacedive — 120Hz Zero-Filter Canvas2D Pelagic Manta Overlay + Kinetic Sleep Governor.
+ * - 0.0% idle CPU/GPU via demand-driven Kinetic Sleep (rAF halts completely at rest; wakes on cursor/event/voice)
+ * - Zero SVG <clipPath> or <feGaussianBlur> Skia FBO thrashing (~100 MB GPU vs 685 MB)
+ * - Pill-scoped SetWindowRgn hit-rect + immediate passthrough release (zero desktop click-lockout)
  */
 (function () {
   const Engine = window.PelagicEngine;
-  const bridge = window.freediveBridge;
+  const bridge = window.spacediveBridge;
 
+  // Static gradient defs only (zero <filter> or <clipPath> tags!) for #miniDockPill icon
   const svgDefs = document.getElementById("svgDefs");
-  svgDefs.innerHTML =
-    Engine.getPelagicSvgDefsMarkup() +
-    Engine.getLiquidSphereDefsMarkup() +
-    `<filter id="wakeGlow" x="-40%" y="-40%" width="180%" height="180%">
-       <feGaussianBlur stdDeviation="2.4" result="b"/>
-       <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
-     </filter>`;
+  if (svgDefs) {
+    svgDefs.innerHTML = Engine.getPelagicGradientDefsOnlyMarkup("cyan");
+  }
 
-  const wakeGradEl = document.getElementById("wakeGrad");
-  const svgWakeLayer = document.getElementById("svgWakeLayer");
-  const svgRippleLayer = document.getElementById("svgRippleLayer");
-  const svgInkLayer = document.getElementById("svgInkLayer");
-  const svgMantaLayer = document.getElementById("svgMantaLayer");
+  const overlayCanvas = document.getElementById("overlayCanvas");
+  const overlayCtx = overlayCanvas ? overlayCanvas.getContext("2d", { alpha: true }) : null;
+  const liquidSphereCanvas = document.getElementById("liquidSphereCanvas");
+  const liquidCtx = liquidSphereCanvas ? liquidSphereCanvas.getContext("2d", { alpha: true }) : null;
+
   const inkDomLayer = document.getElementById("inkDomLayer");
-
   const edgeAura = document.getElementById("edgeAura");
   const hudPill = document.getElementById("hudPill");
   const hudDot = document.getElementById("hudDot");
@@ -36,52 +33,68 @@
   const confirmArc = document.getElementById("confirmArc");
   const confirmSecText = document.getElementById("confirmSecText");
   const confirmSummary = document.getElementById("confirmSummary");
+  const confirmHeldPill = document.getElementById("confirmHeldPill");
   const btnConfirmCancel = document.getElementById("btnConfirmCancel");
   const btnConfirmApprove = document.getElementById("btnConfirmApprove");
   const speechBubble = document.getElementById("speechBubble");
   const miniDockPill = document.getElementById("miniDockPill");
   const aliceVoiceStage = document.getElementById("aliceVoiceStage");
-  const liquidSphereSvg = document.getElementById("liquidSphereSvg");
   const aliceCaptionCard = document.getElementById("aliceCaptionCard");
 
-  const NS = "http://www.w3.org/2000/svg";
-  const wakeGlowPath = document.createElementNS(NS, "path");
-  wakeGlowPath.setAttribute("fill", "none");
-  wakeGlowPath.setAttribute("stroke", "url(#wakeGrad)");
-  wakeGlowPath.setAttribute("stroke-width", "5.8");
-  wakeGlowPath.setAttribute("stroke-linecap", "round");
-  wakeGlowPath.setAttribute("stroke-linejoin", "round");
-  wakeGlowPath.setAttribute("stroke-opacity", "0.34");
-  wakeGlowPath.setAttribute("filter", "url(#wakeGlow)");
+  const reducedMotionMql =
+    typeof window.matchMedia === "function" ? window.matchMedia("(prefers-reduced-motion: reduce)") : null;
+  let prefersReducedMotion = Boolean(reducedMotionMql && reducedMotionMql.matches);
+  if (reducedMotionMql && typeof reducedMotionMql.addEventListener === "function") {
+    reducedMotionMql.addEventListener("change", (e) => {
+      prefersReducedMotion = Boolean(e.matches);
+    });
+  }
 
-  const wakeCorePath = document.createElementNS(NS, "path");
-  wakeCorePath.setAttribute("fill", "none");
-  wakeCorePath.setAttribute("stroke", "url(#wakeGrad)");
-  wakeCorePath.setAttribute("stroke-width", "2.8");
-  wakeCorePath.setAttribute("stroke-linecap", "round");
-  wakeCorePath.setAttribute("stroke-linejoin", "round");
-  svgWakeLayer.appendChild(wakeGlowPath);
-  svgWakeLayer.appendChild(wakeCorePath);
+  const ORB_W_DIP = 244;
+  const ORB_H_DIP = 146;
+  let canvasDpr = Math.max(1, window.devicePixelRatio || 1);
+  let viewportW = Math.max(1, window.innerWidth || 1440);
+  let viewportH = Math.max(1, window.innerHeight || 900);
+  let prevDirtyBox = null;
+  let orbNeedsDraw = true;
 
-  const rippleOuter = document.createElementNS(NS, "circle");
-  rippleOuter.setAttribute("fill", "none");
-  rippleOuter.setAttribute("stroke", "#00E5FF");
-  rippleOuter.style.display = "none";
+  function syncCanvasSizing() {
+    canvasDpr = Math.max(1, window.devicePixelRatio || 1);
+    viewportW = Math.max(1, window.innerWidth || 1440);
+    viewportH = Math.max(1, window.innerHeight || 900);
+    if (overlayCanvas) {
+      const targetW = Math.round(viewportW * canvasDpr);
+      const targetH = Math.round(viewportH * canvasDpr);
+      if (overlayCanvas.width !== targetW || overlayCanvas.height !== targetH) {
+        overlayCanvas.width = targetW;
+        overlayCanvas.height = targetH;
+        prevDirtyBox = { x: 0, y: 0, w: viewportW, h: viewportH };
+      }
+    }
+    if (liquidSphereCanvas) {
+      const lw = Math.round(ORB_W_DIP * canvasDpr);
+      const lh = Math.round(ORB_H_DIP * canvasDpr);
+      if (liquidSphereCanvas.width !== lw || liquidSphereCanvas.height !== lh) {
+        liquidSphereCanvas.width = lw;
+        liquidSphereCanvas.height = lh;
+      }
+    }
+    orbNeedsDraw = true;
+  }
+  syncCanvasSizing();
 
-  const rippleInner = document.createElementNS(NS, "circle");
-  rippleInner.setAttribute("fill", "none");
-  rippleInner.setAttribute("stroke", "#5EEAD4");
-  rippleInner.style.display = "none";
-  svgRippleLayer.appendChild(rippleOuter);
-  svgRippleLayer.appendChild(rippleInner);
-
-  const mantaRig = Engine.createPelagicMantaRig(svgMantaLayer, true);
-  const liquidSphereRig = Engine.createPelagicLiquidSphereRig(liquidSphereSvg, "cyan");
   let mascotColor = "cyan";
+  let mascotSkin = "mach_drop";
   let speedLevel = 3;
   const SPEED_SCALE = { 1: 1.6, 2: 1.25, 3: 1.0, 4: 0.65, 5: 0.35 };
   let currentPalette = Engine.getMantaPalette("cyan");
   let currentAccentInk = "#00E5FF";
+
+  function getActiveSkin() {
+    return mascotSkin !== "manta" && window.SpacediveSkins && window.SpacediveSkins[mascotSkin]
+      ? window.SpacediveSkins[mascotSkin]
+      : null;
+  }
 
   // Top-Center Pelagic Liquid Sphere + Alice Live Voice Transcript State
   let showAliceVoiceOrb = true;
@@ -162,20 +175,24 @@
     mascotColor = pal.id;
     currentPalette = pal;
     currentAccentInk = pal.ink;
-    rippleOuter.setAttribute("stroke", pal.ripple[0]);
-    rippleInner.setAttribute("stroke", pal.ripple[1]);
     document.documentElement.style.setProperty("--aura-outer", pal.aura[0]);
     document.documentElement.style.setProperty("--aura-inner", pal.aura[1]);
+    orbNeedsDraw = true;
     renderAliceCaptionCard(performance.now() / 1000);
   }
   applyOverlayMascotColor("cyan");
 
-  // Center-of-mass offset from cursor so nose (10,10) rests ~16px below-right of cursor
+  // MANDATORY ergonomic side-of-cursor resting offset
   const REST_OFFSET_X = 28;
   const REST_OFFSET_Y = 26;
+  const CONFIRM_SETTLE_MS = 500;
 
-  let cursorX = window.innerWidth * 0.45;
-  let cursorY = window.innerHeight * 0.45;
+  let cursorX = viewportW * 0.45;
+  let cursorY = viewportH * 0.45;
+  let cursorVelX = 0;
+  let cursorVelY = 0;
+  let lastCursorTs = 0;
+
   let posX = cursorX + REST_OFFSET_X;
   let posY = cursorY + REST_OFFSET_Y;
   let velX = 0;
@@ -200,94 +217,236 @@
   let activeFlight = null;
   let ripple = null;
   let confirmState = null;
+  let confirmHovered = false;
+  let confirmSettleTimer = null;
   let speechState = null;
   let errorShakeStart = 0;
 
   const wakeHistory = [];
   const inks = [];
+  const canvasInks = [];
   let overlayInteractive = false;
+  let activeHitKey = "";
   let isPopoverOpen = false;
   let lastMantaSpeed = 0;
   let topBleedDip = 0;
   let taskbarInsetDip = 48;
+  let rafId = 0;
+  let lastTs = performance.now();
+  let fpsSmooth = 120;
+
+  // Cached Pill DOMRects — updated ONLY on show/hide/resize, never inside onCursor or 120Hz frameLoop!
+  let cachedMiniDockRect = null;
+  let cachedHudPillRect = null;
+  let cachedBtnSurfaceRect = null;
+  let cachedConfirmRect = null;
+  let rectCacheRaf = 0;
+
+  function snapshotRect(el) {
+    if (!el) return null;
+    const r = el.getBoundingClientRect();
+    if (!r || r.width <= 0 || r.height <= 0) return null;
+    return {
+      left: r.left,
+      top: r.top,
+      right: r.right,
+      bottom: r.bottom,
+      x: r.left,
+      y: r.top,
+      w: r.width,
+      h: r.height,
+    };
+  }
+
+  function refreshCachedPillRectsNow() {
+    rectCacheRaf = 0;
+    cachedMiniDockRect =
+      !isPopoverOpen && miniDockPill && miniDockPill.classList.contains("visible")
+        ? snapshotRect(miniDockPill)
+        : null;
+    if (!isPopoverOpen && hudPill && hudPill.classList.contains("visible")) {
+      cachedHudPillRect = snapshotRect(hudPill);
+      cachedBtnSurfaceRect = snapshotRect(btnSurface);
+    } else {
+      cachedHudPillRect = null;
+      cachedBtnSurfaceRect = null;
+    }
+    cachedConfirmRect =
+      confirmState && confirmPill && confirmPill.classList.contains("visible")
+        ? snapshotRect(confirmPill)
+        : null;
+  }
+
+  function schedulePillRectRefresh() {
+    if (rectCacheRaf) return;
+    rectCacheRaf = requestAnimationFrame(() => {
+      refreshCachedPillRectsNow();
+      checkPillHitBox(cursorX, cursorY);
+    });
+  }
+
+  function padHitRect(r, padDip) {
+    const p = padDip || 8;
+    const x = Math.max(0, Math.floor(r.x - p));
+    const y = Math.max(0, Math.floor(r.y - p));
+    return {
+      x,
+      y,
+      w: Math.ceil(r.w + p * 2),
+      h: Math.ceil(r.h + p * 2),
+    };
+  }
+
+  function forceOverlayPassthrough() {
+    if (overlayInteractive || activeHitKey !== "") {
+      overlayInteractive = false;
+      activeHitKey = "";
+      if (bridge) bridge.setOverlayInteractive(false);
+    }
+  }
+
+  const IDLE_HOVER_WINDOW_SEC = 8.0;
+  const IDLE_HOVER_FADE_SEC = 1.2;
+  let lastActivityAt = performance.now() / 1000;
+
+  function markActivity() {
+    lastActivityAt = performance.now() / 1000;
+  }
+
+  function wakeLoop() {
+    markActivity();
+    if (!rafId && overlayVisible) {
+      lastTs = performance.now();
+      rafId = requestAnimationFrame(frameLoop);
+    }
+  }
+
+  window.addEventListener("resize", () => {
+    syncCanvasSizing();
+    schedulePillRectRefresh();
+    wakeLoop();
+  });
 
   function checkPillHitBox(cx, cy) {
-    // While the popover menu is open, keep overlay 100% click-through so it can never steal focus or flicker cursor
     if (isPopoverOpen && !confirmState) {
-      if (overlayInteractive) {
-        overlayInteractive = false;
-        if (bridge) bridge.setOverlayInteractive(false);
-      }
+      forceOverlayPassthrough();
       return;
     }
-    // Hysteresis margin prevents 60Hz toggle oscillation on pill borders or CSS :hover scale transforms
     const pad = overlayInteractive ? 12 : 4;
-    let hit = false;
-    if (!isPopoverOpen && miniDockPill && miniDockPill.classList.contains("visible")) {
-      const dr = miniDockPill.getBoundingClientRect();
-      if (dr.width > 0 && cx >= dr.left - pad && cx <= dr.right + pad && cy >= dr.top - pad && cy <= dr.bottom + pad) {
-        hit = true;
+    let hitRect = null;
+
+    if (!isPopoverOpen && cachedMiniDockRect) {
+      const dr = cachedMiniDockRect;
+      if (cx >= dr.left - pad && cx <= dr.right + pad && cy >= dr.top - pad && cy <= dr.bottom + pad) {
+        hitRect = padHitRect(dr, 10);
       }
     }
-    if (!hit && confirmState && confirmPill.classList.contains("visible")) {
-      const r = confirmPill.getBoundingClientRect();
-      if (r.width > 0 && cx >= r.left - pad && cx <= r.right + pad && cy >= r.top - pad && cy <= r.bottom + pad) {
-        hit = true;
+    if (!hitRect && confirmState && cachedConfirmRect) {
+      const cr = cachedConfirmRect;
+      if (cx >= cr.left - pad && cx <= cr.right + pad && cy >= cr.top - pad && cy <= cr.bottom + pad) {
+        hitRect = padHitRect(cr, 12);
       }
-    } else if (!hit && !isPopoverOpen && hudPill.classList.contains("visible") && btnSurface && (overlayInteractive || lastMantaSpeed < 30)) {
-      // Only make overlay interactive over the actual Stop/Surface button once manta motion settles,
-      // preventing a moving pill from brushing past the cursor and toggling setIgnoreMouseEvents.
-      const br = btnSurface.getBoundingClientRect();
-      if (br.width > 0 && cx >= br.left - pad && cx <= br.right + pad && cy >= br.top - pad && cy <= br.bottom + pad) {
-        hit = true;
+    } else if (
+      !hitRect &&
+      !isPopoverOpen &&
+      cachedBtnSurfaceRect &&
+      (overlayInteractive || lastMantaSpeed < 30)
+    ) {
+      const br = cachedBtnSurfaceRect;
+      if (cx >= br.left - pad && cx <= br.right + pad && cy >= br.top - pad && cy <= br.bottom + pad) {
+        // Scope SetWindowRgn to the full #hudPill capsule so the left label side of #hudPill isn't visually clipped
+        hitRect = padHitRect(cachedHudPillRect || br, 12);
       }
     }
-    if (hit !== overlayInteractive) {
-      overlayInteractive = hit;
-      if (bridge) bridge.setOverlayInteractive(hit);
+
+    if (hitRect) {
+      const nextKey = `${hitRect.x},${hitRect.y},${hitRect.w},${hitRect.h}`;
+      if (!overlayInteractive || nextKey !== activeHitKey) {
+        overlayInteractive = true;
+        activeHitKey = nextKey;
+        if (bridge) bridge.setOverlayInteractive(true, hitRect);
+      }
+    } else if (overlayInteractive) {
+      forceOverlayPassthrough();
     }
+  }
+
+  if (confirmPill) {
+    confirmPill.addEventListener("pointerenter", () => {
+      confirmHovered = true;
+    });
+    confirmPill.addEventListener("pointerleave", () => {
+      confirmHovered = false;
+    });
   }
 
   if (miniDockPill) {
     miniDockPill.addEventListener("click", (e) => {
       e.stopPropagation();
+      forceOverlayPassthrough();
       if (bridge) bridge.sendAction("show_popover");
     });
   }
 
-  btnSurface.addEventListener("click", (e) => {
-    e.stopPropagation();
-    clearAllInks();
-    setBuddyState("hold", "Surfaced (Paused)", 2.2);
-    if (bridge) bridge.sendAction("stop");
-  });
+  if (btnSurface) {
+    btnSurface.addEventListener("click", (e) => {
+      e.stopPropagation();
+      forceOverlayPassthrough();
+      clearAllInks();
+      setBuddyState("hold", "Surfaced (Paused)", 2.2);
+      if (bridge) bridge.sendAction("stop");
+      wakeLoop();
+    });
+  }
 
-  btnConfirmCancel.addEventListener("click", (e) => {
-    e.stopPropagation();
-    if (!confirmState) return;
-    const cid = confirmState.id;
+  function dismissConfirmPill() {
+    if (confirmSettleTimer) {
+      clearTimeout(confirmSettleTimer);
+      confirmSettleTimer = null;
+    }
     confirmState = null;
-    confirmPill.classList.remove("visible");
-    setBuddyState("idle", "", 0);
-    if (bridge) bridge.sendAction("confirm", { confirm_id: cid, approved: false });
-  });
+    confirmHovered = false;
+    cachedConfirmRect = null;
+    if (confirmPill) confirmPill.classList.remove("visible");
+    if (confirmHeldPill) {
+      confirmHeldPill.textContent = "";
+      confirmHeldPill.classList.remove("visible");
+    }
+    forceOverlayPassthrough();
+  }
 
-  btnConfirmApprove.addEventListener("click", (e) => {
-    e.stopPropagation();
-    if (!confirmState) return;
-    const cid = confirmState.id;
-    confirmState = null;
-    confirmPill.classList.remove("visible");
-    setBuddyState("dive", "Diving", 0);
-    if (bridge) bridge.sendAction("confirm", { confirm_id: cid, approved: true });
-  });
+  if (btnConfirmCancel) {
+    btnConfirmCancel.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (!confirmState) return;
+      const cid = confirmState.id;
+      dismissConfirmPill();
+      setBuddyState("idle", "", 0);
+      if (bridge) bridge.sendAction("confirm", { confirm_id: cid, approved: false });
+      wakeLoop();
+    });
+  }
 
-  function setBuddyState(mode, text, autoResetSec) {
+  if (btnConfirmApprove) {
+    btnConfirmApprove.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (!e.isTrusted || !confirmState) return;
+      // Mandatory 500ms settle guard before Approve activates
+      if (performance.now() - confirmState.shownAtMs < CONFIRM_SETTLE_MS) return;
+      const cid = confirmState.id;
+      dismissConfirmPill();
+      setBuddyState("dive", "Diving", 0);
+      if (bridge) bridge.sendAction("confirm", { confirm_id: cid, approved: true });
+      wakeLoop();
+    });
+  }
+
+  function setBuddyState(mode, text, autoResetSec, customDotHex) {
     buddyMode = mode;
     labelText = text || "";
     const now = performance.now() / 1000;
     stateResetAt = autoResetSec > 0 ? now + autoResetSec : 0;
-    if (mode === "error") errorShakeStart = now;
+    if (mode === "error" && !prefersReducedMotion) errorShakeStart = now;
 
     if (showEdgeAura && (mode === "sonar" || mode === "dive" || mode === "hold")) {
       edgeAura.className = mode === "hold" ? "active hold" : "active";
@@ -303,34 +462,53 @@
       hold: "#8E8E93",
       error: "#FF3B30",
     };
-    const dc = dotColors[mode] || "#1D1D1F";
-    hudDot.style.background = dc;
+    hudDot.style.background = customDotHex || dotColors[mode] || "#1D1D1F";
     hudDot.style.boxShadow = "none";
 
     if (mode !== "idle" && labelText && !confirmState) {
       hudText.textContent = labelText;
+      const becameVisible = !hudPill.classList.contains("visible");
       hudPill.classList.add("visible");
+      if (becameVisible) schedulePillRectRefresh();
     } else {
+      const wasVisible = hudPill.classList.contains("visible");
       hudPill.classList.remove("visible");
+      cachedHudPillRect = null;
+      cachedBtnSurfaceRect = null;
+      if (wasVisible) {
+        if (!confirmState) forceOverlayPassthrough();
+        checkPillHitBox(cursorX, cursorY);
+      }
     }
+    wakeLoop();
   }
 
-  /**
-   * Plans a curved dive so the Manta's rostral NOSE tip lands cleanly on (targetNoseX, targetNoseY).
-   */
   function planFlight(targetNoseX, targetNoseY, rippleOnLand, holdSec, summary) {
     const now = performance.now() / 1000;
     const dxRaw = targetNoseX - posX;
     const dyRaw = targetNoseY - posY;
-    const arrivalHeading = Math.abs(dxRaw) + Math.abs(dyRaw) > 4
-      ? (Math.atan2(dyRaw, dxRaw) * 180) / Math.PI + 135
-      : headingDeg;
+    const arrivalHeading =
+      Math.abs(dxRaw) + Math.abs(dyRaw) > 4
+        ? (Math.atan2(dyRaw, dxRaw) * 180) / Math.PI + 135
+        : headingDeg;
 
-    // Offset body pivot (28,28) backward along arrival heading so nose (10,10) lands right on (targetNoseX, targetNoseY)
-    const noseDist = 18 * 1.4142 * 0.60; // distance from pivot (28,28) to nose (10,10) at scale 0.60 = 15.27px
+    const noseDist = 18 * 1.4142 * (getActiveSkin() ? 0.82 : 0.60);
     const noseDirRad = ((arrivalHeading - 135) * Math.PI) / 180;
     const endPivotX = targetNoseX - Math.cos(noseDirRad) * noseDist;
     const endPivotY = targetNoseY - Math.sin(noseDirRad) * noseDist;
+
+    if (prefersReducedMotion) {
+      posX = endPivotX;
+      posY = endPivotY;
+      velX = 0;
+      velY = 0;
+      headingDeg = arrivalHeading;
+      desiredHeadingDeg = arrivalHeading;
+      activeFlight = null;
+      holdUntil = now + (holdSec ?? 0.9);
+      setBuddyState("dive", summary || "Diving", 0);
+      return;
+    }
 
     const dx = endPivotX - posX;
     const dy = endPivotY - posY;
@@ -371,18 +549,24 @@
     if (!clean) return;
     speechState = {
       full: clean,
+      renderedLen: -1,
       start: performance.now() / 1000,
       holdSec: 3.4 + Math.min(2.5, clean.length * 0.03),
+      width: 200,
+      height: 40,
     };
-    speechBubble.textContent = "";
+    speechBubble.textContent = prefersReducedMotion ? clean : "";
     speechBubble.classList.add("visible");
+    wakeLoop();
   }
 
   function clearAllInks() {
     inks.length = 0;
+    canvasInks.length = 0;
     inkDomLayer.innerHTML = "";
-    svgInkLayer.innerHTML = "";
     holdUntil = 0;
+    prevDirtyBox = { x: 0, y: 0, w: viewportW, h: viewportH };
+    wakeLoop();
   }
 
   function addInkDraw(verb, args, ttlSec) {
@@ -421,37 +605,55 @@
         badge.style.top = `${Math.max(topBleedDip + 10, top - 34)}px`;
         inkDomLayer.appendChild(badge);
       }
-      inks.push({ nodes: badge ? [box, badge] : [box], expire, keep: Boolean(args.keep), bottomY: top + h + 8, leftX: left, rightX: left + w + 8 });
+      inks.push({ nodes: badge ? [box, badge] : [box], expire, keep: Boolean(args.keep) });
     } else if (verb === "arrow" || verb === "line") {
-      const g = document.createElementNS(NS, "g");
-      const x1 = Number(args.x1 || 0);
-      const y1 = Number(args.y1 || 0);
-      const x2 = Number(args.x2 || 0);
-      const y2 = Number(args.y2 || 0);
-      const ln = document.createElementNS(NS, "line");
-      ln.setAttribute("x1", String(x1));
-      ln.setAttribute("y1", String(y1));
-      ln.setAttribute("x2", String(x2));
-      ln.setAttribute("y2", String(y2));
-      ln.setAttribute("stroke", currentAccentInk);
-      ln.setAttribute("stroke-width", "3");
-      ln.setAttribute("stroke-linecap", "round");
-      ln.setAttribute("filter", "url(#wakeGlow)");
-      g.appendChild(ln);
-      if (verb === "arrow") {
-        const ang = Math.atan2(y2 - y1, x2 - x1);
-        const head = 13;
-        const p1x = x2 - Math.cos(ang - Math.PI / 7) * head;
-        const p1y = y2 - Math.sin(ang - Math.PI / 7) * head;
-        const p2x = x2 - Math.cos(ang + Math.PI / 7) * head;
-        const p2y = y2 - Math.sin(ang + Math.PI / 7) * head;
-        const poly = document.createElementNS(NS, "polygon");
-        poly.setAttribute("points", `${x2},${y2} ${p1x},${p1y} ${p2x},${p2y}`);
-        poly.setAttribute("fill", currentAccentInk);
-        g.appendChild(poly);
+      const item = {
+        kind: verb,
+        x1: Number(args.x1 || 0),
+        y1: Number(args.y1 || 0),
+        x2: Number(args.x2 || 0),
+        y2: Number(args.y2 || 0),
+        color: args.color || currentAccentInk,
+        expire,
+        keep: Boolean(args.keep),
+      };
+      canvasInks.push(item);
+      inks.push({ nodes: [], canvasItem: item, expire, keep: Boolean(args.keep) });
+    } else if (Array.isArray(args.pts) && args.pts.length >= 2) {
+      const pts = args.pts.map((p) =>
+        Array.isArray(p) ? { x: Number(p[0] || 0), y: Number(p[1] || 0) } : { x: Number(p.x || 0), y: Number(p.y || 0) }
+      );
+      const item = {
+        kind: "stroke",
+        pts,
+        color: args.color || currentAccentInk,
+        expire,
+        keep: Boolean(args.keep),
+      };
+      canvasInks.push(item);
+      inks.push({ nodes: [], canvasItem: item, expire, keep: Boolean(args.keep) });
+    } else if (Array.isArray(args.moves) && args.moves.length >= 1) {
+      let cx = Number(args.x || posX);
+      let cy = Number(args.y || posY);
+      const pts = [{ x: cx, y: cy }];
+      for (const mv of args.moves) {
+        if (Array.isArray(mv) && mv.length >= 2) {
+          cx += Number(mv[0] || 0);
+          cy += Number(mv[1] || 0);
+          pts.push({ x: cx, y: cy });
+        }
       }
-      svgInkLayer.appendChild(g);
-      inks.push({ nodes: [g], expire, keep: Boolean(args.keep) });
+      if (pts.length >= 2) {
+        const item = {
+          kind: "stroke",
+          pts,
+          color: args.color || currentAccentInk,
+          expire,
+          keep: Boolean(args.keep),
+        };
+        canvasInks.push(item);
+        inks.push({ nodes: [], canvasItem: item, expire, keep: Boolean(args.keep) });
+      }
     } else if (verb === "label" || verb === "card" || verb === "text" || verb === "step") {
       const badge = document.createElement("div");
       badge.className = "ink-badge prism-capsule";
@@ -462,34 +664,88 @@
       inkDomLayer.appendChild(badge);
       inks.push({ nodes: [badge], expire, keep: Boolean(args.keep) });
     }
+    wakeLoop();
   }
 
-  function buildSmoothWakePath(pts) {
-    if (pts.length < 2) return "";
-    if (pts.length === 2) {
-      return `M ${pts[0].x.toFixed(2)} ${pts[0].y.toFixed(2)} L ${pts[1].x.toFixed(2)} ${pts[1].y.toFixed(2)}`;
+  function parseConfirmSummaryAndHeld(rawSummary, explicitHeld) {
+    let base = String(rawSummary || "Confirm action").trim();
+    const heldSet = [];
+    if (Array.isArray(explicitHeld)) {
+      for (const h of explicitHeld) {
+        const clean = String(h || "").trim();
+        if (clean && !heldSet.includes(clean)) heldSet.push(clean);
+      }
     }
-    let d = `M ${pts[0].x.toFixed(2)} ${pts[0].y.toFixed(2)}`;
-    for (let i = 1; i < pts.length - 1; i++) {
-      const mx = (pts[i].x + pts[i + 1].x) * 0.5;
-      const my = (pts[i].y + pts[i + 1].y) * 0.5;
-      d += ` Q ${pts[i].x.toFixed(2)} ${pts[i].y.toFixed(2)} ${mx.toFixed(2)} ${my.toFixed(2)}`;
+    const m = base.match(/\s*\(held:\s*([^)]+)\)\s*$/i);
+    if (m) {
+      base = base.slice(0, m.index).trim() || base;
+      const parts = m[1].split(",");
+      for (const p of parts) {
+        const clean = p.trim();
+        if (clean && !heldSet.includes(clean)) heldSet.push(clean);
+      }
     }
-    const last = pts[pts.length - 1];
-    d += ` L ${last.x.toFixed(2)} ${last.y.toFixed(2)}`;
-    return d;
+    return { summary: base, heldText: heldSet.length > 0 ? `Held: ${heldSet.join(", ")}` : "" };
+  }
+
+  function positionConfirmPillOnce() {
+    if (!confirmPill || !confirmState) return;
+    const rect = confirmPill.getBoundingClientRect();
+    const cw = Math.max(280, rect.width || 360);
+    const ch = Math.max(46, rect.height || 46);
+    const left = Math.max(12, Math.min(viewportW - cw - 12, posX - cw * 0.5));
+    const top = Math.max(
+      topBleedDip + 16,
+      Math.min(viewportH - Math.max(48, taskbarInsetDip) - ch - 18, posY + 28)
+    );
+    confirmPill.style.left = `${left.toFixed(1)}px`;
+    confirmPill.style.top = `${top.toFixed(1)}px`;
+    cachedConfirmRect = {
+      left,
+      top,
+      right: left + cw,
+      bottom: top + ch,
+      x: left,
+      y: top,
+      w: cw,
+      h: ch,
+    };
+    checkPillHitBox(cursorX, cursorY);
   }
 
   if (bridge) {
     bridge.onCursor((pt) => {
+      if (!pt) return;
+      const nowMs = typeof pt.ts === "number" ? pt.ts : performance.now();
+      if (lastCursorTs > 0) {
+        const dtMs = nowMs - lastCursorTs;
+        if (dtMs >= 2 && dtMs <= 60) {
+          const vx = ((pt.x - cursorX) / dtMs) * 1000;
+          const vy = ((pt.y - cursorY) / dtMs) * 1000;
+          cursorVelX = cursorVelX * 0.45 + vx * 0.55;
+          cursorVelY = cursorVelY * 0.45 + vy * 0.55;
+        } else {
+          cursorVelX = 0;
+          cursorVelY = 0;
+        }
+      }
+      lastCursorTs = nowMs;
       cursorX = pt.x;
       cursorY = pt.y;
       checkPillHitBox(cursorX, cursorY);
+      if (followPointer) wakeLoop();
     });
 
     bridge.onState((cfg) => {
+      if (!cfg) return;
       if (typeof cfg.mascotColor === "string" && cfg.mascotColor !== mascotColor) {
         applyOverlayMascotColor(cfg.mascotColor);
+        prevDirtyBox = { x: 0, y: 0, w: viewportW, h: viewportH };
+      }
+      if (typeof cfg.mascotSkin === "string" && cfg.mascotSkin !== mascotSkin) {
+        mascotSkin = cfg.mascotSkin;
+        prevDirtyBox = { x: 0, y: 0, w: viewportW, h: viewportH };
+        wakeLoop();
       }
       if (typeof cfg.speedLevel === "number" && cfg.speedLevel >= 1 && cfg.speedLevel <= 5) {
         speedLevel = Math.round(cfg.speedLevel);
@@ -498,8 +754,12 @@
         document.body.classList.toggle("dark-theme", !cfg.lightTheme);
       }
       if (typeof cfg.taskbarInsetDip === "number") {
-        taskbarInsetDip = Math.max(0, Math.round(cfg.taskbarInsetDip));
-        document.documentElement.style.setProperty("--taskbar-inset", `${taskbarInsetDip}px`);
+        const nextInset = Math.max(0, Math.round(cfg.taskbarInsetDip));
+        if (nextInset !== taskbarInsetDip) {
+          taskbarInsetDip = nextInset;
+          document.documentElement.style.setProperty("--taskbar-inset", `${taskbarInsetDip}px`);
+          schedulePillRectRefresh();
+        }
       }
       if (typeof cfg.topBleedDip === "number") {
         topBleedDip = Math.max(0, Math.round(cfg.topBleedDip));
@@ -510,19 +770,36 @@
         if (miniDockPill) {
           miniDockPill.classList.toggle("visible", !cfg.popoverOpen);
         }
-        checkPillHitBox(cursorX, cursorY);
+        if (cfg.popoverOpen && !confirmState) {
+          cachedMiniDockRect = null;
+          forceOverlayPassthrough();
+        } else {
+          schedulePillRectRefresh();
+        }
       }
       if (typeof cfg.showAliceVoiceOrb === "boolean") {
         showAliceVoiceOrb = cfg.showAliceVoiceOrb;
         if (aliceVoiceStage) aliceVoiceStage.style.display = showAliceVoiceOrb ? "flex" : "none";
+        orbNeedsDraw = true;
       }
       if (typeof cfg.followPointer === "boolean") followPointer = cfg.followPointer;
-      if (typeof cfg.showEdgeAura === "boolean") showEdgeAura = cfg.showEdgeAura;
+      if (typeof cfg.showEdgeAura === "boolean") {
+        showEdgeAura = cfg.showEdgeAura;
+        if (!showEdgeAura && edgeAura) edgeAura.className = "";
+      }
       if (typeof cfg.maxShadowOp === "number") maxShadowOp = cfg.maxShadowOp;
       if (typeof cfg.overlayVisible === "boolean") {
         overlayVisible = cfg.overlayVisible;
         document.body.style.display = overlayVisible ? "" : "none";
+        if (!overlayVisible) {
+          forceOverlayPassthrough();
+          if (rafId) {
+            cancelAnimationFrame(rafId);
+            rafId = 0;
+          }
+        }
       }
+      wakeLoop();
     });
 
     if (bridge.onVoice) {
@@ -540,6 +817,13 @@
           }
           if (!voiceOpen && nowSec >= demoVoiceUntilSec) {
             aliceCaptionCard.classList.remove("visible");
+          }
+        } else if (v.ev === "you_partial") {
+          if (voiceOpen && typeof v.text === "string" && v.text.trim()) {
+            voiceWho = "you";
+            voiceText = v.text.trim();
+            voiceLastTextUpdateSec = nowSec;
+            renderAliceCaptionCard(nowSec);
           }
         } else if (v.ev === "voice_chat") {
           voiceOpen = Boolean(v.active);
@@ -576,6 +860,9 @@
             voiceLastTextUpdateSec = nowSec;
             renderAliceCaptionCard(nowSec);
           }
+        }
+        if (voiceOpen || nowSec < demoVoiceUntilSec || aliceLevel > 0.012) {
+          wakeLoop();
         }
       });
     }
@@ -617,9 +904,11 @@
           break;
         case "task":
           if (ev.state === "done") {
+            dismissConfirmPill();
             const note = Array.isArray(ev.notes) && ev.notes.length ? ev.notes[ev.notes.length - 1] : "Surfaced ✓";
             setBuddyState("done", note || "Surfaced ✓", 3.6);
           } else if (ev.state === "stopped") {
+            dismissConfirmPill();
             setBuddyState("hold", "Paused", 3.2);
           } else if (ev.state === "active" && ev.title) {
             setBuddyState("sonar", `3D Sonar • ${ev.title}`, 0);
@@ -629,37 +918,121 @@
           showSpeech(ev.text);
           break;
         case "confirm": {
-          const now = performance.now() / 1000;
+          const nowMs = performance.now();
+          const parsed = parseConfirmSummaryAndHeld(ev.summary, ev.held);
+          if (confirmSettleTimer) clearTimeout(confirmSettleTimer);
+          const totalSec = Math.max(5, Number(ev.countdown_s || 45));
           confirmState = {
             id: ev.confirm_id,
-            summary: ev.summary || "Confirm action",
-            total: Math.max(5, Number(ev.countdown_s || 45)),
-            start: now,
+            summary: parsed.summary,
+            heldText: parsed.heldText,
+            total: totalSec,
+            rem: totalSec,
+            shownAtMs: nowMs,
           };
-          confirmSummary.textContent = confirmState.summary;
+          confirmSummary.textContent = parsed.summary;
+          if (confirmHeldPill) {
+            confirmHeldPill.textContent = parsed.heldText;
+            confirmHeldPill.classList.toggle("visible", Boolean(parsed.heldText));
+          }
+          if (btnConfirmApprove) {
+            btnConfirmApprove.classList.add("settling");
+            btnConfirmApprove.setAttribute("aria-disabled", "true");
+            confirmSettleTimer = setTimeout(() => {
+              confirmSettleTimer = null;
+              if (btnConfirmApprove) {
+                btnConfirmApprove.classList.remove("settling");
+                btnConfirmApprove.setAttribute("aria-disabled", "false");
+              }
+            }, CONFIRM_SETTLE_MS);
+          }
           hudPill.classList.remove("visible");
+          cachedHudPillRect = null;
+          cachedBtnSurfaceRect = null;
           confirmPill.classList.add("visible");
           setBuddyState("hold", "Waiting for confirmation", 0);
+          requestAnimationFrame(positionConfirmPillOnce);
           break;
         }
+        case "uipi_paused":
+          dismissConfirmPill();
+          setBuddyState("hold", ev.message || "Paused: Admin Window Active", 5.0, "#F59E0B");
+          break;
         case "escape":
         case "stopped":
           clearAllInks();
-          confirmState = null;
-          confirmPill.classList.remove("visible");
+          dismissConfirmPill();
           setBuddyState("hold", ev.message || "Paused (Esc ×2)", 3.2);
           break;
         case "error":
           setBuddyState("error", ev.message || "Error", 3.8);
           break;
       }
+      wakeLoop();
     });
   }
 
-  let lastTs = performance.now();
-  let fpsSmooth = 120;
+  function drawCanvasInks(ctx, now) {
+    if (!ctx || canvasInks.length === 0) return;
+    for (let i = 0; i < canvasInks.length; i++) {
+      const ci = canvasInks[i];
+      const rem = ci.expire - now;
+      const op = ci.keep ? 1.0 : rem < 0.45 ? Math.max(0, rem / 0.45) : 1.0;
+      if (op <= 0.01) continue;
+
+      ctx.save();
+      ctx.strokeStyle = ci.color || currentAccentInk;
+      ctx.fillStyle = ci.color || currentAccentInk;
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+
+      if (ci.kind === "arrow" || ci.kind === "line") {
+        ctx.globalAlpha = op * 0.26;
+        ctx.lineWidth = 7.2;
+        ctx.beginPath();
+        ctx.moveTo(ci.x1, ci.y1);
+        ctx.lineTo(ci.x2, ci.y2);
+        ctx.stroke();
+
+        ctx.globalAlpha = op;
+        ctx.lineWidth = 3.0;
+        ctx.stroke();
+
+        if (ci.kind === "arrow") {
+          const ang = Math.atan2(ci.y2 - ci.y1, ci.x2 - ci.x1);
+          const head = 13;
+          const p1x = ci.x2 - Math.cos(ang - Math.PI / 7) * head;
+          const p1y = ci.y2 - Math.sin(ang - Math.PI / 7) * head;
+          const p2x = ci.x2 - Math.cos(ang + Math.PI / 7) * head;
+          const p2y = ci.y2 - Math.sin(ang + Math.PI / 7) * head;
+          ctx.beginPath();
+          ctx.moveTo(ci.x2, ci.y2);
+          ctx.lineTo(p1x, p1y);
+          ctx.lineTo(p2x, p2y);
+          ctx.closePath();
+          ctx.fill();
+        }
+      } else if (ci.kind === "stroke" && ci.pts && ci.pts.length >= 2) {
+        ctx.beginPath();
+        ctx.moveTo(ci.pts[0].x, ci.pts[0].y);
+        for (let k = 1; k < ci.pts.length; k++) {
+          ctx.lineTo(ci.pts[k].x, ci.pts[k].y);
+        }
+        ctx.globalAlpha = op * 0.24;
+        ctx.lineWidth = 7.0;
+        ctx.stroke();
+        ctx.globalAlpha = op;
+        ctx.lineWidth = 3.0;
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+  }
 
   function frameLoop(ts) {
+    rafId = 0;
+    if (!overlayVisible) return;
+
     const dt = Math.min(0.033, Math.max(0.001, (ts - lastTs) / 1000));
     lastTs = ts;
     const now = ts / 1000;
@@ -688,7 +1061,7 @@
       scalePulse = 1.0 + 0.06 * Math.sin(Math.PI * u);
 
       if (u >= 1) {
-        if (activeFlight.ripple) {
+        if (activeFlight.ripple && !prefersReducedMotion) {
           ripple = { x: activeFlight.rippleX, y: activeFlight.rippleY, start: now };
         }
         activeFlight = null;
@@ -696,8 +1069,12 @@
         velY = 0;
       }
     } else if (followPointer && buddyMode !== "hold" && now >= holdUntil) {
-      const tx = cursorX + REST_OFFSET_X;
-      const ty = cursorY + REST_OFFSET_Y;
+      // Bounded sub-frame lead interpolation eliminates 62.5Hz/120Hz beat-frequency step judder
+      const sinceCursorSec = lastCursorTs > 0 ? Math.max(0, Math.min(0.007, (ts - lastCursorTs) / 1000)) : 0;
+      const decayLead = lastCursorTs > 0 && ts - lastCursorTs < 24 ? sinceCursorSec : 0;
+      const tx = cursorX + cursorVelX * decayLead + REST_OFFSET_X;
+      const ty = cursorY + cursorVelY * decayLead + REST_OFFSET_Y;
+
       const sx = Engine.stepCriticallyDamped(posX, velX, tx, 360, dt);
       const sy = Engine.stepCriticallyDamped(posY, velY, ty, 360, dt);
       posX = sx.pos;
@@ -721,9 +1098,39 @@
     const targetLoad = Math.min(0.95, instSpeed / 320);
     lastMantaSpeed = instSpeed;
     fluidLoad += (targetLoad - fluidLoad) * Math.min(1, dt * 14);
-    swimPhase = Engine.wrap01(swimPhase + dt * (0.50 + instSpeed * 0.0038));
 
-    const breath = !activeFlight && instSpeed < 14 ? (1 - Math.cos((Engine.TAU * now) / 3.4)) * 0.5 : 0;
+    if (instSpeed >= 0.15 || activeFlight || buddyMode !== "idle") {
+      lastActivityAt = now;
+    }
+
+    const idleElapsed = Math.max(0, now - lastActivityAt);
+    const idleHoverActive = !prefersReducedMotion && idleElapsed < IDLE_HOVER_WINDOW_SEC;
+    let idleEase = 0;
+    if (idleHoverActive) {
+      const rem = IDLE_HOVER_WINDOW_SEC - idleElapsed;
+      if (rem < IDLE_HOVER_FADE_SEC) {
+        const u = Math.max(0, Math.min(1, rem / IDLE_HOVER_FADE_SEC));
+        idleEase = u * u * (3 - 2 * u);
+      } else {
+        idleEase = 1.0;
+      }
+    }
+
+    if (instSpeed >= 0.15 || activeFlight || buddyMode !== "idle") {
+      swimPhase = Engine.wrap01(swimPhase + dt * (0.50 + instSpeed * 0.0038));
+    } else if (idleHoverActive) {
+      swimPhase = Engine.wrap01(swimPhase + dt * (0.42 * idleEase + instSpeed * 0.0038));
+    }
+
+    const rawBreath = (1 - Math.cos((Engine.TAU * now) / 3.2)) * 0.5;
+    const breath =
+      !prefersReducedMotion && !activeFlight && instSpeed < 14
+        ? instSpeed >= 0.15 || buddyMode !== "idle"
+          ? rawBreath
+          : idleHoverActive
+            ? rawBreath * idleEase
+            : 0
+        : 0;
 
     let targetAlt;
     if (buddyMode === "done") targetAlt = 1.34;
@@ -734,93 +1141,141 @@
     altitude += (targetAlt - altitude) * Math.min(1, dt * 11);
 
     let shakeX = 0;
-    if (errorShakeStart > 0 && now - errorShakeStart < 0.42) {
+    const shakeActive = !prefersReducedMotion && errorShakeStart > 0 && now - errorShakeStart < 0.42;
+    if (shakeActive) {
       const u = (now - errorShakeStart) / 0.42;
       shakeX = 6 * Math.sin(u * 3 * Engine.TAU) * (1 - u);
     }
 
-    // Update Top-Center 120Hz Pelagic Liquid Sphere + Alice Live Voice Transcript
-    if (showAliceVoiceOrb) {
-      const isDemoVoice = now < demoVoiceUntilSec;
-      const liveAudioDrive = Math.max(aliceLevel * 1.35, voiceOpen ? micLevel * 0.95 : 0);
-      const demoPulse = isDemoVoice ? demoVoiceEnergy * (0.76 + 0.24 * Math.abs(Math.sin(now * 8.4))) : 0;
-      const activeSession = voiceOpen || isDemoVoice || aliceLevel > 0.012;
+    // Top-Center Pelagic Liquid Sphere Canvas (only draws while active or settling!)
+    const isDemoVoice = now < demoVoiceUntilSec;
+    const activeVoiceSession = voiceOpen || isDemoVoice || aliceLevel > 0.012;
+    if (showAliceVoiceOrb && liquidCtx) {
+      const orbSettling = Math.abs(lqRadius - 29.0) > 0.12 || Math.abs(lqCy - 54.0) > 0.12 || Math.abs(lqRadiusVel) > 0.08;
+      if (activeVoiceSession || orbSettling || orbNeedsDraw) {
+        const liveAudioDrive = Math.max(aliceLevel * 1.35, voiceOpen ? micLevel * 0.95 : 0);
+        const demoPulse = isDemoVoice ? demoVoiceEnergy * (0.76 + 0.24 * Math.abs(Math.sin(now * 8.4))) : 0;
 
-      const desiredR = activeSession
-        ? (aliceLevel > 0.012 || (isDemoVoice && voiceWho === "alice")
+        const desiredR = activeVoiceSession
+          ? aliceLevel > 0.012 || (isDemoVoice && voiceWho === "alice")
             ? 43.0 + Math.min(11.0, Math.max(liveAudioDrive, demoPulse) * 10.5)
-            : 36.5 + Math.min(7.5, Math.max(liveAudioDrive, demoPulse) * 7.2))
-        : 29.0 + Math.sin(now * 1.65) * 1.2;
-      const desiredCy = activeSession ? 68.0 : 54.0;
-      const idleBreathEnergy = 0.28 + 0.07 * Math.sin(now * 1.9);
-      const desiredEnergy = activeSession
-        ? Math.max(0.42, Math.min(1.12, Math.max(liveAudioDrive, demoPulse, voiceWho === "you" ? 0.50 : 0.44)))
-        : idleBreathEnergy;
+            : 36.5 + Math.min(7.5, Math.max(liveAudioDrive, demoPulse) * 7.2)
+          : 29.0;
+        const desiredCy = activeVoiceSession ? 68.0 : 54.0;
+        const desiredEnergy = activeVoiceSession
+          ? Math.max(0.42, Math.min(1.12, Math.max(liveAudioDrive, demoPulse, voiceWho === "you" ? 0.50 : 0.44)))
+          : 0.24;
 
-      const sr = Engine.stepCriticallyDamped(lqRadius, lqRadiusVel, desiredR, 260, dt);
-      lqRadius = sr.pos;
-      lqRadiusVel = sr.vel;
+        const sr = Engine.stepCriticallyDamped(lqRadius, lqRadiusVel, desiredR, 260, dt);
+        lqRadius = sr.pos;
+        lqRadiusVel = sr.vel;
 
-      const scy = Engine.stepCriticallyDamped(lqCy, lqCyVel, desiredCy, 240, dt);
-      lqCy = scy.pos;
-      lqCyVel = scy.vel;
+        const scy = Engine.stepCriticallyDamped(lqCy, lqCyVel, desiredCy, 240, dt);
+        lqCy = scy.pos;
+        lqCyVel = scy.vel;
+        lqEnergy += (desiredEnergy - lqEnergy) * Math.min(1, dt * 16);
 
-      lqEnergy += (desiredEnergy - lqEnergy) * Math.min(1, dt * 16);
+        const bTarget0 = isDemoVoice
+          ? demoPulse * (0.85 + 0.15 * Math.sin(now * 6.2))
+          : activeVoiceSession
+            ? targetBands[0]
+            : 0.22;
+        const bTarget1 = isDemoVoice
+          ? demoPulse * (0.85 + 0.15 * Math.cos(now * 7.9))
+          : activeVoiceSession
+            ? targetBands[1]
+            : 0.18;
+        const bTarget2 = isDemoVoice ? demoPulse * 0.72 : activeVoiceSession ? targetBands[2] : 0.14;
 
-      const bTarget0 = isDemoVoice
-        ? demoPulse * (0.85 + 0.15 * Math.sin(now * 6.2))
-        : (activeSession ? targetBands[0] : 0.28 + 0.12 * Math.sin(now * 1.7));
-      const bTarget1 = isDemoVoice
-        ? demoPulse * (0.85 + 0.15 * Math.cos(now * 7.9))
-        : (activeSession ? targetBands[1] : 0.24 + 0.10 * Math.cos(now * 2.1));
-      const bTarget2 = isDemoVoice
-        ? demoPulse * 0.72
-        : (activeSession ? targetBands[2] : 0.18 + 0.08 * Math.sin(now * 2.6));
-      smoothBands[0] += (bTarget0 - smoothBands[0]) * Math.min(1, dt * 18);
-      smoothBands[1] += (bTarget1 - smoothBands[1]) * Math.min(1, dt * 18);
-      smoothBands[2] += (bTarget2 - smoothBands[2]) * Math.min(1, dt * 18);
+        smoothBands[0] += (bTarget0 - smoothBands[0]) * Math.min(1, dt * 18);
+        smoothBands[1] += (bTarget1 - smoothBands[1]) * Math.min(1, dt * 18);
+        smoothBands[2] += (bTarget2 - smoothBands[2]) * Math.min(1, dt * 18);
 
-      Engine.updatePelagicLiquidSphereRig(liquidSphereRig, {
-        cx: 122,
-        cy: lqCy,
-        baseR: lqRadius,
-        energy: lqEnergy,
-        bandLow: smoothBands[0],
-        bandMid: smoothBands[1],
-        bandHigh: smoothBands[2],
-        time: now,
-      });
+        Engine.drawPelagicLiquidSphereCanvas(
+          liquidCtx,
+          ORB_W_DIP,
+          ORB_H_DIP,
+          canvasDpr,
+          {
+            cx: 122,
+            cy: lqCy,
+            baseR: lqRadius,
+            energy: prefersReducedMotion ? 0.15 : lqEnergy,
+            bandLow: smoothBands[0],
+            bandMid: smoothBands[1],
+            bandHigh: smoothBands[2],
+            time: prefersReducedMotion ? 0 : now,
+          },
+          mascotColor
+        );
+        orbNeedsDraw = false;
+      }
 
       if (demoVoiceUntilSec > 0 && now >= demoVoiceUntilSec) {
         demoVoiceUntilSec = 0;
         demoVoiceEnergy = 0;
+        orbNeedsDraw = true;
         if (!voiceOpen) {
           aliceCaptionCard.classList.remove("visible");
         }
       }
     }
 
-    // Update 120 FPS Pelagic Manta SVG Rig & get EXACT world tail/nose/center points!
-    const flapAmp = buddyMode === "dive" ? 1.28 : buddyMode === "done" ? 0.62 : 0.88;
-    const rigOut = Engine.updatePelagicMantaRig(mantaRig, {
-      x: posX + shakeX,
-      y: posY - 1.2 * breath,
-      unitScale: 0.60 * scalePulse,
-      headingDeg,
-      phase: swimPhase,
-      flapAmp,
-      fluidLoad,
-      turnBias,
-      alt: altitude,
-      mode: buddyMode,
-      maxShadowOp,
-    });
+    // Clear dirty rect on main overlayCanvas and draw Wake + Ripples + Inks + Pelagic Manta
+    const flapAmp = prefersReducedMotion
+      ? 0.25
+      : buddyMode === "dive"
+        ? 1.28
+        : buddyMode === "done"
+          ? 0.62
+          : 0.88;
+    const drawX = posX + shakeX;
+    const drawY = posY - 1.2 * breath;
 
-    const tailPt = rigOut.pose.tail;
-    const centerPt = rigOut.pose.center;
+    if (overlayCtx) {
+      overlayCtx.save();
+      overlayCtx.setTransform(canvasDpr, 0, 0, canvasDpr, 0, 0);
+      if (canvasInks.length > 0 || !prevDirtyBox) {
+        overlayCtx.clearRect(0, 0, viewportW, viewportH);
+      } else {
+        overlayCtx.clearRect(prevDirtyBox.x, prevDirtyBox.y, prevDirtyBox.w, prevDirtyBox.h);
+      }
+    }
 
-    // Exact Tail-Locked Bioluminescent Slipstream Wake
-    if (activeFlight || instSpeed > 34) {
+    const activeSkin = getActiveSkin();
+    const baseUnitScale = activeSkin ? 0.82 : 0.60;
+    let tailPt;
+    let centerPt;
+    if (activeSkin) {
+      const pose = activeSkin.computePose({
+        x: drawX,
+        y: drawY,
+        unitScale: baseUnitScale * scalePulse,
+        headingDeg,
+        phase: swimPhase,
+        flapAmp,
+        fluidLoad,
+        turnBias,
+        alt: altitude,
+        maxShadowOp,
+      });
+      tailPt = pose.tail;
+      centerPt = pose.center;
+    } else {
+      const stPreview = Engine.computeMantaState({
+        phase: swimPhase,
+        flapAmp,
+        fluidLoad,
+        turnBias,
+        alt: altitude,
+        maxShadowOp,
+      });
+      const pose = Engine.computeWorldPose(stPreview, drawX, drawY, baseUnitScale * scalePulse, headingDeg);
+      tailPt = pose.tail;
+      centerPt = pose.center;
+    }
+
+    if (!prefersReducedMotion && (activeFlight || instSpeed > 34)) {
       const lastW = wakeHistory.length > 0 ? wakeHistory[wakeHistory.length - 1] : null;
       if (!lastW || Math.hypot(tailPt.x - lastW.x, tailPt.y - lastW.y) > 2.2) {
         wakeHistory.push({ x: tailPt.x, y: tailPt.y });
@@ -830,85 +1285,105 @@
       wakeHistory.shift();
     }
 
+    let liveWakePts = null;
     if (wakeHistory.length >= 2) {
-      // Pin final endpoint to exact current-frame tailPt so there is 0.00px gap at the tail tip!
-      const livePts = wakeHistory.slice(0, wakeHistory.length - 1);
-      livePts.push({ x: tailPt.x, y: tailPt.y });
-      const oldest = livePts[0];
-
-      // Update userSpaceOnUse gradient from oldest fade-out -> current bright #00E5FF tail tip!
-      if (wakeGradEl) {
-        wakeGradEl.setAttribute("x1", oldest.x.toFixed(1));
-        wakeGradEl.setAttribute("y1", oldest.y.toFixed(1));
-        wakeGradEl.setAttribute("x2", tailPt.x.toFixed(1));
-        wakeGradEl.setAttribute("y2", tailPt.y.toFixed(1));
-      }
-
-      const d = buildSmoothWakePath(livePts);
-      wakeGlowPath.setAttribute("d", d);
-      wakeCorePath.setAttribute("d", d);
-    } else {
-      wakeGlowPath.setAttribute("d", "");
-      wakeCorePath.setAttribute("d", "");
+      liveWakePts = wakeHistory.slice(0, wakeHistory.length - 1);
+      liveWakePts.push({ x: tailPt.x, y: tailPt.y });
     }
 
-    if (ripple) {
-      const k = (now - ripple.start) / 0.56;
-      if (k < 1) {
-        const rad = 8 + k * 28;
-        const op = (1 - k) * 0.86;
-        rippleOuter.style.display = "";
-        rippleOuter.setAttribute("cx", ripple.x.toFixed(1));
-        rippleOuter.setAttribute("cy", ripple.y.toFixed(1));
-        rippleOuter.setAttribute("r", rad.toFixed(1));
-        rippleOuter.setAttribute("stroke-width", (2.2 - k * 1.4).toFixed(2));
-        rippleOuter.setAttribute("stroke-opacity", op.toFixed(2));
+    if (ripple && (now - ripple.start) / 0.56 >= 1) {
+      ripple = null;
+    }
 
-        rippleInner.style.display = "";
-        rippleInner.setAttribute("cx", ripple.x.toFixed(1));
-        rippleInner.setAttribute("cy", ripple.y.toFixed(1));
-        rippleInner.setAttribute("r", (rad * 0.66).toFixed(1));
-        rippleInner.setAttribute("stroke-width", "1.2");
-        rippleInner.setAttribute("stroke-opacity", (op * 0.7).toFixed(2));
+    if (overlayCtx) {
+      drawCanvasInks(overlayCtx, now);
+      if (activeSkin) {
+        activeSkin.drawWakeAndRipples(overlayCtx, liveWakePts, ripple, now, mascotColor);
+        activeSkin.drawCanvas(
+          overlayCtx,
+          {
+            x: drawX,
+            y: drawY,
+            unitScale: baseUnitScale * scalePulse,
+            headingDeg,
+            phase: swimPhase,
+            flapAmp,
+            fluidLoad,
+            turnBias,
+            alt: altitude,
+            mode: buddyMode,
+            maxShadowOp,
+          },
+          mascotColor
+        );
       } else {
-        ripple = null;
-        rippleOuter.style.display = "none";
-        rippleInner.style.display = "none";
+        Engine.drawWakeAndRipplesCanvas(overlayCtx, liveWakePts, ripple, now, mascotColor);
+        Engine.drawPelagicMantaCanvas(
+          overlayCtx,
+          {
+            x: drawX,
+            y: drawY,
+            unitScale: baseUnitScale * scalePulse,
+            headingDeg,
+            phase: swimPhase,
+            flapAmp,
+            fluidLoad,
+            turnBias,
+            alt: altitude,
+            mode: buddyMode,
+            maxShadowOp,
+          },
+          mascotColor
+        );
       }
-    }
+      overlayCtx.restore();
 
-    const bodyAnchorX = centerPt.x;
-    const bodyAnchorY = centerPt.y;
+      // Track tight dirty bounding box so next frame clears <2% of the screen!
+      const padBefore = activeSkin ? 120 : 96;
+      const padAfter = activeSkin ? 152 : 124;
+      let minX = drawX - padBefore;
+      let minY = drawY - padBefore;
+      let maxX = drawX + padAfter;
+      let maxY = drawY + padAfter;
+      if (liveWakePts) {
+        for (let i = 0; i < liveWakePts.length; i++) {
+          const p = liveWakePts[i];
+          if (p.x - 16 < minX) minX = p.x - 16;
+          if (p.y - 16 < minY) minY = p.y - 16;
+          if (p.x + 16 > maxX) maxX = p.x + 16;
+          if (p.y + 16 > maxY) maxY = p.y + 16;
+        }
+      }
+      if (ripple) {
+        minX = Math.min(minX, ripple.x - 44);
+        minY = Math.min(minY, ripple.y - 44);
+        maxX = Math.max(maxX, ripple.x + 44);
+        maxY = Math.max(maxY, ripple.y + 44);
+      }
+      prevDirtyBox = {
+        x: Math.max(0, Math.floor(minX)),
+        y: Math.max(0, Math.floor(minY)),
+        w: Math.min(viewportW, Math.ceil(maxX - Math.max(0, Math.floor(minX)))),
+        h: Math.min(viewportH, Math.ceil(maxY - Math.max(0, Math.floor(minY)))),
+      };
+    }
 
     if (hudPill.classList.contains("visible")) {
-      // Dock status HUD pill cleanly at bottom-center above taskbar so it never occludes UI buttons near the cursor!
-      const pw = hudPill.offsetWidth || 220;
-      const ph = 38;
-      const left = Math.max(12, Math.min(window.innerWidth - pw - 12, window.innerWidth * 0.5 - pw * 0.5));
-      const top = Math.max(topBleedDip + 16, window.innerHeight - Math.max(48, taskbarInsetDip) - ph - 14);
-      hudPill.style.left = `${left.toFixed(1)}px`;
-      hudPill.style.top = `${top.toFixed(1)}px`;
       hudMeta.textContent = `${Math.round(fpsSmooth)}Hz`;
     }
 
     if (confirmState) {
-      const rem = Math.max(0, confirmState.total - (now - confirmState.start));
-      const secs = Math.ceil(rem);
+      if (!confirmHovered) {
+        confirmState.rem = Math.max(0, confirmState.rem - dt);
+      }
+      const secs = Math.ceil(confirmState.rem);
       confirmSecText.textContent = String(secs);
-      const frac = Math.max(0, Math.min(1, rem / confirmState.total));
+      const frac = Math.max(0, Math.min(1, confirmState.rem / confirmState.total));
       confirmArc.setAttribute("stroke-dashoffset", (72.26 * (1 - frac)).toFixed(2));
 
-      const cw = confirmPill.offsetWidth || 320;
-      const ch = 46;
-      const left = Math.max(12, Math.min(window.innerWidth - cw - 12, bodyAnchorX - cw * 0.5));
-      const top = Math.min(window.innerHeight - ch - 58, bodyAnchorY + 28);
-      confirmPill.style.left = `${left.toFixed(1)}px`;
-      confirmPill.style.top = `${top.toFixed(1)}px`;
-
-      if (rem <= 0) {
+      if (confirmState.rem <= 0) {
         const cid = confirmState.id;
-        confirmState = null;
-        confirmPill.classList.remove("visible");
+        dismissConfirmPill();
         setBuddyState("idle", "", 0);
         if (bridge) bridge.sendAction("confirm", { confirm_id: cid, approved: false });
       }
@@ -916,13 +1391,20 @@
 
     if (speechState) {
       const elapsed = now - speechState.start;
-      const chars = Math.min(speechState.full.length, Math.max(1, Math.floor(elapsed / 0.018)));
-      speechBubble.textContent = speechState.full.slice(0, chars);
-      const sw = speechBubble.offsetWidth || 180;
-      const sh = speechBubble.offsetHeight || 40;
-      const flipLeft = bodyAnchorX + 34 + sw > window.innerWidth - 14;
-      const bx = flipLeft ? bodyAnchorX - 30 - sw : bodyAnchorX + 32;
-      const by = Math.max(topBleedDip + 12, Math.min(window.innerHeight - sh - 58, bodyAnchorY - sh * 0.5));
+      const chars = prefersReducedMotion
+        ? speechState.full.length
+        : Math.min(speechState.full.length, Math.max(1, Math.floor(elapsed / 0.018)));
+      if (chars !== speechState.renderedLen) {
+        speechState.renderedLen = chars;
+        speechBubble.textContent = speechState.full.slice(0, chars);
+        speechState.width = speechBubble.offsetWidth || 180;
+        speechState.height = speechBubble.offsetHeight || 40;
+      }
+      const sw = speechState.width;
+      const sh = speechState.height;
+      const flipLeft = centerPt.x + 34 + sw > viewportW - 14;
+      const bx = flipLeft ? centerPt.x - 30 - sw : centerPt.x + 32;
+      const by = Math.max(topBleedDip + 12, Math.min(viewportH - sh - 58, centerPt.y - sh * 0.5));
       speechBubble.style.left = `${bx.toFixed(1)}px`;
       speechBubble.style.top = `${by.toFixed(1)}px`;
 
@@ -941,8 +1423,13 @@
       const item = inks[i];
       if (!item.keep && now >= item.expire) {
         item.nodes.forEach((n) => n.remove());
+        if (item.canvasItem) {
+          const ciIdx = canvasInks.indexOf(item.canvasItem);
+          if (ciIdx >= 0) canvasInks.splice(ciIdx, 1);
+          prevDirtyBox = { x: 0, y: 0, w: viewportW, h: viewportH };
+        }
         inks.splice(i, 1);
-      } else if (!item.keep && item.expire - now < 0.45) {
+      } else if (!item.keep && item.expire - now < 0.45 && item.nodes.length > 0) {
         const op = Math.max(0, (item.expire - now) / 0.45);
         item.nodes.forEach((n) => {
           n.style.opacity = op.toFixed(2);
@@ -950,8 +1437,42 @@
       }
     }
 
-    requestAnimationFrame(frameLoop);
+    // KINETIC SLEEP GOVERNOR: Halt requestAnimationFrame completely once at rest (0.0% idle CPU/GPU!)
+    const posSettled =
+      !followPointer ||
+      Math.hypot(cursorX + REST_OFFSET_X - posX, cursorY + REST_OFFSET_Y - posY) < 0.30;
+    const angSettled = Math.abs(angVel) < 0.25 && Math.abs(Engine.shortestAngle(headingDeg, desiredHeadingDeg)) < 0.35;
+    const orbSettled =
+      !showAliceVoiceOrb || (!activeVoiceSession && Math.abs(lqRadius - 29.0) <= 0.15 && Math.abs(lqCy - 54.0) <= 0.15);
+    const idleHoverDone = prefersReducedMotion || (now - lastActivityAt) >= IDLE_HOVER_WINDOW_SEC;
+
+    if (
+      instSpeed < 0.15 &&
+      !activeFlight &&
+      !voiceOpen &&
+      inks.length === 0 &&
+      !confirmState &&
+      !speechState &&
+      buddyMode === "idle" &&
+      !ripple &&
+      wakeHistory.length === 0 &&
+      !shakeActive &&
+      posSettled &&
+      angSettled &&
+      orbSettled &&
+      idleHoverDone
+    ) {
+      velX = 0;
+      velY = 0;
+      angVel = 0;
+      cursorVelX = 0;
+      cursorVelY = 0;
+      rafId = 0;
+      return;
+    }
+
+    rafId = requestAnimationFrame(frameLoop);
   }
 
-  requestAnimationFrame(frameLoop);
+  wakeLoop();
 })();

@@ -1,0 +1,5969 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Windows.Automation;
+using Microsoft.Win32;
+
+namespace Spacedive
+{
+    internal sealed class JsonObj
+    {
+        public readonly List<KeyValuePair<string, object>> Fields = new List<KeyValuePair<string, object>>();
+
+        public JsonObj Add(string key, object value)
+        {
+            Fields.Add(new KeyValuePair<string, object>(key, value));
+            return this;
+        }
+    }
+
+    internal static class MiniJson
+    {
+        public static Dictionary<string, object> ParseObject(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return null;
+            int idx = 0;
+            SkipWs(text, ref idx);
+            if (idx >= text.Length || text[idx] != '{') return null;
+            object val = ParseValue(text, ref idx);
+            return val as Dictionary<string, object>;
+        }
+
+        private static void SkipWs(string s, ref int i)
+        {
+            while (i < s.Length)
+            {
+                char c = s[i];
+                if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\uFEFF')
+                    i++;
+                else
+                    break;
+            }
+        }
+
+        private static object ParseValue(string s, ref int i)
+        {
+            SkipWs(s, ref i);
+            if (i >= s.Length) throw new FormatException("Unexpected end of JSON");
+            char c = s[i];
+            if (c == '{') return ParseDict(s, ref i);
+            if (c == '[') return ParseArray(s, ref i);
+            if (c == '"') return ParseString(s, ref i);
+            if (c == 't')
+            {
+                if (i + 4 <= s.Length && s.Substring(i, 4) == "true") { i += 4; return true; }
+                throw new FormatException("Invalid literal");
+            }
+            if (c == 'f')
+            {
+                if (i + 5 <= s.Length && s.Substring(i, 5) == "false") { i += 5; return false; }
+                throw new FormatException("Invalid literal");
+            }
+            if (c == 'n')
+            {
+                if (i + 4 <= s.Length && s.Substring(i, 4) == "null") { i += 4; return null; }
+                throw new FormatException("Invalid literal");
+            }
+            if (c == '-' || (c >= '0' && c <= '9')) return ParseNumber(s, ref i);
+            throw new FormatException("Unexpected token");
+        }
+
+        private static Dictionary<string, object> ParseDict(string s, ref int i)
+        {
+            var dict = new Dictionary<string, object>(StringComparer.Ordinal);
+            i++; // skip '{'
+            SkipWs(s, ref i);
+            if (i < s.Length && s[i] == '}') { i++; return dict; }
+            while (i < s.Length)
+            {
+                SkipWs(s, ref i);
+                if (i >= s.Length || s[i] != '"') throw new FormatException("Expected string key");
+                string key = ParseString(s, ref i);
+                SkipWs(s, ref i);
+                if (i >= s.Length || s[i] != ':') throw new FormatException("Expected ':'");
+                i++;
+                object val = ParseValue(s, ref i);
+                dict[key] = val;
+                SkipWs(s, ref i);
+                if (i < s.Length && s[i] == ',') { i++; continue; }
+                if (i < s.Length && s[i] == '}') { i++; return dict; }
+                throw new FormatException("Expected ',' or '}'");
+            }
+            throw new FormatException("Unterminated object");
+        }
+
+        private static List<object> ParseArray(string s, ref int i)
+        {
+            var list = new List<object>();
+            i++; // skip '['
+            SkipWs(s, ref i);
+            if (i < s.Length && s[i] == ']') { i++; return list; }
+            while (i < s.Length)
+            {
+                list.Add(ParseValue(s, ref i));
+                SkipWs(s, ref i);
+                if (i < s.Length && s[i] == ',') { i++; continue; }
+                if (i < s.Length && s[i] == ']') { i++; return list; }
+                throw new FormatException("Expected ',' or ']'");
+            }
+            throw new FormatException("Unterminated array");
+        }
+
+        private static string ParseString(string s, ref int i)
+        {
+            i++; // skip '"'
+            var sb = new StringBuilder();
+            while (i < s.Length)
+            {
+                char c = s[i++];
+                if (c == '"') return sb.ToString();
+                if (c == '\\')
+                {
+                    if (i >= s.Length) throw new FormatException("Unterminated escape");
+                    char e = s[i++];
+                    switch (e)
+                    {
+                        case '"': sb.Append('"'); break;
+                        case '\\': sb.Append('\\'); break;
+                        case '/': sb.Append('/'); break;
+                        case 'b': sb.Append('\b'); break;
+                        case 'f': sb.Append('\f'); break;
+                        case 'n': sb.Append('\n'); break;
+                        case 'r': sb.Append('\r'); break;
+                        case 't': sb.Append('\t'); break;
+                        case 'u':
+                            if (i + 4 > s.Length) throw new FormatException("Invalid unicode escape");
+                            int code = int.Parse(s.Substring(i, 4), NumberStyles.HexNumber, CultureInfo.InvariantCulture);
+                            i += 4;
+                            sb.Append((char)code);
+                            break;
+                        default:
+                            sb.Append(e);
+                            break;
+                    }
+                }
+                else
+                {
+                    sb.Append(c);
+                }
+            }
+            throw new FormatException("Unterminated string");
+        }
+
+        private static object ParseNumber(string s, ref int i)
+        {
+            int start = i;
+            if (s[i] == '-') i++;
+            while (i < s.Length && s[i] >= '0' && s[i] <= '9') i++;
+            bool isFloat = false;
+            if (i < s.Length && s[i] == '.')
+            {
+                isFloat = true;
+                i++;
+                while (i < s.Length && s[i] >= '0' && s[i] <= '9') i++;
+            }
+            if (i < s.Length && (s[i] == 'e' || s[i] == 'E'))
+            {
+                isFloat = true;
+                i++;
+                if (i < s.Length && (s[i] == '+' || s[i] == '-')) i++;
+                while (i < s.Length && s[i] >= '0' && s[i] <= '9') i++;
+            }
+            string numStr = s.Substring(start, i - start);
+            if (!isFloat)
+            {
+                long lv;
+                if (long.TryParse(numStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out lv))
+                    return lv;
+            }
+            double dv;
+            if (double.TryParse(numStr, NumberStyles.Float, CultureInfo.InvariantCulture, out dv))
+                return dv;
+            throw new FormatException("Invalid number");
+        }
+
+        public static string Serialize(object value)
+        {
+            var sb = new StringBuilder(256);
+            WriteValue(sb, value);
+            return sb.ToString();
+        }
+
+        private static void WriteValue(StringBuilder sb, object value)
+        {
+            if (value == null)
+            {
+                sb.Append("null");
+                return;
+            }
+            string str = value as string;
+            if (str != null)
+            {
+                WriteString(sb, str);
+                return;
+            }
+            if (value is bool)
+            {
+                sb.Append(((bool)value) ? "true" : "false");
+                return;
+            }
+            if (value is int)
+            {
+                sb.Append(((int)value).ToString(CultureInfo.InvariantCulture));
+                return;
+            }
+            if (value is long)
+            {
+                sb.Append(((long)value).ToString(CultureInfo.InvariantCulture));
+                return;
+            }
+            if (value is uint)
+            {
+                sb.Append(((uint)value).ToString(CultureInfo.InvariantCulture));
+                return;
+            }
+            if (value is double)
+            {
+                double d = (double)value;
+                if (double.IsNaN(d) || double.IsInfinity(d)) d = 0.0;
+                sb.Append(d.ToString("0.##", CultureInfo.InvariantCulture));
+                return;
+            }
+            if (value is float)
+            {
+                float f = (float)value;
+                if (float.IsNaN(f) || float.IsInfinity(f)) f = 0f;
+                sb.Append(f.ToString("0.##", CultureInfo.InvariantCulture));
+                return;
+            }
+            JsonObj jobj = value as JsonObj;
+            if (jobj != null)
+            {
+                sb.Append('{');
+                for (int i = 0; i < jobj.Fields.Count; i++)
+                {
+                    if (i > 0) sb.Append(',');
+                    WriteString(sb, jobj.Fields[i].Key);
+                    sb.Append(':');
+                    WriteValue(sb, jobj.Fields[i].Value);
+                }
+                sb.Append('}');
+                return;
+            }
+            IDictionary dict = value as IDictionary;
+            if (dict != null)
+            {
+                sb.Append('{');
+                bool first = true;
+                foreach (DictionaryEntry de in dict)
+                {
+                    if (!first) sb.Append(',');
+                    first = false;
+                    WriteString(sb, Convert.ToString(de.Key, CultureInfo.InvariantCulture) ?? "");
+                    sb.Append(':');
+                    WriteValue(sb, de.Value);
+                }
+                sb.Append('}');
+                return;
+            }
+            IList list = value as IList;
+            if (list != null)
+            {
+                sb.Append('[');
+                for (int i = 0; i < list.Count; i++)
+                {
+                    if (i > 0) sb.Append(',');
+                    WriteValue(sb, list[i]);
+                }
+                sb.Append(']');
+                return;
+            }
+            WriteString(sb, Convert.ToString(value, CultureInfo.InvariantCulture) ?? "");
+        }
+
+        private static void WriteString(StringBuilder sb, string s)
+        {
+            sb.Append('"');
+            if (!string.IsNullOrEmpty(s))
+            {
+                for (int i = 0; i < s.Length; i++)
+                {
+                    char c = s[i];
+                    switch (c)
+                    {
+                        case '"': sb.Append("\\\""); break;
+                        case '\\': sb.Append("\\\\"); break;
+                        case '\b': sb.Append("\\b"); break;
+                        case '\f': sb.Append("\\f"); break;
+                        case '\n': sb.Append("\\n"); break;
+                        case '\r': sb.Append("\\r"); break;
+                        case '\t': sb.Append("\\t"); break;
+                        default:
+                            if (c < 32)
+                                sb.AppendFormat(CultureInfo.InvariantCulture, "\\u{0:x4}", (int)c);
+                            else
+                                sb.Append(c);
+                            break;
+                    }
+                }
+            }
+            sb.Append('"');
+        }
+    }
+
+    // ----------------------------------------------------------------------
+    // Native COM UIAutomationCore.dll (CUIAutomation8 / CUIAutomation) Interop
+    // Verified exact TypeLib GUIDs & vtable slots on Windows 11 (10.0.26300)
+    // ----------------------------------------------------------------------
+    internal static class NativeUiaCom
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct tagRECT
+        {
+            public int left;
+            public int top;
+            public int right;
+            public int bottom;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct tagPOINT
+        {
+            public int x;
+            public int y;
+        }
+
+        [ComImport, Guid("e22ad333-b25f-460c-83d0-0581107395c9")]
+        internal class CUIAutomation8Class { }
+
+        [ComImport, Guid("ff48dba4-60ef-4201-aa87-54103eef594e")]
+        internal class CUIAutomationClass { }
+
+        [ComImport, Guid("352ffba8-0973-437c-a61f-f64cafd81df9"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        internal interface IUIAutomationCondition { }
+
+        [ComImport, Guid("b32a92b5-bc25-4078-9c08-d7ee95c48e03"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        internal interface IUIAutomationCacheRequest
+        {
+            void AddProperty(int propertyId);
+            void AddPattern(int patternId);
+            IUIAutomationCacheRequest Clone();
+            int TreeScope { get; set; }
+            IUIAutomationCondition TreeFilter { get; set; }
+            int AutomationElementMode { get; set; }
+        }
+
+        [ComImport, Guid("14314595-b4bc-4055-95f2-58f2e42c9855"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        internal interface IUIAutomationElementArray
+        {
+            int Length { get; }
+            IUIAutomationElement GetElement(int index);
+        }
+
+        [ComImport, Guid("828055ad-355b-4435-86d5-3b51c14a9b1b"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        internal interface IUIAutomationLegacyIAccessiblePattern
+        {
+            void Select(int flagsSelect);
+            void DoDefaultAction();
+        }
+
+        [ComImport, Guid("d22108aa-8ac5-49a5-837b-37bbb3d7591e"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        internal interface IUIAutomationElement
+        {
+            void SetFocus();
+            IntPtr GetRuntimeId();
+            IUIAutomationElement FindFirst(int scope, IUIAutomationCondition condition);
+            IUIAutomationElementArray FindAll(int scope, IUIAutomationCondition condition);
+            IUIAutomationElement FindFirstBuildCache(int scope, IUIAutomationCondition condition, IUIAutomationCacheRequest cacheRequest);
+            IUIAutomationElementArray FindAllBuildCache(int scope, IUIAutomationCondition condition, IUIAutomationCacheRequest cacheRequest);
+            IUIAutomationElement BuildUpdatedCache(IUIAutomationCacheRequest cacheRequest);
+            [return: MarshalAs(UnmanagedType.Struct)] object GetCurrentPropertyValue(int propertyId);
+            [return: MarshalAs(UnmanagedType.Struct)] object GetCurrentPropertyValueEx(int propertyId, int ignoreDefaultValue);
+            [return: MarshalAs(UnmanagedType.Struct)] object GetCachedPropertyValue(int propertyId);
+            [return: MarshalAs(UnmanagedType.Struct)] object GetCachedPropertyValueEx(int propertyId, int ignoreDefaultValue);
+            IntPtr GetCurrentPatternAs(int patternId, ref Guid riid);
+            IntPtr GetCachedPatternAs(int patternId, ref Guid riid);
+            [return: MarshalAs(UnmanagedType.IUnknown)] object GetCurrentPattern(int patternId);
+            [return: MarshalAs(UnmanagedType.IUnknown)] object GetCachedPattern(int patternId);
+            IUIAutomationElement GetCachedParent();
+            IUIAutomationElementArray GetCachedChildren();
+            int CurrentProcessId { get; }
+            int CurrentControlType { get; }
+            string CurrentLocalizedControlType { [return: MarshalAs(UnmanagedType.BStr)] get; }
+            string CurrentName { [return: MarshalAs(UnmanagedType.BStr)] get; }
+            string CurrentAcceleratorKey { [return: MarshalAs(UnmanagedType.BStr)] get; }
+            string CurrentAccessKey { [return: MarshalAs(UnmanagedType.BStr)] get; }
+            int CurrentHasKeyboardFocus { get; }
+            int CurrentIsKeyboardFocusable { get; }
+            int CurrentIsEnabled { get; }
+            string CurrentAutomationId { [return: MarshalAs(UnmanagedType.BStr)] get; }
+            string CurrentClassName { [return: MarshalAs(UnmanagedType.BStr)] get; }
+            string CurrentHelpText { [return: MarshalAs(UnmanagedType.BStr)] get; }
+            int CurrentCulture { get; }
+            int CurrentIsControlElement { get; }
+            int CurrentIsContentElement { get; }
+            int CurrentIsPassword { get; }
+            IntPtr CurrentNativeWindowHandle { get; }
+            string CurrentItemType { [return: MarshalAs(UnmanagedType.BStr)] get; }
+            int CurrentIsOffscreen { get; }
+            int CurrentOrientation { get; }
+            string CurrentFrameworkId { [return: MarshalAs(UnmanagedType.BStr)] get; }
+            int CurrentIsRequiredForForm { get; }
+            string CurrentItemStatus { [return: MarshalAs(UnmanagedType.BStr)] get; }
+            tagRECT CurrentBoundingRectangle { get; }
+            IUIAutomationElement CurrentLabeledBy { get; }
+            string CurrentAriaRole { [return: MarshalAs(UnmanagedType.BStr)] get; }
+            string CurrentAriaProperties { [return: MarshalAs(UnmanagedType.BStr)] get; }
+            int CurrentIsDataValidForForm { get; }
+            IUIAutomationElementArray CurrentControllerFor { get; }
+            IUIAutomationElementArray CurrentDescribedBy { get; }
+            IUIAutomationElementArray CurrentFlowsTo { get; }
+            string CurrentProviderDescription { [return: MarshalAs(UnmanagedType.BStr)] get; }
+            int CachedProcessId { get; }
+            int CachedControlType { get; }
+            string CachedLocalizedControlType { [return: MarshalAs(UnmanagedType.BStr)] get; }
+            string CachedName { [return: MarshalAs(UnmanagedType.BStr)] get; }
+            string CachedAcceleratorKey { [return: MarshalAs(UnmanagedType.BStr)] get; }
+            string CachedAccessKey { [return: MarshalAs(UnmanagedType.BStr)] get; }
+            int CachedHasKeyboardFocus { get; }
+            int CachedIsKeyboardFocusable { get; }
+            int CachedIsEnabled { get; }
+            string CachedAutomationId { [return: MarshalAs(UnmanagedType.BStr)] get; }
+            string CachedClassName { [return: MarshalAs(UnmanagedType.BStr)] get; }
+            string CachedHelpText { [return: MarshalAs(UnmanagedType.BStr)] get; }
+            int CachedCulture { get; }
+            int CachedIsControlElement { get; }
+            int CachedIsContentElement { get; }
+            int CachedIsPassword { get; }
+            IntPtr CachedNativeWindowHandle { get; }
+            string CachedItemType { [return: MarshalAs(UnmanagedType.BStr)] get; }
+            int CachedIsOffscreen { get; }
+            int CachedOrientation { get; }
+            string CachedFrameworkId { [return: MarshalAs(UnmanagedType.BStr)] get; }
+            int CachedIsRequiredForForm { get; }
+            string CachedItemStatus { [return: MarshalAs(UnmanagedType.BStr)] get; }
+            tagRECT CachedBoundingRectangle { get; }
+        }
+
+        [ComImport, Guid("30cbe57d-d9d0-452a-ab13-7ac5ac4825ee"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        internal interface IUIAutomation
+        {
+            int CompareElements(IUIAutomationElement el1, IUIAutomationElement el2);
+            int CompareRuntimeIds(IntPtr runtimeId1, IntPtr runtimeId2);
+            IUIAutomationElement GetRootElement();
+            IUIAutomationElement ElementFromHandle(IntPtr hwnd);
+            IUIAutomationElement ElementFromPoint(tagPOINT pt);
+            IUIAutomationElement GetFocusedElement();
+            IUIAutomationElement GetRootElementBuildCache(IUIAutomationCacheRequest cacheRequest);
+            IUIAutomationElement ElementFromHandleBuildCache(IntPtr hwnd, IUIAutomationCacheRequest cacheRequest);
+            IUIAutomationElement ElementFromPointBuildCache(tagPOINT pt, IUIAutomationCacheRequest cacheRequest);
+            IUIAutomationElement GetFocusedElementBuildCache(IUIAutomationCacheRequest cacheRequest);
+            [return: MarshalAs(UnmanagedType.IUnknown)] object CreateTreeWalker(IUIAutomationCondition pCondition);
+            object ControlViewWalker { [return: MarshalAs(UnmanagedType.IUnknown)] get; }
+            object ContentViewWalker { [return: MarshalAs(UnmanagedType.IUnknown)] get; }
+            object RawViewWalker { [return: MarshalAs(UnmanagedType.IUnknown)] get; }
+            IUIAutomationCondition RawViewCondition { get; }
+            IUIAutomationCondition ControlViewCondition { get; }
+            IUIAutomationCondition ContentViewCondition { get; }
+            IUIAutomationCacheRequest CreateCacheRequest();
+            IUIAutomationCondition CreateTrueCondition();
+            IUIAutomationCondition CreateFalseCondition();
+            IUIAutomationCondition CreatePropertyCondition(int propertyId, [In, MarshalAs(UnmanagedType.Struct)] object value);
+            IUIAutomationCondition CreatePropertyConditionEx(int propertyId, [In, MarshalAs(UnmanagedType.Struct)] object value, int flags);
+            IUIAutomationCondition CreateAndCondition(IUIAutomationCondition condition1, IUIAutomationCondition condition2);
+            IUIAutomationCondition CreateAndConditionFromArray([In, MarshalAs(UnmanagedType.SafeArray, SafeArraySubType = VarEnum.VT_UNKNOWN)] IUIAutomationCondition[] conditions);
+            IntPtr CreateAndConditionFromNativeArray(IntPtr conditions, int conditionCount);
+            IUIAutomationCondition CreateOrCondition(IUIAutomationCondition condition1, IUIAutomationCondition condition2);
+            IUIAutomationCondition CreateOrConditionFromArray([In, MarshalAs(UnmanagedType.SafeArray, SafeArraySubType = VarEnum.VT_UNKNOWN)] IUIAutomationCondition[] conditions);
+        }
+
+        // UIA Property IDs
+        internal const int UIA_BoundingRectanglePropertyId = 30001;
+        internal const int UIA_ProcessIdPropertyId = 30002;
+        internal const int UIA_ControlTypePropertyId = 30003;
+        internal const int UIA_NamePropertyId = 30005;
+        internal const int UIA_HasKeyboardFocusPropertyId = 30008;
+        internal const int UIA_IsKeyboardFocusablePropertyId = 30009;
+        internal const int UIA_IsEnabledPropertyId = 30010;
+        internal const int UIA_AutomationIdPropertyId = 30011;
+        internal const int UIA_ClassNamePropertyId = 30012;
+        internal const int UIA_HelpTextPropertyId = 30013;
+        internal const int UIA_IsPasswordPropertyId = 30019;
+        internal const int UIA_NativeWindowHandlePropertyId = 30020;
+        internal const int UIA_IsOffscreenPropertyId = 30022;
+        internal const int UIA_IsInvokePatternAvailablePropertyId = 30031;
+        internal const int UIA_IsSelectionItemPatternAvailablePropertyId = 30036;
+        internal const int UIA_IsTogglePatternAvailablePropertyId = 30041;
+        internal const int UIA_ValueValuePropertyId = 30045;
+        internal const int UIA_IsDialogPropertyId = 30174;
+
+        // UIA Pattern IDs
+        internal const int UIA_LegacyIAccessiblePatternId = 10018;
+
+        // UIA TreeScope
+        internal const int TreeScope_Element = 1;
+        internal const int TreeScope_Children = 2;
+        internal const int TreeScope_Descendants = 4;
+        internal const int TreeScope_Subtree = 7;
+
+        // UIA AutomationElementMode
+        internal const int AutomationElementMode_None = 0;
+        internal const int AutomationElementMode_Full = 1;
+
+        // UIA ControlType IDs
+        internal const int UIA_ButtonControlTypeId = 50000;
+        internal const int UIA_CalendarControlTypeId = 50001;
+        internal const int UIA_CheckBoxControlTypeId = 50002;
+        internal const int UIA_ComboBoxControlTypeId = 50003;
+        internal const int UIA_EditControlTypeId = 50004;
+        internal const int UIA_HyperlinkControlTypeId = 50005;
+        internal const int UIA_ImageControlTypeId = 50006;
+        internal const int UIA_ListItemControlTypeId = 50007;
+        internal const int UIA_ListControlTypeId = 50008;
+        internal const int UIA_MenuControlTypeId = 50009;
+        internal const int UIA_MenuBarControlTypeId = 50010;
+        internal const int UIA_MenuItemControlTypeId = 50011;
+        internal const int UIA_ProgressBarControlTypeId = 50012;
+        internal const int UIA_RadioButtonControlTypeId = 50013;
+        internal const int UIA_ScrollBarControlTypeId = 50014;
+        internal const int UIA_SliderControlTypeId = 50015;
+        internal const int UIA_SpinnerControlTypeId = 50016;
+        internal const int UIA_StatusBarControlTypeId = 50017;
+        internal const int UIA_TabControlTypeId = 50018;
+        internal const int UIA_TabItemControlTypeId = 50019;
+        internal const int UIA_TextControlTypeId = 50020;
+        internal const int UIA_ToolBarControlTypeId = 50021;
+        internal const int UIA_ToolTipControlTypeId = 50022;
+        internal const int UIA_TreeControlTypeId = 50023;
+        internal const int UIA_TreeItemControlTypeId = 50024;
+        internal const int UIA_CustomControlTypeId = 50025;
+        internal const int UIA_GroupControlTypeId = 50026;
+        internal const int UIA_DataItemControlTypeId = 50029;
+        internal const int UIA_DocumentControlTypeId = 50030;
+        internal const int UIA_SplitButtonControlTypeId = 50031;
+        internal const int UIA_WindowControlTypeId = 50032;
+        internal const int UIA_PaneControlTypeId = 50033;
+
+        internal static void SafeRelease(object comObj)
+        {
+            if (comObj != null && Marshal.IsComObject(comObj))
+            {
+                try { Marshal.FinalReleaseComObject(comObj); } catch { }
+            }
+        }
+    }
+
+    internal static class SpacediveUiaProgram
+    {
+        // Valid 2x2 RGBA PNG for in-memory base64 decode selftest
+        private const string SelfTestPngB64 =
+            "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGP8zwACTGCSAQANHQEDgslX6wAAAABJRU5ErkJggg==";
+
+        private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+        private const uint TOKEN_QUERY = 0x0008;
+        private const int TokenIntegrityLevel = 25;
+        private const int TokenUIAccess = 26;
+        private const uint SECURITY_MANDATORY_HIGH_RID = 0x3000;
+        private const uint DESKTOP_READOBJECTS = 0x0001;
+        private const int ERROR_ACCESS_DENIED = 5;
+
+        private const int DWMWA_CLOAKED = 14;
+        private const int SW_RESTORE = 9;
+        private const int GWL_STYLE = -16;
+        private const uint WS_POPUP = 0x80000000u;
+        private const int ES_PASSWORD = 0x0020;
+        private const uint GW_OWNER = 4;
+        private const uint GA_ROOT = 2;
+
+        private const uint CWP_SKIPINVISIBLE = 0x0001;
+        private const uint CWP_SKIPDISABLED = 0x0002;
+        private const uint CWP_SKIPTRANSPARENT = 0x0004;
+
+        private const uint WM_KEYDOWN = 0x0100;
+        private const uint WM_KEYUP = 0x0101;
+        private const uint WM_CHAR = 0x0102;
+
+        private const uint WM_MOUSEMOVE = 0x0200;
+        private const uint WM_LBUTTONDOWN = 0x0201;
+        private const uint WM_LBUTTONUP = 0x0202;
+        private const uint WM_LBUTTONDBLCLK = 0x0203;
+        private const uint WM_RBUTTONDOWN = 0x0204;
+        private const uint WM_RBUTTONUP = 0x0205;
+        private const uint WM_RBUTTONDBLCLK = 0x0206;
+        private const uint WM_MBUTTONDOWN = 0x0207;
+        private const uint WM_MBUTTONUP = 0x0208;
+        private const uint WM_MOUSEWHEEL = 0x020A;
+        private const uint WM_MOUSEHWHEEL = 0x020E;
+
+        private const int MK_LBUTTON = 0x0001;
+        private const int MK_RBUTTON = 0x0002;
+        private const int MK_MBUTTON = 0x0010;
+        private const int WHEEL_DELTA = 120;
+
+        private const int VK_TAB = 0x09;
+        private const int VK_RETURN = 0x0D;
+
+        // WinEventHook constants
+        private const uint EVENT_SYSTEM_FOREGROUND = 0x0003;
+        private const uint EVENT_SYSTEM_MENUPOPUPSTART = 0x0006;
+        private const uint EVENT_SYSTEM_MENUPOPUPEND = 0x0007;
+        private const uint EVENT_SYSTEM_MOVESIZEEND = 0x000B;
+        private const uint EVENT_SYSTEM_SCROLLINGEND = 0x0013;
+        private const uint EVENT_OBJECT_SHOW = 0x8002;
+        private const uint EVENT_OBJECT_HIDE = 0x8003;
+        private const uint EVENT_OBJECT_FOCUS = 0x8005;
+        private const uint EVENT_OBJECT_SELECTION = 0x8006;
+        private const uint EVENT_OBJECT_STATECHANGE = 0x800A;
+        private const uint EVENT_OBJECT_LOCATIONCHANGE = 0x800B;
+        private const uint EVENT_OBJECT_NAMECHANGE = 0x800C;
+        private const uint EVENT_OBJECT_VALUECHANGE = 0x800E;
+        private const uint WINEVENT_OUTOFCONTEXT = 0x0000;
+        private const uint WINEVENT_SKIPOWNPROCESS = 0x0002;
+        private const int OBJID_WINDOW = 0;
+        private const int OBJID_CURSOR = -9;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct POINT
+        {
+            public int X;
+            public int Y;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RECT
+        {
+            public int Left;
+            public int Top;
+            public int Right;
+            public int Bottom;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MSG
+        {
+            public IntPtr hwnd;
+            public uint message;
+            public IntPtr wParam;
+            public IntPtr lParam;
+            public uint time;
+            public POINT pt;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct GUITHREADINFO
+        {
+            public int cbSize;
+            public int flags;
+            public IntPtr hwndActive;
+            public IntPtr hwndFocus;
+            public IntPtr hwndCapture;
+            public IntPtr hwndMenuOwner;
+            public IntPtr hwndMoveSize;
+            public IntPtr hwndCaret;
+            public RECT rcCaret;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct SID_AND_ATTRIBUTES
+        {
+            public IntPtr Sid;
+            public uint Attributes;
+        }
+
+        private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+        private delegate void WinEventDelegate(
+            IntPtr hWinEventHook,
+            uint eventType,
+            IntPtr hwnd,
+            int idObject,
+            int idChild,
+            uint dwEventThread,
+            uint dwmsEventTime);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr SetProcessDpiAwarenessContext(IntPtr dpiContext);
+
+        [DllImport("shcore.dll")]
+        private static extern int SetProcessDpiAwareness(int awareness);
+
+        [DllImport("user32.dll")]
+        private static extern bool SetProcessDPIAware();
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern bool EnumChildWindows(IntPtr hWndParent, EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsWindowVisible(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsWindowEnabled(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsIconic(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsHungAppWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern int GetWindowLongW(IntPtr hWnd, int nIndex);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetAncestor(IntPtr hwnd, uint gaFlags);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int InternalGetWindowText(IntPtr hWnd, StringBuilder pString, int cchMaxCount);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetWindowTextLengthW(IntPtr hWnd);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetWindowTextW(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetClassNameW(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+
+        [DllImport("user32.dll")]
+        private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+        [DllImport("user32.dll")]
+        private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+        [DllImport("user32.dll")]
+        private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool BringWindowToTop(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern void SwitchToThisWindow(IntPtr hWnd, bool fAltTab);
+
+        [DllImport("user32.dll")]
+        private static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr WindowFromPoint(POINT Point);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr ChildWindowFromPointEx(IntPtr hwndParent, POINT pt, uint uFlags);
+
+        [DllImport("user32.dll")]
+        private static extern bool ScreenToClient(IntPtr hWnd, ref POINT lpPoint);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern bool PostMessageW(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern bool GetGUIThreadInfo(uint idThread, ref GUITHREADINFO lpgui);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr SetWinEventHook(
+            uint eventMin,
+            uint eventMax,
+            IntPtr hmodWinEventProc,
+            WinEventDelegate lpfnWinEventProc,
+            uint idProcess,
+            uint idThread,
+            uint dwFlags);
+
+        [DllImport("user32.dll")]
+        private static extern bool UnhookWinEvent(IntPtr hWinEventHook);
+
+        [DllImport("user32.dll")]
+        private static extern int GetMessageW(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax);
+
+        [DllImport("user32.dll")]
+        private static extern bool TranslateMessage(ref MSG lpMsg);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr DispatchMessageW(ref MSG lpMsg);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern IntPtr OpenInputDesktop(uint dwFlags, bool fInherit, uint dwDesiredAccess);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool CloseDesktop(IntPtr hDesktop);
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
+
+        [DllImport("kernel32.dll")]
+        private static extern uint GetCurrentThreadId();
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern bool QueryFullProcessImageNameW(IntPtr hProcess, uint dwFlags, StringBuilder lpExeName, ref uint lpdwSize);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr hObject);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool OpenProcessToken(IntPtr ProcessHandle, uint DesiredAccess, out IntPtr TokenHandle);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool GetTokenInformation(
+            IntPtr TokenHandle,
+            int TokenInformationClass,
+            IntPtr TokenInformation,
+            uint TokenInformationLength,
+            out uint ReturnLength);
+
+        [DllImport("advapi32.dll")]
+        private static extern IntPtr GetSidSubAuthorityCount(IntPtr pSid);
+
+        [DllImport("advapi32.dll")]
+        private static extern IntPtr GetSidSubAuthority(IntPtr pSid, uint nSubAuthority);
+
+        private static readonly string SpacediveRootDir = InitSpacediveRoot();
+        private static readonly uint SelfPid = InitSelfPid();
+
+        private static readonly object PidCacheLock = new object();
+        private static readonly Dictionary<uint, string> PidExePathCache = new Dictionary<uint, string>();
+        private static readonly Dictionary<uint, bool> PidHighIlCache = new Dictionary<uint, bool>();
+        private static DateTime NextPidCachePurgeUtc = DateTime.UtcNow.AddSeconds(15);
+
+        // ------------------------------------------------------------------
+        // SetWinEventHook UI generation tracker & <1ms state / password cache
+        // ------------------------------------------------------------------
+        private static long UiGeneration = 1;
+        private static readonly object WinGenLock = new object();
+        private static readonly Dictionary<IntPtr, long> WindowUiGen = new Dictionary<IntPtr, long>();
+        private static Thread WinEventThread;
+        private static readonly object WinEventInitLock = new object();
+        // Pinned static delegate so GC never collects the callback passed to SetWinEventHook
+        private static readonly WinEventDelegate PinnedWinEventProc = OnWinEventCallback;
+
+        private sealed class StateCacheSnapshot
+        {
+            public long UiGen;
+            public IntPtr FgHwnd;
+            public long TimestampMs;
+            public string FrontmostApp;
+            public int FrontmostPid;
+            public bool HighIl;
+            public bool HasFocus;
+            public string FocusRole;
+            public string FocusTitle;
+            public string FocusContext;
+            public List<object> SecureRects;
+        }
+
+        private static readonly object StateCacheLock = new object();
+        private static StateCacheSnapshot CachedState;
+
+        private sealed class WindowPwdCacheEntry
+        {
+            public long WindowGen;
+            public RECT WinRect;
+            public long ScannedAtMs;
+            public List<int[]> Rects;
+        }
+
+        private static readonly Dictionary<IntPtr, WindowPwdCacheEntry> WindowPwdCache =
+            new Dictionary<IntPtr, WindowPwdCacheEntry>();
+
+        private sealed class AxQueryCacheSnapshot
+        {
+            public IntPtr TargetHwnd;
+            public long UiGen;
+            public RECT WinRect;
+            public long TimestampMs;
+            public List<object> Windows;
+            public List<object> Elements;
+            public List<object> SecureRects;
+            public int ElapsedMs;
+        }
+
+        private static AxQueryCacheSnapshot CachedAxQuery;
+        private static readonly HashSet<IntPtr> ProbedChromiumHwnds = new HashSet<IntPtr>();
+
+        // Native COM CUIAutomation8 singletons (owned and accessed exclusively on MTA worker)
+        [ThreadStatic]
+        private static NativeUiaCom.IUIAutomation TlsNativeUia;
+        [ThreadStatic]
+        private static bool TlsNativeUiaAttempted;
+        [ThreadStatic]
+        private static NativeUiaCom.IUIAutomationCacheRequest TlsSubtreeCacheReq;
+        [ThreadStatic]
+        private static NativeUiaCom.IUIAutomationCacheRequest TlsEditValCacheReq;
+        [ThreadStatic]
+        private static NativeUiaCom.IUIAutomationCondition TlsEditOrComboCond;
+        [ThreadStatic]
+        private static NativeUiaCom.IUIAutomationCacheRequest TlsPwdCacheReq;
+        [ThreadStatic]
+        private static NativeUiaCom.IUIAutomationCondition TlsPwdTrueCond;
+        [ThreadStatic]
+        private static NativeUiaCom.IUIAutomationCacheRequest TlsFocusCacheReq;
+
+        // ------------------------------------------------------------------
+        // Ref-counted MtaWorkItem (0 ManualResetEvent leak + bounded threads)
+        // ------------------------------------------------------------------
+        private sealed class MtaWorkItem
+        {
+            public Func<JsonObj> Action;
+            public JsonObj Result;
+            public Exception Error;
+            public readonly ManualResetEvent Done = new ManualResetEvent(false);
+            private int _refCount = 2; // 1 for caller, 1 for worker
+
+            public void ReleaseDone()
+            {
+                if (Interlocked.Decrement(ref _refCount) == 0)
+                {
+                    try { Done.Close(); } catch { }
+                }
+            }
+        }
+
+        private const int MaxLiveMtaWorkers = 3;
+        private static readonly object WorkerLock = new object();
+        private static readonly Queue<MtaWorkItem> WorkQueue = new Queue<MtaWorkItem>();
+        private static readonly AutoResetEvent WorkSignal = new AutoResetEvent(false);
+        private static Thread CurrentMtaThread;
+        private static int ActiveMtaThreadCount = 0;
+
+        private static readonly Stopwatch MonotonicClock = Stopwatch.StartNew();
+
+        private static long NowMs()
+        {
+            return MonotonicClock.ElapsedMilliseconds;
+        }
+
+        private static uint InitSelfPid()
+        {
+            using (Process p = Process.GetCurrentProcess())
+            {
+                return (uint)p.Id;
+            }
+        }
+
+        private static string InitSpacediveRoot()
+        {
+            try
+            {
+                string baseDir = AppDomain.CurrentDomain.BaseDirectory;
+                string root = Path.GetFullPath(Path.Combine(baseDir, ".."));
+                return root.TrimEnd('\\', '/') + "\\";
+            }
+            catch
+            {
+                return @"D:\hermes\spacedive\";
+            }
+        }
+
+        private static void InitDpiAwareness()
+        {
+            try
+            {
+                IntPtr res = SetProcessDpiAwarenessContext(new IntPtr(-4));
+                if (res != IntPtr.Zero) return;
+            }
+            catch { }
+
+            try
+            {
+                if (SetProcessDpiAwareness(2) == 0) return;
+            }
+            catch { }
+
+            try
+            {
+                SetProcessDPIAware();
+            }
+            catch { }
+        }
+
+        // ------------------------------------------------------------------
+        // Background Win32 Message-Pump Thread for SetWinEventHook
+        // ------------------------------------------------------------------
+        private static void EnsureWinEventHookStarted()
+        {
+            lock (WinEventInitLock)
+            {
+                if (WinEventThread != null && WinEventThread.IsAlive) return;
+                var ready = new ManualResetEvent(false);
+                var t = new Thread(delegate()
+                {
+                    WinEventPumpLoop(ready);
+                });
+                t.Name = "SpacediveWinEventHook";
+                t.IsBackground = true;
+                t.SetApartmentState(ApartmentState.STA);
+                t.Start();
+                WinEventThread = t;
+                try { ready.WaitOne(250); } catch { }
+                try { ready.Close(); } catch { }
+            }
+        }
+
+        private static void WinEventPumpLoop(ManualResetEvent ready)
+        {
+            IntPtr h1 = IntPtr.Zero;
+            IntPtr h2 = IntPtr.Zero;
+            uint flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+            try
+            {
+                // System foreground, menu popup start/end, movesize end, scrolling end
+                h1 = SetWinEventHook(
+                    EVENT_SYSTEM_FOREGROUND,
+                    EVENT_SYSTEM_SCROLLINGEND,
+                    IntPtr.Zero,
+                    PinnedWinEventProc,
+                    0,
+                    0,
+                    flags);
+
+                // Object show, hide, focus, selection, statechange, window locationchange, valuechange
+                h2 = SetWinEventHook(
+                    EVENT_OBJECT_SHOW,
+                    EVENT_OBJECT_VALUECHANGE,
+                    IntPtr.Zero,
+                    PinnedWinEventProc,
+                    0,
+                    0,
+                    flags);
+            }
+            catch { }
+            finally
+            {
+                try { ready.Set(); } catch { }
+            }
+
+            try
+            {
+                MSG msg;
+                while (GetMessageW(out msg, IntPtr.Zero, 0, 0) > 0)
+                {
+                    TranslateMessage(ref msg);
+                    DispatchMessageW(ref msg);
+                }
+            }
+            catch { }
+            finally
+            {
+                if (h1 != IntPtr.Zero) { try { UnhookWinEvent(h1); } catch { } }
+                if (h2 != IntPtr.Zero) { try { UnhookWinEvent(h2); } catch { } }
+            }
+        }
+
+        private static void OnWinEventCallback(
+            IntPtr hWinEventHook,
+            uint eventType,
+            IntPtr hwnd,
+            int idObject,
+            int idChild,
+            uint dwEventThread,
+            uint dwmsEventTime)
+        {
+            // Never bump generation on cursor movement!
+            if (idObject == OBJID_CURSOR) return;
+
+            if (eventType == EVENT_OBJECT_LOCATIONCHANGE)
+            {
+                // Only track top-level / child HWND window moves & resizes, not internal caret ticks
+                if (idObject != OBJID_WINDOW || hwnd == IntPtr.Zero) return;
+            }
+            else if (eventType != EVENT_SYSTEM_FOREGROUND &&
+                     eventType != EVENT_SYSTEM_MENUPOPUPSTART &&
+                     eventType != EVENT_SYSTEM_MENUPOPUPEND &&
+                     eventType != EVENT_SYSTEM_MOVESIZEEND &&
+                     eventType != EVENT_SYSTEM_SCROLLINGEND &&
+                     eventType != EVENT_OBJECT_SHOW &&
+                     eventType != EVENT_OBJECT_HIDE &&
+                     eventType != EVENT_OBJECT_FOCUS &&
+                     eventType != EVENT_OBJECT_SELECTION &&
+                     eventType != EVENT_OBJECT_STATECHANGE &&
+                     eventType != EVENT_OBJECT_NAMECHANGE &&
+                     eventType != EVENT_OBJECT_VALUECHANGE)
+            {
+                return;
+            }
+
+            if (hwnd != IntPtr.Zero)
+            {
+                uint pid;
+                GetWindowThreadProcessId(hwnd, out pid);
+                if (pid == SelfPid) return;
+            }
+
+            long gen = Interlocked.Increment(ref UiGeneration);
+            if (hwnd != IntPtr.Zero)
+            {
+                IntPtr root = IntPtr.Zero;
+                try { root = GetAncestor(hwnd, GA_ROOT); } catch { }
+                if (root == IntPtr.Zero) root = hwnd;
+                lock (WinGenLock)
+                {
+                    if (WindowUiGen.Count > 512) WindowUiGen.Clear();
+                    WindowUiGen[root] = gen;
+                }
+            }
+        }
+
+        private static long GetWindowUiGen(IntPtr rootHwnd)
+        {
+            if (rootHwnd == IntPtr.Zero) return Interlocked.Read(ref UiGeneration);
+            lock (WinGenLock)
+            {
+                long g;
+                return WindowUiGen.TryGetValue(rootHwnd, out g) ? g : 0L;
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // Native COM CUIAutomation8 Initialization on MTA Worker
+        // ------------------------------------------------------------------
+        private static NativeUiaCom.IUIAutomation GetNativeUia()
+        {
+            if (TlsNativeUia != null) return TlsNativeUia;
+            if (TlsNativeUiaAttempted) return null;
+            TlsNativeUiaAttempted = true;
+
+            NativeUiaCom.IUIAutomation uia = null;
+            try
+            {
+                uia = (NativeUiaCom.IUIAutomation)new NativeUiaCom.CUIAutomation8Class();
+            }
+            catch
+            {
+                try
+                {
+                    uia = (NativeUiaCom.IUIAutomation)new NativeUiaCom.CUIAutomationClass();
+                }
+                catch
+                {
+                    uia = null;
+                }
+            }
+
+            if (uia == null) return null;
+
+            try
+            {
+                NativeUiaCom.IUIAutomationCondition ctrlFilter = uia.ControlViewCondition;
+
+                var subReq = uia.CreateCacheRequest();
+                AddCoreSubtreeProperties(subReq);
+                subReq.TreeFilter = ctrlFilter;
+                subReq.TreeScope = NativeUiaCom.TreeScope_Subtree;
+                subReq.AutomationElementMode = NativeUiaCom.AutomationElementMode_None;
+
+                var editValReq = uia.CreateCacheRequest();
+                editValReq.AddProperty(NativeUiaCom.UIA_BoundingRectanglePropertyId);
+                editValReq.AddProperty(NativeUiaCom.UIA_IsOffscreenPropertyId);
+                editValReq.AddProperty(NativeUiaCom.UIA_IsPasswordPropertyId);
+                editValReq.AddProperty(NativeUiaCom.UIA_ValueValuePropertyId);
+                editValReq.TreeFilter = ctrlFilter;
+                editValReq.TreeScope = NativeUiaCom.TreeScope_Element;
+                editValReq.AutomationElementMode = NativeUiaCom.AutomationElementMode_None;
+
+                var editCond = uia.CreatePropertyCondition(NativeUiaCom.UIA_ControlTypePropertyId, NativeUiaCom.UIA_EditControlTypeId);
+                var comboCond = uia.CreatePropertyCondition(NativeUiaCom.UIA_ControlTypePropertyId, NativeUiaCom.UIA_ComboBoxControlTypeId);
+                var editOrCombo = uia.CreateOrCondition(editCond, comboCond);
+
+                var pwdReq = uia.CreateCacheRequest();
+                pwdReq.AddProperty(NativeUiaCom.UIA_BoundingRectanglePropertyId);
+                pwdReq.AddProperty(NativeUiaCom.UIA_IsOffscreenPropertyId);
+                pwdReq.AddProperty(NativeUiaCom.UIA_IsPasswordPropertyId);
+                pwdReq.TreeFilter = ctrlFilter;
+                pwdReq.TreeScope = NativeUiaCom.TreeScope_Element;
+                pwdReq.AutomationElementMode = NativeUiaCom.AutomationElementMode_None;
+
+                var pwdCond = uia.CreatePropertyCondition(NativeUiaCom.UIA_IsPasswordPropertyId, true);
+
+                var focusReq = uia.CreateCacheRequest();
+                focusReq.AddProperty(NativeUiaCom.UIA_ProcessIdPropertyId);
+                focusReq.AddProperty(NativeUiaCom.UIA_ControlTypePropertyId);
+                focusReq.AddProperty(NativeUiaCom.UIA_NamePropertyId);
+                focusReq.AddProperty(NativeUiaCom.UIA_ClassNamePropertyId);
+                focusReq.AddProperty(NativeUiaCom.UIA_IsPasswordPropertyId);
+                focusReq.AddProperty(NativeUiaCom.UIA_BoundingRectanglePropertyId);
+                focusReq.TreeFilter = ctrlFilter;
+                focusReq.TreeScope = NativeUiaCom.TreeScope_Element;
+                focusReq.AutomationElementMode = NativeUiaCom.AutomationElementMode_Full;
+
+                TlsSubtreeCacheReq = subReq;
+                TlsEditValCacheReq = editValReq;
+                TlsEditOrComboCond = editOrCombo;
+                TlsPwdCacheReq = pwdReq;
+                TlsPwdTrueCond = pwdCond;
+                TlsFocusCacheReq = focusReq;
+                TlsNativeUia = uia;
+            }
+            catch
+            {
+                TlsNativeUia = null;
+            }
+
+            return TlsNativeUia;
+        }
+
+        private static void AddCoreSubtreeProperties(NativeUiaCom.IUIAutomationCacheRequest cr)
+        {
+            cr.AddProperty(NativeUiaCom.UIA_ControlTypePropertyId);
+            cr.AddProperty(NativeUiaCom.UIA_NamePropertyId);
+            cr.AddProperty(NativeUiaCom.UIA_BoundingRectanglePropertyId);
+            cr.AddProperty(NativeUiaCom.UIA_IsEnabledPropertyId);
+            cr.AddProperty(NativeUiaCom.UIA_IsOffscreenPropertyId);
+            cr.AddProperty(NativeUiaCom.UIA_IsPasswordPropertyId);
+            cr.AddProperty(NativeUiaCom.UIA_AutomationIdPropertyId);
+            cr.AddProperty(NativeUiaCom.UIA_HelpTextPropertyId);
+            cr.AddProperty(NativeUiaCom.UIA_ClassNamePropertyId);
+            cr.AddProperty(NativeUiaCom.UIA_IsKeyboardFocusablePropertyId);
+        }
+
+        // ------------------------------------------------------------------
+        // Bounded MTA Worker Management (0 Handle Leaks, Max 3 Threads)
+        // ------------------------------------------------------------------
+        private static void EnsureMtaWorkerLocked()
+        {
+            if (CurrentMtaThread != null && CurrentMtaThread.IsAlive) return;
+            if (Interlocked.CompareExchange(ref ActiveMtaThreadCount, 0, 0) >= MaxLiveMtaWorkers)
+                return;
+            var t = new Thread(MtaWorkerLoop);
+            t.Name = "SpacediveUiaMtaWorker";
+            t.IsBackground = true;
+            t.SetApartmentState(ApartmentState.MTA);
+            t.Start();
+            CurrentMtaThread = t;
+        }
+
+        private static void MtaWorkerLoop()
+        {
+            Interlocked.Increment(ref ActiveMtaThreadCount);
+            Thread me = Thread.CurrentThread;
+            try
+            {
+                // Pre-warm native CUIAutomation8 + per-window IsPassword cache so first query is <30ms
+                try
+                {
+                    NativeUiaCom.IUIAutomation uia = GetNativeUia();
+                    IntPtr fg = GetForegroundWindow();
+                    if (fg != IntPtr.Zero && !IsHungAppWindow(fg))
+                    {
+                        if (uia != null)
+                        {
+                            NativeUiaCom.IUIAutomationElement warmEl = uia.ElementFromHandle(fg);
+                            if (warmEl != null)
+                            {
+                                string wn = warmEl.CurrentName;
+                                if (wn == null) wn = "";
+                                NativeUiaCom.SafeRelease(warmEl);
+                            }
+                        }
+                        else
+                        {
+                            AutomationElement warm = AutomationElement.FromHandle(fg);
+                            if (warm != null)
+                            {
+                                string warmName = warm.Current.Name;
+                                if (warmName == null) warmName = "";
+                            }
+                        }
+                    }
+                    ScanAllVisiblePasswordRects(IntPtr.Zero, null);
+                }
+                catch { }
+
+                while (true)
+                {
+                    MtaWorkItem item = null;
+                    lock (WorkerLock)
+                    {
+                        if (CurrentMtaThread != me) return;
+                        if (WorkQueue.Count > 0)
+                            item = WorkQueue.Dequeue();
+                    }
+                    if (item == null)
+                    {
+                        WorkSignal.WaitOne(250);
+                        continue;
+                    }
+                    try
+                    {
+                        item.Result = item.Action();
+                    }
+                    catch (Exception ex)
+                    {
+                        item.Error = ex;
+                    }
+                    finally
+                    {
+                        try { item.Done.Set(); } catch { }
+                        item.ReleaseDone();
+                    }
+                }
+            }
+            finally
+            {
+                Interlocked.Decrement(ref ActiveMtaThreadCount);
+            }
+        }
+
+        private static JsonObj RunOnMtaWorker(string id, Func<JsonObj> fn, int timeoutMs)
+        {
+            var item = new MtaWorkItem();
+            item.Action = fn;
+            lock (WorkerLock)
+            {
+                EnsureMtaWorkerLocked();
+                if (CurrentMtaThread == null)
+                {
+                    // All bounded worker slots are wedged in kernel RPC against a hung app
+                    item.ReleaseDone();
+                    item.ReleaseDone();
+                    return MakeError(id, "uia_timeout");
+                }
+                WorkQueue.Enqueue(item);
+            }
+            WorkSignal.Set();
+
+            try
+            {
+                bool finished = item.Done.WaitOne(timeoutMs);
+                if (!finished)
+                {
+                    lock (WorkerLock)
+                    {
+                        CurrentMtaThread = null;
+                        EnsureMtaWorkerLocked();
+                    }
+                    return MakeError(id, "uia_timeout");
+                }
+                if (item.Error != null)
+                {
+                    return MakeError(id, item.Error.GetType().Name + ": " + item.Error.Message);
+                }
+                return item.Result ?? MakeError(id, "empty_result");
+            }
+            finally
+            {
+                item.ReleaseDone();
+            }
+        }
+
+        private static int GetOpTimeoutMs(string op)
+        {
+            if (op == "state") return 550;
+            if (op == "ax_query") return 1150;
+            if (op == "find_window" || op == "selected_text" || op == "ping") return 600;
+            return 1900;
+        }
+
+        private static JsonObj MakeOk(string id)
+        {
+            return new JsonObj().Add("id", id ?? "").Add("ok", true);
+        }
+
+        private static JsonObj MakeError(string id, string error)
+        {
+            return new JsonObj().Add("id", id ?? "").Add("ok", false).Add("error", error ?? "error");
+        }
+
+        private static string GetString(Dictionary<string, object> d, string key, string fallback)
+        {
+            if (d == null) return fallback;
+            object v;
+            if (!d.TryGetValue(key, out v) || v == null) return fallback;
+            string s = v as string;
+            if (s != null) return s;
+            return Convert.ToString(v, CultureInfo.InvariantCulture) ?? fallback;
+        }
+
+        private static bool HasNumber(Dictionary<string, object> d, string key)
+        {
+            if (d == null) return false;
+            object v;
+            if (!d.TryGetValue(key, out v) || v == null) return false;
+            if (v is int || v is long || v is double || v is float) return true;
+            double parsed;
+            return double.TryParse(Convert.ToString(v, CultureInfo.InvariantCulture), NumberStyles.Float, CultureInfo.InvariantCulture, out parsed);
+        }
+
+        private static double GetDouble(Dictionary<string, object> d, string key, double fallback)
+        {
+            if (d == null) return fallback;
+            object v;
+            if (!d.TryGetValue(key, out v) || v == null) return fallback;
+            if (v is double) return (double)v;
+            if (v is long) return (double)(long)v;
+            if (v is int) return (double)(int)v;
+            if (v is float) return (double)(float)v;
+            double parsed;
+            if (double.TryParse(Convert.ToString(v, CultureInfo.InvariantCulture), NumberStyles.Float, CultureInfo.InvariantCulture, out parsed))
+                return parsed;
+            return fallback;
+        }
+
+        private static int GetInt(Dictionary<string, object> d, string key, int fallback)
+        {
+            return (int)Math.Round(GetDouble(d, key, fallback));
+        }
+
+        private static long GetLong(Dictionary<string, object> d, string key, long fallback)
+        {
+            if (d == null) return fallback;
+            object v;
+            if (!d.TryGetValue(key, out v) || v == null) return fallback;
+            if (v is long) return (long)v;
+            if (v is int) return (long)(int)v;
+            if (v is double) return (long)Math.Round((double)v);
+            if (v is float) return (long)Math.Round((float)v);
+            long parsed;
+            if (long.TryParse(Convert.ToString(v, CultureInfo.InvariantCulture), NumberStyles.Integer, CultureInfo.InvariantCulture, out parsed))
+                return parsed;
+            return fallback;
+        }
+
+        private static bool GetBool(Dictionary<string, object> d, string key, bool fallback)
+        {
+            if (d == null) return fallback;
+            object v;
+            if (!d.TryGetValue(key, out v) || v == null) return fallback;
+            if (v is bool) return (bool)v;
+            string s = Convert.ToString(v, CultureInfo.InvariantCulture);
+            if (string.Equals(s, "true", StringComparison.OrdinalIgnoreCase)) return true;
+            if (string.Equals(s, "false", StringComparison.OrdinalIgnoreCase)) return false;
+            return fallback;
+        }
+
+        private static void PurgePidCachesIfDueLocked()
+        {
+            if (DateTime.UtcNow >= NextPidCachePurgeUtc)
+            {
+                PidExePathCache.Clear();
+                PidHighIlCache.Clear();
+                NextPidCachePurgeUtc = DateTime.UtcNow.AddSeconds(15);
+            }
+        }
+
+        private static string GetProcessExePath(uint pid)
+        {
+            if (pid == 0) return "";
+            lock (PidCacheLock)
+            {
+                PurgePidCachesIfDueLocked();
+                string cached;
+                if (PidExePathCache.TryGetValue(pid, out cached))
+                    return cached;
+            }
+
+            string path = "";
+            IntPtr hProc = IntPtr.Zero;
+            try
+            {
+                hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+                if (hProc != IntPtr.Zero)
+                {
+                    var sb = new StringBuilder(1024);
+                    uint size = (uint)sb.Capacity;
+                    if (QueryFullProcessImageNameW(hProc, 0, sb, ref size) && size > 0)
+                    {
+                        path = sb.ToString(0, (int)size);
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                if (hProc != IntPtr.Zero) CloseHandle(hProc);
+            }
+
+            if (string.IsNullOrEmpty(path))
+            {
+                try
+                {
+                    using (Process p = Process.GetProcessById((int)pid))
+                    {
+                        path = p.ProcessName ?? "";
+                    }
+                }
+                catch { }
+            }
+
+            lock (PidCacheLock)
+            {
+                PidExePathCache[pid] = path;
+            }
+            return path;
+        }
+
+        private static bool IsInputDesktopInaccessible()
+        {
+            IntPtr hDesk = IntPtr.Zero;
+            try
+            {
+                hDesk = OpenInputDesktop(0, false, DESKTOP_READOBJECTS);
+                if (hDesk == IntPtr.Zero)
+                {
+                    return true; // UAC Secure Desktop or Winlogon Lock Screen
+                }
+                return false;
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                if (hDesk != IntPtr.Zero)
+                {
+                    try { CloseDesktop(hDesk); } catch { }
+                }
+            }
+        }
+
+        private static bool IsProcessHighIntegrity(uint pid)
+        {
+            if (pid == 0 || pid == SelfPid) return false;
+            lock (PidCacheLock)
+            {
+                PurgePidCachesIfDueLocked();
+                bool cachedIl;
+                if (PidHighIlCache.TryGetValue(pid, out cachedIl))
+                    return cachedIl;
+            }
+
+            bool highIl = false;
+            IntPtr hProc = IntPtr.Zero;
+            IntPtr hToken = IntPtr.Zero;
+            IntPtr pLabel = IntPtr.Zero;
+            IntPtr pUiAccess = IntPtr.Zero;
+            try
+            {
+                hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+                if (hProc == IntPtr.Zero)
+                {
+                    int err = Marshal.GetLastWin32Error();
+                    if (err == ERROR_ACCESS_DENIED)
+                        highIl = true;
+                }
+                else
+                {
+                    if (!OpenProcessToken(hProc, TOKEN_QUERY, out hToken) || hToken == IntPtr.Zero)
+                    {
+                        int err = Marshal.GetLastWin32Error();
+                        if (err == ERROR_ACCESS_DENIED)
+                            highIl = true;
+                    }
+                    else
+                    {
+                        uint retLen = 0;
+                        GetTokenInformation(hToken, TokenIntegrityLevel, IntPtr.Zero, 0, out retLen);
+                        if (retLen > 0 && retLen <= 4096)
+                        {
+                            pLabel = Marshal.AllocHGlobal((int)retLen);
+                            if (GetTokenInformation(hToken, TokenIntegrityLevel, pLabel, retLen, out retLen))
+                            {
+                                SID_AND_ATTRIBUTES saa = (SID_AND_ATTRIBUTES)Marshal.PtrToStructure(pLabel, typeof(SID_AND_ATTRIBUTES));
+                                if (saa.Sid != IntPtr.Zero)
+                                {
+                                    IntPtr pCount = GetSidSubAuthorityCount(saa.Sid);
+                                    if (pCount != IntPtr.Zero)
+                                    {
+                                        int subCount = Marshal.ReadByte(pCount);
+                                        if (subCount > 0)
+                                        {
+                                            IntPtr pRid = GetSidSubAuthority(saa.Sid, (uint)(subCount - 1));
+                                            if (pRid != IntPtr.Zero)
+                                            {
+                                                uint rid = (uint)Marshal.ReadInt32(pRid);
+                                                if (rid >= SECURITY_MANDATORY_HIGH_RID)
+                                                    highIl = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if (!highIl)
+                        {
+                            pUiAccess = Marshal.AllocHGlobal(4);
+                            uint uaLen = 0;
+                            if (GetTokenInformation(hToken, TokenUIAccess, pUiAccess, 4, out uaLen) && uaLen >= 4)
+                            {
+                                int uiAccessVal = Marshal.ReadInt32(pUiAccess);
+                                if (uiAccessVal != 0)
+                                    highIl = true;
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                if (pUiAccess != IntPtr.Zero) Marshal.FreeHGlobal(pUiAccess);
+                if (pLabel != IntPtr.Zero) Marshal.FreeHGlobal(pLabel);
+                if (hToken != IntPtr.Zero) CloseHandle(hToken);
+                if (hProc != IntPtr.Zero) CloseHandle(hProc);
+            }
+
+            lock (PidCacheLock)
+            {
+                PidHighIlCache[pid] = highIl;
+            }
+            return highIl;
+        }
+
+        private static bool DetectForegroundHighIntegrity(IntPtr resolvedFg, uint resolvedPid)
+        {
+            if (IsInputDesktopInaccessible()) return true;
+            IntPtr rawFg = GetForegroundWindow();
+            if (rawFg != IntPtr.Zero)
+            {
+                uint rawPid;
+                GetWindowThreadProcessId(rawFg, out rawPid);
+                if (rawPid != 0 && !IsSpacedivePid(rawPid) && IsProcessHighIntegrity(rawPid))
+                    return true;
+            }
+            if (resolvedPid != 0 && !IsSpacedivePid(resolvedPid) && IsProcessHighIntegrity(resolvedPid))
+                return true;
+            return false;
+        }
+
+        private static string GetProcessBaseName(uint pid)
+        {
+            string exe = GetProcessExePath(pid);
+            if (string.IsNullOrEmpty(exe)) return "";
+            try
+            {
+                return Path.GetFileNameWithoutExtension(exe) ?? "";
+            }
+            catch
+            {
+                return exe;
+            }
+        }
+
+        private static bool IsSpacedivePid(uint pid)
+        {
+            if (pid == 0) return false;
+            if (pid == SelfPid) return true;
+            string exe = GetProcessExePath(pid);
+            if (string.IsNullOrEmpty(exe)) return false;
+            if (exe.StartsWith(SpacediveRootDir, StringComparison.OrdinalIgnoreCase))
+                return true;
+            string baseName = "";
+            try { baseName = Path.GetFileNameWithoutExtension(exe) ?? ""; } catch { }
+            if (string.Equals(baseName, "Spacedive", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(baseName, "SpacediveUia", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(baseName, "SpacediveVoiceSync", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+            return false;
+        }
+
+        private static string GetWindowTitle(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return "";
+            try
+            {
+                var sbFast = new StringBuilder(512);
+                int fastGot = InternalGetWindowText(hwnd, sbFast, sbFast.Capacity);
+                if (fastGot > 0)
+                    return sbFast.ToString(0, fastGot).Trim();
+
+                if (IsHungAppWindow(hwnd))
+                    return "";
+
+                int len = GetWindowTextLengthW(hwnd);
+                if (len <= 0) return "";
+                var sb = new StringBuilder(len + 2);
+                int got = GetWindowTextW(hwnd, sb, sb.Capacity);
+                return got > 0 ? sb.ToString(0, got).Trim() : "";
+            }
+            catch
+            {
+                return "";
+            }
+        }
+
+        private static string GetWindowClass(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return "";
+            try
+            {
+                var sb = new StringBuilder(256);
+                int got = GetClassNameW(hwnd, sb, sb.Capacity);
+                return got > 0 ? sb.ToString(0, got) : "";
+            }
+            catch
+            {
+                return "";
+            }
+        }
+
+        private static bool IsWindowCloaked(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return false;
+            try
+            {
+                int cloaked = 0;
+                if (DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, out cloaked, sizeof(int)) == 0)
+                    return cloaked != 0;
+            }
+            catch { }
+            return false;
+        }
+
+        private static bool IsSpacediveWindow(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return false;
+            uint pid;
+            GetWindowThreadProcessId(hwnd, out pid);
+            return IsSpacedivePid(pid);
+        }
+
+        private static bool IsIgnoredShellWindow(IntPtr hwnd, string title, string cls)
+        {
+            if (cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd")
+                return true;
+            if (string.Equals(title, "Program Manager", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(title, "Windows Input Experience", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(title, "Microsoft Text Input Application", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(title, "Default IME", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(title, "MSCTFIME UI", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+            return false;
+        }
+
+        private static IntPtr GetRealForegroundWindow()
+        {
+            IntPtr fg = GetForegroundWindow();
+            if (fg != IntPtr.Zero && IsWindow(fg) && !IsSpacediveWindow(fg))
+            {
+                string fgTitle = GetWindowTitle(fg);
+                string fgCls = GetWindowClass(fg);
+                if (!IsIgnoredShellWindow(fg, fgTitle, fgCls))
+                    return fg;
+            }
+
+            IntPtr fallback = IntPtr.Zero;
+            EnumWindows(delegate(IntPtr hWnd, IntPtr lParam)
+            {
+                if (!IsWindowVisible(hWnd) || IsIconic(hWnd) || IsWindowCloaked(hWnd))
+                    return true;
+                if (IsSpacediveWindow(hWnd))
+                    return true;
+                string title = GetWindowTitle(hWnd);
+                if (string.IsNullOrEmpty(title))
+                    return true;
+                string cls = GetWindowClass(hWnd);
+                if (IsIgnoredShellWindow(hWnd, title, cls))
+                    return true;
+                RECT r;
+                if (!GetWindowRect(hWnd, out r) || (r.Right - r.Left) < 40 || (r.Bottom - r.Top) < 40)
+                    return true;
+                fallback = hWnd;
+                return false; // stop at top-most Z-order match
+            }, IntPtr.Zero);
+
+            return fallback != IntPtr.Zero ? fallback : fg;
+        }
+
+        private static string ResolveWindowProcessBaseName(IntPtr hwnd, ref uint pid)
+        {
+            if (hwnd == IntPtr.Zero) return "";
+            if (pid == 0) GetWindowThreadProcessId(hwnd, out pid);
+            string proc = GetProcessBaseName(pid);
+            if (!string.Equals(proc, "ApplicationFrameHost", StringComparison.OrdinalIgnoreCase))
+                return proc;
+
+            // Resolve hosted UWP / Store app process inside ApplicationFrameHost
+            uint hostedPid = 0;
+            string hostedName = "";
+            uint hostPid = pid;
+            EnumChildWindows(hwnd, delegate(IntPtr child, IntPtr lParam)
+            {
+                uint cpid;
+                GetWindowThreadProcessId(child, out cpid);
+                if (cpid != 0 && cpid != hostPid && !IsSpacedivePid(cpid))
+                {
+                    string cname = GetProcessBaseName(cpid);
+                    if (!string.IsNullOrEmpty(cname) &&
+                        !string.Equals(cname, "ApplicationFrameHost", StringComparison.OrdinalIgnoreCase))
+                    {
+                        hostedPid = cpid;
+                        hostedName = cname;
+                        return false;
+                    }
+                }
+                return true;
+            }, IntPtr.Zero);
+
+            if (hostedPid != 0 && !string.IsNullOrEmpty(hostedName))
+            {
+                pid = hostedPid;
+                return hostedName;
+            }
+            return proc;
+        }
+
+        private static readonly AutomationProperty OptionalIsDialogProperty = LookupOptionalProperty(30174);
+
+        private static AutomationProperty LookupOptionalProperty(int propId)
+        {
+            try
+            {
+                return AutomationProperty.LookupById(propId);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static bool IsDialogClassName(string className)
+        {
+            if (string.IsNullOrEmpty(className)) return false;
+            return string.Equals(className, "#32770", StringComparison.Ordinal) ||
+                   className.IndexOf("ContentDialog", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   className.IndexOf("ModalDialog", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        private static bool IsDialogElement(AutomationElement el, ControlType ct, string className)
+        {
+            if (IsDialogClassName(className))
+                return true;
+            if (el == null) return false;
+            if (OptionalIsDialogProperty != null)
+            {
+                try
+                {
+                    object val = el.GetCurrentPropertyValue(OptionalIsDialogProperty, true);
+                    if (val is bool && (bool)val) return true;
+                }
+                catch { }
+            }
+            if (ct == ControlType.Window)
+            {
+                try
+                {
+                    object wpObj;
+                    if (el.TryGetCurrentPattern(WindowPattern.Pattern, out wpObj) && wpObj != null)
+                    {
+                        if (((WindowPattern)wpObj).Current.IsModal)
+                            return true;
+                    }
+                }
+                catch { }
+            }
+            return false;
+        }
+
+        private static string DetectContainerLayerByTypeId(int ctId, string className)
+        {
+            if (ctId == NativeUiaCom.UIA_MenuControlTypeId ||
+                ctId == NativeUiaCom.UIA_MenuBarControlTypeId ||
+                string.Equals(className, "#32768", StringComparison.Ordinal))
+            {
+                return "menu";
+            }
+            if (ctId == NativeUiaCom.UIA_ToolTipControlTypeId ||
+                (!string.IsNullOrEmpty(className) &&
+                 (className.IndexOf("Popup", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                  className.IndexOf("Flyout", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                  className.IndexOf("DropDown", StringComparison.OrdinalIgnoreCase) >= 0)))
+            {
+                return "popover";
+            }
+            if (IsDialogClassName(className))
+            {
+                return "dialog";
+            }
+            return "";
+        }
+
+        private static string DetectContainerLayer(AutomationElement el, ControlType ct, string className)
+        {
+            if (ct == ControlType.Menu || ct == ControlType.MenuBar || string.Equals(className, "#32768", StringComparison.Ordinal))
+                return "menu";
+            if (ct == ControlType.ToolTip ||
+                (!string.IsNullOrEmpty(className) &&
+                 (className.IndexOf("Popup", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                  className.IndexOf("Flyout", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                  className.IndexOf("DropDown", StringComparison.OrdinalIgnoreCase) >= 0)))
+                return "popover";
+            if (IsDialogElement(el, ct, className))
+                return "dialog";
+            return "";
+        }
+
+        private static string ReadDialogContextForElement(AutomationElement el, string fallbackWinTitle)
+        {
+            if (el == null) return fallbackWinTitle ?? "";
+            try
+            {
+                TreeWalker walker = TreeWalker.ControlViewWalker;
+                AutomationElement cur = el;
+                for (int hop = 0; hop < 6 && cur != null; hop++)
+                {
+                    if (Automation.Compare(cur, AutomationElement.RootElement)) break;
+                    ControlType ct = null;
+                    string cls = "";
+                    try { ct = cur.Current.ControlType; } catch { }
+                    try { cls = cur.Current.ClassName ?? ""; } catch { }
+                    if (IsDialogElement(cur, ct, cls))
+                    {
+                        string dlgTitle = "";
+                        try { dlgTitle = (cur.Current.Name ?? "").Trim(); } catch { }
+                        var sb = new StringBuilder();
+                        if (!string.IsNullOrEmpty(dlgTitle)) sb.Append(dlgTitle);
+                        try
+                        {
+                            AutomationElementCollection texts = cur.FindAll(
+                                TreeScope.Children,
+                                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text));
+                            if (texts != null)
+                            {
+                                for (int i = 0; i < texts.Count && i < 3; i++)
+                                {
+                                    string t = (texts[i].Current.Name ?? "").Trim();
+                                    if (!string.IsNullOrEmpty(t) && !string.Equals(t, dlgTitle, StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        if (sb.Length > 0) sb.Append(" — ");
+                                        sb.Append(t);
+                                    }
+                                }
+                            }
+                        }
+                        catch { }
+                        string combined = sb.ToString().Trim();
+                        if (!string.IsNullOrEmpty(combined))
+                            return combined.Length > 200 ? combined.Substring(0, 200) : combined;
+                    }
+                    cur = walker.GetParent(cur);
+                }
+            }
+            catch { }
+            return fallbackWinTitle ?? "";
+        }
+
+        private static string MapControlRoleId(int ctId, bool isSelectionPattern)
+        {
+            switch (ctId)
+            {
+                case NativeUiaCom.UIA_EditControlTypeId: return "field";
+                case NativeUiaCom.UIA_DocumentControlTypeId: return "document";
+                case NativeUiaCom.UIA_ComboBoxControlTypeId: return "combobox";
+                case NativeUiaCom.UIA_ButtonControlTypeId:
+                case NativeUiaCom.UIA_SplitButtonControlTypeId: return "button";
+                case NativeUiaCom.UIA_CheckBoxControlTypeId: return "checkbox";
+                case NativeUiaCom.UIA_RadioButtonControlTypeId: return "radiobutton";
+                case NativeUiaCom.UIA_HyperlinkControlTypeId: return "link";
+                case NativeUiaCom.UIA_MenuItemControlTypeId: return "menuitem";
+                case NativeUiaCom.UIA_TabItemControlTypeId: return "tab";
+                case NativeUiaCom.UIA_ListItemControlTypeId:
+                case NativeUiaCom.UIA_TreeItemControlTypeId: return "listitem";
+                case NativeUiaCom.UIA_DataItemControlTypeId: return "cell";
+                case NativeUiaCom.UIA_SliderControlTypeId:
+                case NativeUiaCom.UIA_SpinnerControlTypeId: return "slider";
+                case NativeUiaCom.UIA_TextControlTypeId: return "text";
+                case NativeUiaCom.UIA_WindowControlTypeId: return "window";
+                case NativeUiaCom.UIA_GroupControlTypeId:
+                case NativeUiaCom.UIA_CustomControlTypeId:
+                    return isSelectionPattern ? "listitem" : "button";
+                default:
+                    return "element";
+            }
+        }
+
+        private static string MapControlRole(ControlType ct)
+        {
+            if (ct == null) return "element";
+            if (ct == ControlType.Edit) return "field";
+            if (ct == ControlType.Document) return "document";
+            if (ct == ControlType.ComboBox) return "combobox";
+            if (ct == ControlType.Button || ct == ControlType.SplitButton) return "button";
+            if (ct == ControlType.CheckBox) return "checkbox";
+            if (ct == ControlType.RadioButton) return "radiobutton";
+            if (ct == ControlType.Hyperlink) return "link";
+            if (ct == ControlType.MenuItem) return "menuitem";
+            if (ct == ControlType.TabItem) return "tab";
+            if (ct == ControlType.ListItem || ct == ControlType.TreeItem) return "listitem";
+            if (ct == ControlType.DataItem) return "cell";
+            if (ct == ControlType.Slider || ct == ControlType.Spinner) return "slider";
+            if (ct == ControlType.Text) return "text";
+            if (ct == ControlType.Window) return "window";
+            if (ct == ControlType.Group || ct == ControlType.Custom) return "button";
+
+            string prog = ct.ProgrammaticName ?? "";
+            int dot = prog.LastIndexOf('.');
+            if (dot >= 0 && dot + 1 < prog.Length)
+                prog = prog.Substring(dot + 1);
+            return string.IsNullOrEmpty(prog) ? "element" : prog.ToLowerInvariant();
+        }
+
+        private static bool IsCoreActionableControlId(int ctId)
+        {
+            return ctId == NativeUiaCom.UIA_ButtonControlTypeId ||
+                   ctId == NativeUiaCom.UIA_SplitButtonControlTypeId ||
+                   ctId == NativeUiaCom.UIA_EditControlTypeId ||
+                   ctId == NativeUiaCom.UIA_DocumentControlTypeId ||
+                   ctId == NativeUiaCom.UIA_ComboBoxControlTypeId ||
+                   ctId == NativeUiaCom.UIA_CheckBoxControlTypeId ||
+                   ctId == NativeUiaCom.UIA_RadioButtonControlTypeId ||
+                   ctId == NativeUiaCom.UIA_HyperlinkControlTypeId ||
+                   ctId == NativeUiaCom.UIA_MenuItemControlTypeId ||
+                   ctId == NativeUiaCom.UIA_TabItemControlTypeId ||
+                   ctId == NativeUiaCom.UIA_ListItemControlTypeId ||
+                   ctId == NativeUiaCom.UIA_DataItemControlTypeId ||
+                   ctId == NativeUiaCom.UIA_TreeItemControlTypeId ||
+                   ctId == NativeUiaCom.UIA_SliderControlTypeId ||
+                   ctId == NativeUiaCom.UIA_SpinnerControlTypeId;
+        }
+
+        private static bool IsInteractiveGroupOrCustomId(
+            int ctId,
+            bool hasInvoke,
+            bool hasSelect,
+            bool hasToggle,
+            bool isFocusable,
+            string name,
+            string helpTxt,
+            string autoId,
+            int ew,
+            int eh)
+        {
+            if (ctId != NativeUiaCom.UIA_GroupControlTypeId && ctId != NativeUiaCom.UIA_CustomControlTypeId)
+                return false;
+            if (ew > 1400 || eh > 260)
+                return false;
+            bool hasLabel = !string.IsNullOrEmpty(name) || !string.IsNullOrEmpty(helpTxt) || !string.IsNullOrEmpty(autoId);
+            if (!hasLabel)
+                return false;
+            return hasInvoke || hasSelect || hasToggle || isFocusable;
+        }
+
+        private static bool IsActionableControl(ControlType ct)
+        {
+            if (ct == null) return false;
+            return ct == ControlType.Button ||
+                   ct == ControlType.SplitButton ||
+                   ct == ControlType.Edit ||
+                   ct == ControlType.Document ||
+                   ct == ControlType.ComboBox ||
+                   ct == ControlType.CheckBox ||
+                   ct == ControlType.RadioButton ||
+                   ct == ControlType.Hyperlink ||
+                   ct == ControlType.MenuItem ||
+                   ct == ControlType.TabItem ||
+                   ct == ControlType.ListItem ||
+                   ct == ControlType.DataItem ||
+                   ct == ControlType.TreeItem ||
+                   ct == ControlType.Slider ||
+                   ct == ControlType.Spinner;
+        }
+
+        private static bool IsInteractiveManagedGroupOrCustom(AutomationElement el, ControlType ct, string name, string helpTxt, string autoId, int ew, int eh)
+        {
+            if (el == null || (ct != ControlType.Group && ct != ControlType.Custom)) return false;
+            if (ew > 1400 || eh > 260) return false;
+            if (string.IsNullOrEmpty(name) && string.IsNullOrEmpty(helpTxt) && string.IsNullOrEmpty(autoId))
+                return false;
+            try
+            {
+                bool hasInvoke = false;
+                object v = el.GetCachedPropertyValue(AutomationElement.IsInvokePatternAvailableProperty, true);
+                if (v is bool && (bool)v) hasInvoke = true;
+                if (hasInvoke) return true;
+                object vs = el.GetCachedPropertyValue(AutomationElement.IsSelectionItemPatternAvailableProperty, true);
+                if (vs is bool && (bool)vs) return true;
+                object vt = el.GetCachedPropertyValue(AutomationElement.IsTogglePatternAvailableProperty, true);
+                if (vt is bool && (bool)vt) return true;
+                object vf = el.GetCachedPropertyValue(AutomationElement.IsKeyboardFocusableProperty, true);
+                if (vf is bool && (bool)vf) return true;
+            }
+            catch { }
+            return false;
+        }
+
+        private static bool TryUnpackTagRect(NativeUiaCom.tagRECT r, out int x, out int y, out int w, out int h)
+        {
+            x = r.left;
+            y = r.top;
+            w = r.right - r.left;
+            h = r.bottom - r.top;
+            return w >= 0 && h >= 0;
+        }
+
+        private static bool TryUnpackRect(System.Windows.Rect r, out int x, out int y, out int w, out int h)
+        {
+            x = 0; y = 0; w = 0; h = 0;
+            if (r.IsEmpty) return false;
+            if (double.IsNaN(r.X) || double.IsInfinity(r.X) ||
+                double.IsNaN(r.Y) || double.IsInfinity(r.Y) ||
+                double.IsNaN(r.Width) || double.IsInfinity(r.Width) ||
+                double.IsNaN(r.Height) || double.IsInfinity(r.Height))
+            {
+                return false;
+            }
+            x = (int)Math.Round(r.X);
+            y = (int)Math.Round(r.Y);
+            w = (int)Math.Round(r.Width);
+            h = (int)Math.Round(r.Height);
+            return w >= 0 && h >= 0;
+        }
+
+        private static bool RectEquals(RECT a, RECT b)
+        {
+            return a.Left == b.Left && a.Top == b.Top && a.Right == b.Right && a.Bottom == b.Bottom;
+        }
+
+        private static void AddUniquePwdRect(List<int[]> rects, int x, int y, int w, int h)
+        {
+            if (w <= 1 || h <= 1) return;
+            for (int i = 0; i < rects.Count; i++)
+            {
+                int[] ex = rects[i];
+                if (Math.Abs(ex[0] - x) <= 2 &&
+                    Math.Abs(ex[1] - y) <= 2 &&
+                    Math.Abs(ex[2] - w) <= 2 &&
+                    Math.Abs(ex[3] - h) <= 2)
+                {
+                    return;
+                }
+            }
+            rects.Add(new int[] { x, y, w, h });
+        }
+
+        // ------------------------------------------------------------------
+        // All-Window Unbounded IsPassword Scanner (Zero Single-Field Unmasking)
+        // ------------------------------------------------------------------
+        private static List<object> ScanAllVisiblePasswordRects(IntPtr preScannedHwnd, List<int[]> preScannedRects)
+        {
+            long nowMs = NowMs();
+            var visibleWindows = new List<KeyValuePair<IntPtr, RECT>>(16);
+
+            EnumWindows(delegate(IntPtr hWnd, IntPtr lParam)
+            {
+                if (!IsWindowVisible(hWnd) || IsIconic(hWnd) || IsWindowCloaked(hWnd))
+                    return true;
+                if (IsSpacediveWindow(hWnd))
+                    return true;
+                string cls = GetWindowClass(hWnd);
+                string title = GetWindowTitle(hWnd);
+                if (IsIgnoredShellWindow(hWnd, title, cls))
+                    return true;
+                RECT r;
+                if (!GetWindowRect(hWnd, out r) || (r.Right - r.Left) < 20 || (r.Bottom - r.Top) < 16)
+                    return true;
+                visibleWindows.Add(new KeyValuePair<IntPtr, RECT>(hWnd, r));
+                return true;
+            }, IntPtr.Zero);
+
+            if (WindowPwdCache.Count > 64)
+            {
+                WindowPwdCache.Clear();
+            }
+
+            if (preScannedHwnd != IntPtr.Zero && preScannedRects != null)
+            {
+                RECT preRect;
+                if (GetWindowRect(preScannedHwnd, out preRect))
+                {
+                    var preEntry = new WindowPwdCacheEntry();
+                    preEntry.WindowGen = GetWindowUiGen(preScannedHwnd);
+                    preEntry.WinRect = preRect;
+                    preEntry.ScannedAtMs = nowMs;
+                    preEntry.Rects = preScannedRects;
+                    WindowPwdCache[preScannedHwnd] = preEntry;
+                }
+            }
+
+            NativeUiaCom.IUIAutomation uia = GetNativeUia();
+            var unionRects = new List<int[]>(4);
+
+            for (int wIdx = 0; wIdx < visibleWindows.Count; wIdx++)
+            {
+                IntPtr hWnd = visibleWindows[wIdx].Key;
+                RECT wRect = visibleWindows[wIdx].Value;
+                long wGen = GetWindowUiGen(hWnd);
+
+                WindowPwdCacheEntry cached;
+                if (WindowPwdCache.TryGetValue(hWnd, out cached) && cached != null)
+                {
+                    if ((hWnd == preScannedHwnd && preScannedRects != null) ||
+                        (cached.WindowGen == wGen && RectEquals(cached.WinRect, wRect) && (nowMs - cached.ScannedAtMs) < 2500))
+                    {
+                        for (int r = 0; r < cached.Rects.Count; r++)
+                        {
+                            int[] cr = cached.Rects[r];
+                            AddUniquePwdRect(unionRects, cr[0], cr[1], cr[2], cr[3]);
+                        }
+                        continue;
+                    }
+
+                    if (IsHungAppWindow(hWnd))
+                    {
+                        // Fail-safe privacy: keep previous password boxes if window temporarily stops responding
+                        for (int r = 0; r < cached.Rects.Count; r++)
+                        {
+                            int[] cr = cached.Rects[r];
+                            AddUniquePwdRect(unionRects, cr[0], cr[1], cr[2], cr[3]);
+                        }
+                        continue;
+                    }
+                }
+                else if (IsHungAppWindow(hWnd))
+                {
+                    continue;
+                }
+
+                var winRects = new List<int[]>(2);
+                bool scannedOk = false;
+
+                if (uia != null && TlsPwdCacheReq != null && TlsPwdTrueCond != null)
+                {
+                    NativeUiaCom.IUIAutomationElement winEl = null;
+                    NativeUiaCom.IUIAutomationElementArray pwds = null;
+                    try
+                    {
+                        winEl = uia.ElementFromHandle(hWnd);
+                        if (winEl != null)
+                        {
+                            pwds = winEl.FindAllBuildCache(NativeUiaCom.TreeScope_Descendants, TlsPwdTrueCond, TlsPwdCacheReq);
+                            scannedOk = true;
+                            if (pwds != null)
+                            {
+                                int cnt = pwds.Length;
+                                for (int i = 0; i < cnt; i++)
+                                {
+                                    NativeUiaCom.IUIAutomationElement pel = null;
+                                    try
+                                    {
+                                        pel = pwds.GetElement(i);
+                                        if (pel != null && pel.CachedIsOffscreen == 0)
+                                        {
+                                            int px, py, pw, ph;
+                                            if (TryUnpackTagRect(pel.CachedBoundingRectangle, out px, out py, out pw, out ph) && pw > 1 && ph > 1)
+                                            {
+                                                AddUniquePwdRect(winRects, px, py, pw, ph);
+                                            }
+                                        }
+                                    }
+                                    catch { }
+                                    finally
+                                    {
+                                        NativeUiaCom.SafeRelease(pel);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    catch { }
+                    finally
+                    {
+                        NativeUiaCom.SafeRelease(pwds);
+                        NativeUiaCom.SafeRelease(winEl);
+                    }
+                }
+
+                if (!scannedOk)
+                {
+                    try
+                    {
+                        var cr = new CacheRequest();
+                        cr.Add(AutomationElement.BoundingRectangleProperty);
+                        cr.Add(AutomationElement.IsOffscreenProperty);
+                        cr.TreeFilter = Automation.ControlViewCondition;
+                        cr.TreeScope = TreeScope.Element;
+                        using (cr.Activate())
+                        {
+                            AutomationElement mWin = AutomationElement.FromHandle(hWnd);
+                            if (mWin != null)
+                            {
+                                AutomationElementCollection mPwds = mWin.FindAll(
+                                    TreeScope.Descendants,
+                                    new PropertyCondition(AutomationElement.IsPasswordProperty, true));
+                                if (mPwds != null)
+                                {
+                                    for (int i = 0; i < mPwds.Count; i++)
+                                    {
+                                        AutomationElement pel = mPwds[i];
+                                        if (pel != null && !pel.Cached.IsOffscreen)
+                                        {
+                                            int px, py, pw, ph;
+                                            if (TryUnpackRect(pel.Cached.BoundingRectangle, out px, out py, out pw, out ph) && pw > 1 && ph > 1)
+                                            {
+                                                AddUniquePwdRect(winRects, px, py, pw, ph);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    catch { }
+                }
+
+                var entry = new WindowPwdCacheEntry();
+                entry.WindowGen = wGen;
+                entry.WinRect = wRect;
+                entry.ScannedAtMs = nowMs;
+                entry.Rects = winRects;
+                WindowPwdCache[hWnd] = entry;
+
+                for (int r = 0; r < winRects.Count; r++)
+                {
+                    int[] wr = winRects[r];
+                    AddUniquePwdRect(unionRects, wr[0], wr[1], wr[2], wr[3]);
+                }
+            }
+
+            var outList = new List<object>(unionRects.Count);
+            for (int i = 0; i < unionRects.Count; i++)
+            {
+                int[] ur = unionRects[i];
+                outList.Add(new List<object>(4) { ur[0], ur[1], ur[2], ur[3] });
+            }
+            return outList;
+        }
+
+        // ------------------------------------------------------------------
+        // 1. op="state" (<1ms SetWinEventHook cached + UIPI high_il + all-window secure_rects)
+        // ------------------------------------------------------------------
+        private static JsonObj BuildStateReplyFromSnapshot(string id, string afterCmd, StateCacheSnapshot snap, long curGen)
+        {
+            JsonObj res = MakeOk(id)
+                .Add("frontmost_app", snap.FrontmostApp ?? "")
+                .Add("frontmost_pid", snap.FrontmostPid)
+                .Add("fg_hwnd", (long)snap.FgHwnd)
+                .Add("high_il", snap.HighIl)
+                .Add("ui_gen", curGen)
+                .Add("secure_rects", snap.SecureRects ?? new List<object>(0));
+
+            if (snap.HasFocus)
+            {
+                res.Add("ax_focus", new JsonObj()
+                    .Add("role", snap.FocusRole ?? "element")
+                    .Add("title", snap.FocusTitle ?? "")
+                    .Add("context", snap.FocusContext ?? "")
+                    .Add("after_cmd", afterCmd ?? ""));
+            }
+
+            return res;
+        }
+
+        private static JsonObj HandleState(string id, Dictionary<string, object> req)
+        {
+            string afterCmd = GetString(req, "after_cmd", "");
+            long curGen = Interlocked.Read(ref UiGeneration);
+            long nowMs = NowMs();
+            IntPtr fg = GetRealForegroundWindow();
+
+            lock (StateCacheLock)
+            {
+                if (CachedState != null &&
+                    CachedState.UiGen == curGen &&
+                    CachedState.FgHwnd == fg &&
+                    (nowMs - CachedState.TimestampMs) < 2500)
+                {
+                    return BuildStateReplyFromSnapshot(id, afterCmd, CachedState, curGen);
+                }
+            }
+
+            uint pid = 0;
+            string winTitle = "";
+            string procName = "";
+
+            if (fg != IntPtr.Zero)
+            {
+                GetWindowThreadProcessId(fg, out pid);
+                if (IsSpacedivePid(pid))
+                {
+                    fg = IntPtr.Zero;
+                    pid = 0;
+                }
+                else
+                {
+                    winTitle = GetWindowTitle(fg);
+                    procName = ResolveWindowProcessBaseName(fg, ref pid);
+                }
+            }
+
+            bool isHighIl = DetectForegroundHighIntegrity(fg, pid);
+
+            string frontmostApp;
+            if (string.Equals(procName, "ApplicationFrameHost", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(winTitle))
+            {
+                frontmostApp = winTitle;
+            }
+            else if (!string.IsNullOrEmpty(winTitle) && !string.IsNullOrEmpty(procName))
+            {
+                if (winTitle.IndexOf(procName, StringComparison.OrdinalIgnoreCase) >= 0)
+                    frontmostApp = winTitle;
+                else
+                    frontmostApp = winTitle + " (" + procName + ")";
+            }
+            else if (!string.IsNullOrEmpty(winTitle))
+            {
+                frontmostApp = winTitle;
+            }
+            else
+            {
+                frontmostApp = procName;
+            }
+
+            bool hasFocus = false;
+            string focusRole = "";
+            string focusTitle = "";
+            string focusCtx = "";
+            int focusedPwdX = 0, focusedPwdY = 0, focusedPwdW = 0, focusedPwdH = 0;
+            bool hasFocusedPwdRect = false;
+
+            if (fg != IntPtr.Zero && !IsHungAppWindow(fg))
+            {
+                NativeUiaCom.IUIAutomation uia = GetNativeUia();
+                bool queriedNative = false;
+                if (uia != null && TlsFocusCacheReq != null)
+                {
+                    NativeUiaCom.IUIAutomationElement focused = null;
+                    try
+                    {
+                        focused = uia.GetFocusedElementBuildCache(TlsFocusCacheReq);
+                        queriedNative = true;
+                        if (focused != null)
+                        {
+                            uint fPid = (uint)focused.CachedProcessId;
+                            if (!IsSpacedivePid(fPid))
+                            {
+                                int ctId = focused.CachedControlType;
+                                bool isPwd = focused.CachedIsPassword != 0;
+                                if (isPwd)
+                                {
+                                    if (TryUnpackTagRect(focused.CachedBoundingRectangle, out focusedPwdX, out focusedPwdY, out focusedPwdW, out focusedPwdH) &&
+                                        focusedPwdW > 1 && focusedPwdH > 1)
+                                    {
+                                        hasFocusedPwdRect = true;
+                                    }
+                                }
+                                focusRole = MapControlRoleId(ctId, false);
+                                focusTitle = isPwd ? "Password" : (focused.CachedName ?? "");
+                                focusCtx = winTitle ?? "";
+                                hasFocus = true;
+                            }
+                        }
+                    }
+                    catch { }
+                    finally
+                    {
+                        NativeUiaCom.SafeRelease(focused);
+                    }
+                }
+
+                if (!queriedNative)
+                {
+                    try
+                    {
+                        AutomationElement focused = AutomationElement.FocusedElement;
+                        if (focused != null)
+                        {
+                            uint fPid = (uint)focused.Current.ProcessId;
+                            if (!IsSpacedivePid(fPid))
+                            {
+                                ControlType ct = focused.Current.ControlType;
+                                bool isPwd = false;
+                                try { isPwd = focused.Current.IsPassword; } catch { }
+                                if (isPwd)
+                                {
+                                    if (TryUnpackRect(focused.Current.BoundingRectangle, out focusedPwdX, out focusedPwdY, out focusedPwdW, out focusedPwdH) &&
+                                        focusedPwdW > 1 && focusedPwdH > 1)
+                                    {
+                                        hasFocusedPwdRect = true;
+                                    }
+                                }
+                                focusRole = MapControlRole(ct);
+                                focusTitle = isPwd ? "Password" : (focused.Current.Name ?? "");
+                                focusCtx = ReadDialogContextForElement(focused, winTitle ?? "");
+                                hasFocus = true;
+                            }
+                        }
+                    }
+                    catch { }
+                }
+            }
+
+            // Always return the complete multi-window IsPassword union (never a single-element overwrite!)
+            List<object> secureRects = ScanAllVisiblePasswordRects(IntPtr.Zero, null);
+            if (hasFocusedPwdRect)
+            {
+                bool alreadyPresent = false;
+                for (int i = 0; i < secureRects.Count; i++)
+                {
+                    var r = secureRects[i] as List<object>;
+                    if (r != null && r.Count >= 4)
+                    {
+                        int rx = (int)r[0], ry = (int)r[1], rw = (int)r[2], rh = (int)r[3];
+                        if (Math.Abs(rx - focusedPwdX) <= 2 && Math.Abs(ry - focusedPwdY) <= 2)
+                        {
+                            alreadyPresent = true;
+                            break;
+                        }
+                    }
+                }
+                if (!alreadyPresent)
+                {
+                    secureRects.Add(new List<object>(4) { focusedPwdX, focusedPwdY, focusedPwdW, focusedPwdH });
+                }
+            }
+
+            var snap = new StateCacheSnapshot();
+            snap.UiGen = curGen;
+            snap.FgHwnd = fg;
+            snap.TimestampMs = NowMs();
+            snap.FrontmostApp = frontmostApp ?? "";
+            snap.FrontmostPid = (int)pid;
+            snap.HighIl = isHighIl;
+            snap.HasFocus = hasFocus;
+            snap.FocusRole = focusRole;
+            snap.FocusTitle = focusTitle;
+            snap.FocusContext = focusCtx;
+            snap.SecureRects = secureRects;
+
+            lock (StateCacheLock)
+            {
+                CachedState = snap;
+            }
+
+            return BuildStateReplyFromSnapshot(id, afterCmd, snap, curGen);
+        }
+
+        // ------------------------------------------------------------------
+        // 2. op="element_at"
+        // ------------------------------------------------------------------
+        private static string ReadElementValueSafe(AutomationElement el)
+        {
+            if (el == null) return "";
+            try
+            {
+                if (el.Current.IsPassword) return "";
+            }
+            catch { }
+
+            try
+            {
+                object vpObj;
+                if (el.TryGetCurrentPattern(ValuePattern.Pattern, out vpObj) && vpObj != null)
+                {
+                    string v = ((ValuePattern)vpObj).Current.Value ?? "";
+                    return v.Length > 400 ? v.Substring(0, 400) : v;
+                }
+            }
+            catch { }
+
+            try
+            {
+                object rvObj;
+                if (el.TryGetCurrentPattern(RangeValuePattern.Pattern, out rvObj) && rvObj != null)
+                {
+                    return ((RangeValuePattern)rvObj).Current.Value.ToString(CultureInfo.InvariantCulture);
+                }
+            }
+            catch { }
+
+            return "";
+        }
+
+        private static string ReadNativeElementValueSafe(NativeUiaCom.IUIAutomationElement el)
+        {
+            if (el == null) return "";
+            try
+            {
+                if (el.CachedIsPassword != 0) return "";
+                object valObj = el.GetCurrentPropertyValue(NativeUiaCom.UIA_ValueValuePropertyId);
+                string s = valObj as string;
+                if (!string.IsNullOrEmpty(s))
+                    return s.Length > 160 ? s.Substring(0, 160) : s;
+            }
+            catch { }
+            return "";
+        }
+
+        private static List<object> QueryElementChainAt(double x, double y, int depth)
+        {
+            var chain = new List<object>();
+            if (depth < 0) depth = 0;
+            if (depth > 16) depth = 16;
+
+            try
+            {
+                AutomationElement root = AutomationElement.RootElement;
+                AutomationElement cur = AutomationElement.FromPoint(new System.Windows.Point(x, y));
+                if (cur != null && IsSpacedivePid((uint)cur.Current.ProcessId))
+                {
+                    IntPtr under = FindDeepestWindowAtPoint((int)Math.Round(x), (int)Math.Round(y));
+                    cur = under != IntPtr.Zero ? AutomationElement.FromHandle(under) : null;
+                }
+                TreeWalker walker = TreeWalker.ControlViewWalker;
+
+                int steps = 0;
+                while (cur != null && steps <= depth)
+                {
+                    if (steps > 0 && Automation.Compare(cur, root))
+                        break;
+
+                    string role = "element";
+                    string title = "";
+                    string desc = "";
+                    string val = "";
+                    bool isPwd = false;
+                    int rx = 0, ry = 0, rw = 0, rh = 0;
+
+                    try { isPwd = cur.Current.IsPassword; } catch { }
+                    try { role = MapControlRole(cur.Current.ControlType); } catch { }
+                    try { title = isPwd ? "Password" : (cur.Current.Name ?? ""); } catch { }
+                    try { desc = isPwd ? "" : (cur.Current.HelpText ?? ""); } catch { }
+                    val = isPwd ? "" : ReadElementValueSafe(cur);
+                    try { TryUnpackRect(cur.Current.BoundingRectangle, out rx, out ry, out rw, out rh); } catch { }
+
+                    var node = new JsonObj()
+                        .Add("role", role)
+                        .Add("title", title)
+                        .Add("description", desc)
+                        .Add("value", val)
+                        .Add("x", rx)
+                        .Add("y", ry)
+                        .Add("w", rw)
+                        .Add("h", rh);
+                    chain.Add(node);
+
+                    if (steps == depth || Automation.Compare(cur, root))
+                        break;
+
+                    AutomationElement parent = null;
+                    try { parent = walker.GetParent(cur); } catch { }
+                    cur = parent;
+                    steps++;
+                }
+            }
+            catch { }
+
+            if (chain.Count == 0)
+            {
+                IntPtr hwnd = FindDeepestWindowAtPoint((int)Math.Round(x), (int)Math.Round(y));
+                if (hwnd != IntPtr.Zero)
+                {
+                    RECT wr;
+                    int wx = 0, wy = 0, ww = 0, wh = 0;
+                    if (GetWindowRect(hwnd, out wr))
+                    {
+                        wx = wr.Left;
+                        wy = wr.Top;
+                        ww = Math.Max(0, wr.Right - wr.Left);
+                        wh = Math.Max(0, wr.Bottom - wr.Top);
+                    }
+                    chain.Add(new JsonObj()
+                        .Add("role", GetWindowClass(hwnd).ToLowerInvariant())
+                        .Add("title", GetWindowTitle(hwnd))
+                        .Add("description", "")
+                        .Add("value", "")
+                        .Add("x", wx)
+                        .Add("y", wy)
+                        .Add("w", ww)
+                        .Add("h", wh));
+                }
+            }
+
+            return chain;
+        }
+
+        private static JsonObj HandleElementAt(string id, Dictionary<string, object> req)
+        {
+            double x = GetDouble(req, "x", 0.0);
+            double y = GetDouble(req, "y", 0.0);
+            int depth = GetInt(req, "depth", 4);
+            List<object> chain = QueryElementChainAt(x, y, depth);
+            return MakeOk(id).Add("chain", chain);
+        }
+
+        // ------------------------------------------------------------------
+        // 3. op="ax_query" (Fast Native COM CUIAutomation8 + Per-HWND + Sibling WS_POPUP + All-Window IsPassword)
+        // ------------------------------------------------------------------
+        private struct BfsEntry
+        {
+            public AutomationElement Element;
+            public int Depth;
+            public string Layer;
+            public string DialogText;
+            public string AncestorName;
+        }
+
+        private struct NativeBfsEntry
+        {
+            public NativeUiaCom.IUIAutomationElement Element;
+            public int Depth;
+            public string Layer;
+            public string DialogText;
+            public string AncestorName;
+        }
+
+        private static bool IsCompositeContentChildClass(string ccls)
+        {
+            if (string.IsNullOrEmpty(ccls)) return false;
+            return ccls.IndexOf("Chrome_RenderWidgetHostHWND", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   ccls.IndexOf("Windows.UI.Core.CoreWindow", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   ccls.IndexOf("DesktopWindowXamlSource", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   ccls.IndexOf("DesktopChildSiteBridge", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        private static List<IntPtr> CollectSiblingPopupWindows(IntPtr targetHwnd, uint rawTargetPid, uint resolvedTargetPid)
+        {
+            var popups = new List<IntPtr>(4);
+            EnumWindows(delegate(IntPtr hWnd, IntPtr lParam)
+            {
+                if (hWnd == targetHwnd) return true;
+                if (!IsWindowVisible(hWnd) || IsIconic(hWnd) || IsWindowCloaked(hWnd))
+                    return true;
+                if (IsSpacediveWindow(hWnd))
+                    return true;
+
+                string cls = GetWindowClass(hWnd);
+                if (IsIgnoredShellWindow(hWnd, "", cls))
+                    return true;
+
+                RECT r;
+                if (!GetWindowRect(hWnd, out r) || (r.Right - r.Left) < 16 || (r.Bottom - r.Top) < 16)
+                    return true;
+
+                uint wPid;
+                GetWindowThreadProcessId(hWnd, out wPid);
+                IntPtr owner = GetWindow(hWnd, GW_OWNER);
+                uint style = unchecked((uint)GetWindowLongW(hWnd, GWL_STYLE));
+                bool isPopupStyle = (style & WS_POPUP) != 0;
+
+                bool isMenuClass = string.Equals(cls, "#32768", StringComparison.Ordinal);
+                bool isDialogOrFlyoutClass =
+                    string.Equals(cls, "#32770", StringComparison.Ordinal) ||
+                    cls.IndexOf("Popup", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    cls.IndexOf("Flyout", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    cls.IndexOf("DropDown", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    cls.IndexOf("Menu", StringComparison.OrdinalIgnoreCase) >= 0;
+
+                bool sameOwnerOrPid =
+                    owner == targetHwnd ||
+                    (wPid != 0 && (wPid == rawTargetPid || wPid == resolvedTargetPid));
+
+                if (isMenuClass || (sameOwnerOrPid && (isPopupStyle || isDialogOrFlyoutClass || owner == targetHwnd)))
+                {
+                    popups.Add(hWnd);
+                }
+                return true;
+            }, IntPtr.Zero);
+            return popups;
+        }
+
+        private static bool WalkNativeCachedSubtree(
+            NativeUiaCom.IUIAutomation uia,
+            IntPtr rootHwnd,
+            string initialLayer,
+            string initialDialog,
+            int maxActionable,
+            List<object> layerElementsList,
+            List<object> normalElementsList,
+            List<int[]> outPwdRects)
+        {
+            if (uia == null || TlsSubtreeCacheReq == null || rootHwnd == IntPtr.Zero || IsHungAppWindow(rootHwnd))
+                return false;
+
+            NativeUiaCom.IUIAutomationElement cachedRoot = null;
+            var toRelease = new List<object>(256);
+            var editObjsToHydrate = new List<JsonObj>(4);
+            try
+            {
+                cachedRoot = uia.ElementFromHandleBuildCache(rootHwnd, TlsSubtreeCacheReq);
+                if (cachedRoot == null)
+                    return false;
+                toRelease.Add(cachedRoot);
+
+                string rootCls = GetWindowClass(rootHwnd);
+                string rootTitle = GetWindowTitle(rootHwnd);
+                string rootLayer = !string.IsNullOrEmpty(initialLayer)
+                    ? initialLayer
+                    : DetectContainerLayerByTypeId(NativeUiaCom.UIA_WindowControlTypeId, rootCls);
+                string rootDialog = !string.IsNullOrEmpty(initialDialog)
+                    ? initialDialog
+                    : (rootLayer == "dialog" ? rootTitle : "");
+
+                var queue = new Queue<NativeBfsEntry>(256);
+                var start = new NativeBfsEntry();
+                start.Element = cachedRoot;
+                start.Depth = 0;
+                start.Layer = rootLayer;
+                start.DialogText = rootDialog;
+                start.AncestorName = "";
+                queue.Enqueue(start);
+
+                const int MaxDepth = 32;
+                const int MaxVisited = 6000;
+                int visited = 0;
+
+                while (queue.Count > 0 && visited < MaxVisited)
+                {
+                    NativeBfsEntry cur = queue.Dequeue();
+                    if (cur.Depth >= MaxDepth) continue;
+
+                    NativeUiaCom.IUIAutomationElementArray kids = null;
+                    try { kids = cur.Element.GetCachedChildren(); }
+                    catch { continue; }
+                    if (kids == null) continue;
+                    toRelease.Add(kids);
+
+                    int count = 0;
+                    try { count = kids.Length; } catch { continue; }
+
+                    for (int i = 0; i < count && visited < MaxVisited; i++)
+                    {
+                        visited++;
+                        NativeUiaCom.IUIAutomationElement child = null;
+                        try { child = kids.GetElement(i); } catch { continue; }
+                        if (child == null) continue;
+                        toRelease.Add(child);
+
+                        int ctId = 0;
+                        string name = "";
+                        string autoId = "";
+                        string helpTxt = "";
+                        string clsName = "";
+                        bool enabled = true;
+                        bool offscreen = false;
+                        bool isPwd = false;
+                        bool isFocusable = false;
+                        int ex = 0, ey = 0, ew = 0, eh = 0;
+                        bool hasRect = false;
+
+                        try
+                        {
+                            ctId = child.CachedControlType;
+                            name = child.CachedName ?? "";
+                            autoId = child.CachedAutomationId ?? "";
+                            helpTxt = child.CachedHelpText ?? "";
+                            clsName = child.CachedClassName ?? "";
+                            enabled = child.CachedIsEnabled != 0;
+                            offscreen = child.CachedIsOffscreen != 0;
+                            isPwd = child.CachedIsPassword != 0;
+                            isFocusable = child.CachedIsKeyboardFocusable != 0;
+                            hasRect = TryUnpackTagRect(child.CachedBoundingRectangle, out ex, out ey, out ew, out eh);
+                        }
+                        catch { continue; }
+
+                        // Privacy rule: collect ALL visible password rects across the entire tree (unbounded by maxActionable!)
+                        if (isPwd)
+                        {
+                            if (!offscreen && hasRect && ew > 1 && eh > 1 && outPwdRects != null)
+                            {
+                                AddUniquePwdRect(outPwdRects, ex, ey, ew, eh);
+                            }
+                            continue;
+                        }
+
+                        string childLayer = cur.Layer;
+                        string childDialog = cur.DialogText;
+                        string detectedLayer = DetectContainerLayerByTypeId(ctId, clsName);
+                        if (!string.IsNullOrEmpty(detectedLayer))
+                        {
+                            childLayer = detectedLayer;
+                            if (detectedLayer == "dialog" && !string.IsNullOrEmpty(name))
+                            {
+                                childDialog = name;
+                            }
+                        }
+
+                        bool isRowLikeGroup = (ctId == NativeUiaCom.UIA_GroupControlTypeId || ctId == NativeUiaCom.UIA_CustomControlTypeId) &&
+                                              ew >= 180 && eh >= 18 && eh <= 110;
+                        bool actionable = IsCoreActionableControlId(ctId) ||
+                            IsInteractiveGroupOrCustomId(ctId, false, isRowLikeGroup, false, isFocusable, name, helpTxt, autoId, ew, eh);
+
+                        if (!offscreen && hasRect && ew > 1 && eh > 1 && actionable &&
+                            (layerElementsList.Count + normalElementsList.Count) < maxActionable)
+                        {
+                            var elObj = new JsonObj()
+                                .Add("role", MapControlRoleId(ctId, isRowLikeGroup))
+                                .Add("title", name)
+                                .Add("x", ex)
+                                .Add("y", ey)
+                                .Add("w", ew)
+                                .Add("h", eh)
+                                .Add("enabled", enabled);
+
+                            if (!string.IsNullOrEmpty(autoId)) elObj.Add("id", autoId);
+                            if (!string.IsNullOrEmpty(helpTxt)) elObj.Add("help", helpTxt);
+                            if (string.IsNullOrEmpty(name) && !string.IsNullOrEmpty(cur.AncestorName))
+                                elObj.Add("ancestor", cur.AncestorName);
+                            if (!string.IsNullOrEmpty(childLayer)) elObj.Add("layer", childLayer);
+                            if (!string.IsNullOrEmpty(childDialog)) elObj.Add("dialog", childDialog);
+
+                            if ((ctId == NativeUiaCom.UIA_EditControlTypeId || ctId == NativeUiaCom.UIA_ComboBoxControlTypeId) &&
+                                editObjsToHydrate.Count < 16)
+                            {
+                                editObjsToHydrate.Add(elObj);
+                            }
+
+                            if (!string.IsNullOrEmpty(childLayer))
+                                layerElementsList.Add(elObj);
+                            else
+                                normalElementsList.Add(elObj);
+                        }
+
+                        // Do NOT prune !offscreen container wrappers — scrolled web/XAML containers often report
+                        // IsOffscreen=true while their children are visible inside the viewport!
+                        if (cur.Depth + 1 < MaxDepth)
+                        {
+                            var next = new NativeBfsEntry();
+                            next.Element = child;
+                            next.Depth = cur.Depth + 1;
+                            next.Layer = childLayer;
+                            next.DialogText = childDialog;
+                            next.AncestorName = (!string.IsNullOrEmpty(name) && ctId != NativeUiaCom.UIA_WindowControlTypeId)
+                                ? name
+                                : cur.AncestorName;
+                            queue.Enqueue(next);
+                        }
+                    }
+                }
+
+                // Hydrate Value.Value ONLY for the few visible non-password Edit/ComboBox controls in 1 lightweight query
+                if (editObjsToHydrate.Count > 0 && TlsEditValCacheReq != null && TlsEditOrComboCond != null)
+                {
+                    NativeUiaCom.IUIAutomationElement liveRoot = null;
+                    NativeUiaCom.IUIAutomationElementArray editArr = null;
+                    try
+                    {
+                        liveRoot = uia.ElementFromHandle(rootHwnd);
+                        if (liveRoot != null)
+                        {
+                            editArr = liveRoot.FindAllBuildCache(NativeUiaCom.TreeScope_Descendants, TlsEditOrComboCond, TlsEditValCacheReq);
+                            if (editArr != null)
+                            {
+                                int eLen = editArr.Length;
+                                for (int i = 0; i < eLen; i++)
+                                {
+                                    NativeUiaCom.IUIAutomationElement eel = null;
+                                    try
+                                    {
+                                        eel = editArr.GetElement(i);
+                                        if (eel == null || eel.CachedIsOffscreen != 0 || eel.CachedIsPassword != 0)
+                                            continue;
+                                        int rx, ry, rw, rh;
+                                        if (!TryUnpackTagRect(eel.CachedBoundingRectangle, out rx, out ry, out rw, out rh))
+                                            continue;
+                                        string valStr = eel.GetCachedPropertyValue(NativeUiaCom.UIA_ValueValuePropertyId) as string;
+                                        if (string.IsNullOrEmpty(valStr)) continue;
+                                        if (valStr.Length > 160) valStr = valStr.Substring(0, 160);
+                                        for (int j = 0; j < editObjsToHydrate.Count; j++)
+                                        {
+                                            JsonObj cand = editObjsToHydrate[j];
+                                            int cx = (int)cand.Fields[2].Value;
+                                            int cy = (int)cand.Fields[3].Value;
+                                            if (Math.Abs(cx - rx) <= 2 && Math.Abs(cy - ry) <= 2)
+                                            {
+                                                if (!HasJsonField(cand, "value"))
+                                                    cand.Add("value", valStr);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    catch { }
+                                    finally
+                                    {
+                                        NativeUiaCom.SafeRelease(eel);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    catch { }
+                    finally
+                    {
+                        NativeUiaCom.SafeRelease(editArr);
+                        NativeUiaCom.SafeRelease(liveRoot);
+                    }
+                }
+
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                for (int i = toRelease.Count - 1; i >= 0; i--)
+                {
+                    NativeUiaCom.SafeRelease(toRelease[i]);
+                }
+            }
+        }
+
+        private static void WalkManagedFallbackSubtree(
+            IntPtr rootHwnd,
+            IntPtr renderChildHwnd,
+            string initialLayer,
+            long timeBudgetMs,
+            Stopwatch sw,
+            int maxActionable,
+            List<object> layerElementsList,
+            List<object> normalElementsList,
+            List<int[]> outPwdRects)
+        {
+            if (rootHwnd == IntPtr.Zero || IsHungAppWindow(rootHwnd)) return;
+            try
+            {
+                var cacheReq = new CacheRequest();
+                cacheReq.Add(AutomationElement.ControlTypeProperty);
+                cacheReq.Add(AutomationElement.NameProperty);
+                cacheReq.Add(AutomationElement.BoundingRectangleProperty);
+                cacheReq.Add(AutomationElement.IsEnabledProperty);
+                cacheReq.Add(AutomationElement.IsOffscreenProperty);
+                cacheReq.Add(AutomationElement.IsPasswordProperty);
+                cacheReq.Add(AutomationElement.AutomationIdProperty);
+                cacheReq.Add(AutomationElement.HelpTextProperty);
+                cacheReq.Add(AutomationElement.ClassNameProperty);
+                cacheReq.Add(AutomationElement.NativeWindowHandleProperty);
+                cacheReq.Add(AutomationElement.IsKeyboardFocusableProperty);
+                cacheReq.Add(AutomationElement.IsInvokePatternAvailableProperty);
+                cacheReq.Add(AutomationElement.IsSelectionItemPatternAvailableProperty);
+                cacheReq.Add(AutomationElement.IsTogglePatternAvailableProperty);
+                cacheReq.TreeFilter = Automation.ControlViewCondition;
+                cacheReq.TreeScope = TreeScope.Element;
+
+                using (cacheReq.Activate())
+                {
+                    AutomationElement rootEl = AutomationElement.FromHandle(rootHwnd);
+                    if (rootEl == null) return;
+
+                    string rootCls = GetWindowClass(rootHwnd);
+                    string rootTitle = GetWindowTitle(rootHwnd);
+                    string rootLayer = !string.IsNullOrEmpty(initialLayer)
+                        ? initialLayer
+                        : DetectContainerLayer(rootEl, ControlType.Window, rootCls);
+                    string rootDialog = rootLayer == "dialog" ? rootTitle : "";
+
+                    var queue = new Queue<BfsEntry>(256);
+                    bool enqueuedRenderChild = false;
+                    if (renderChildHwnd != IntPtr.Zero && renderChildHwnd != rootHwnd)
+                    {
+                        try
+                        {
+                            AutomationElement renderEl = AutomationElement.FromHandle(renderChildHwnd);
+                            if (renderEl != null)
+                            {
+                                var renderEntry = new BfsEntry();
+                                renderEntry.Element = renderEl;
+                                renderEntry.Depth = 1;
+                                renderEntry.Layer = rootLayer;
+                                renderEntry.DialogText = rootDialog;
+                                renderEntry.AncestorName = rootTitle;
+                                queue.Enqueue(renderEntry);
+                                enqueuedRenderChild = true;
+                            }
+                        }
+                        catch { }
+                    }
+
+                    var rootEntry = new BfsEntry();
+                    rootEntry.Element = rootEl;
+                    rootEntry.Depth = 0;
+                    rootEntry.Layer = rootLayer;
+                    rootEntry.DialogText = rootDialog;
+                    rootEntry.AncestorName = "";
+                    queue.Enqueue(rootEntry);
+
+                    const int MaxVisited = 3200;
+                    const int MaxDepth = 30;
+                    int visited = 0;
+
+                    while (queue.Count > 0 &&
+                           (layerElementsList.Count + normalElementsList.Count) < maxActionable &&
+                           visited < MaxVisited &&
+                           (visited == 0 || sw.ElapsedMilliseconds < timeBudgetMs))
+                    {
+                        BfsEntry cur = queue.Dequeue();
+                        if (cur.Depth >= MaxDepth) continue;
+
+                        AutomationElementCollection kids = null;
+                        try { kids = cur.Element.FindAll(TreeScope.Children, Condition.TrueCondition); }
+                        catch { continue; }
+                        if (kids == null) continue;
+
+                        int count = kids.Count;
+                        for (int i = 0; i < count; i++)
+                        {
+                            if ((layerElementsList.Count + normalElementsList.Count) >= maxActionable || visited >= MaxVisited)
+                                break;
+
+                            visited++;
+                            AutomationElement child = kids[i];
+                            if (child == null) continue;
+
+                            // Skip renderChildHwnd when walking rootEl descendants so DOM is NEVER traversed twice!
+                            if (enqueuedRenderChild)
+                            {
+                                try
+                                {
+                                    int chNh = child.Cached.NativeWindowHandle;
+                                    if (chNh != 0 && new IntPtr(chNh) == renderChildHwnd)
+                                        continue;
+                                }
+                                catch { }
+                            }
+
+                            ControlType ct = null;
+                            string name = "", autoId = "", helpTxt = "", clsName = "";
+                            bool enabled = true, offscreen = false, isPwd = false;
+                            int ex = 0, ey = 0, ew = 0, eh = 0;
+                            bool hasRect = false;
+
+                            try
+                            {
+                                ct = child.Cached.ControlType;
+                                name = child.Cached.Name ?? "";
+                                autoId = child.Cached.AutomationId ?? "";
+                                helpTxt = child.Cached.HelpText ?? "";
+                                clsName = child.Cached.ClassName ?? "";
+                                enabled = child.Cached.IsEnabled;
+                                offscreen = child.Cached.IsOffscreen;
+                                isPwd = child.Cached.IsPassword;
+                                hasRect = TryUnpackRect(child.Cached.BoundingRectangle, out ex, out ey, out ew, out eh);
+                            }
+                            catch { continue; }
+
+                            if (isPwd)
+                            {
+                                if (!offscreen && hasRect && ew > 1 && eh > 1 && outPwdRects != null)
+                                    AddUniquePwdRect(outPwdRects, ex, ey, ew, eh);
+                                continue;
+                            }
+
+                            string childLayer = cur.Layer;
+                            string childDialog = cur.DialogText;
+                            string detectedLayer = DetectContainerLayer(child, ct, clsName);
+                            if (!string.IsNullOrEmpty(detectedLayer))
+                            {
+                                childLayer = detectedLayer;
+                                if (detectedLayer == "dialog" && !string.IsNullOrEmpty(name))
+                                    childDialog = name;
+                            }
+
+                            bool actionable = IsActionableControl(ct) ||
+                                IsInteractiveManagedGroupOrCustom(child, ct, name, helpTxt, autoId, ew, eh);
+
+                            if (!offscreen && hasRect && ew > 1 && eh > 1 && actionable)
+                            {
+                                var elObj = new JsonObj()
+                                    .Add("role", MapControlRole(ct))
+                                    .Add("title", name)
+                                    .Add("x", ex)
+                                    .Add("y", ey)
+                                    .Add("w", ew)
+                                    .Add("h", eh)
+                                    .Add("enabled", enabled);
+
+                                if (!string.IsNullOrEmpty(autoId)) elObj.Add("id", autoId);
+                                if (!string.IsNullOrEmpty(helpTxt)) elObj.Add("help", helpTxt);
+                                if (string.IsNullOrEmpty(name) && !string.IsNullOrEmpty(cur.AncestorName))
+                                    elObj.Add("ancestor", cur.AncestorName);
+                                if (!string.IsNullOrEmpty(childLayer)) elObj.Add("layer", childLayer);
+                                if (!string.IsNullOrEmpty(childDialog)) elObj.Add("dialog", childDialog);
+
+                                if (ct == ControlType.Edit || ct == ControlType.ComboBox)
+                                {
+                                    string plainVal = ReadElementValueSafe(child);
+                                    if (!string.IsNullOrEmpty(plainVal))
+                                        elObj.Add("value", plainVal.Length > 160 ? plainVal.Substring(0, 160) : plainVal);
+                                }
+
+                                if (!string.IsNullOrEmpty(childLayer))
+                                    layerElementsList.Add(elObj);
+                                else
+                                    normalElementsList.Add(elObj);
+                            }
+
+                            // Never gate container expansion on !offscreen!
+                            if (cur.Depth + 1 < MaxDepth)
+                            {
+                                var next = new BfsEntry();
+                                next.Element = child;
+                                next.Depth = cur.Depth + 1;
+                                next.Layer = childLayer;
+                                next.DialogText = childDialog;
+                                next.AncestorName = (!string.IsNullOrEmpty(name) && ct != ControlType.Window)
+                                    ? name
+                                    : cur.AncestorName;
+                                queue.Enqueue(next);
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private static JsonObj HandleAxQuery(string id, Dictionary<string, object> req)
+        {
+            Stopwatch sw = Stopwatch.StartNew();
+            var windowsList = new List<object>();
+            var layerElementsList = new List<object>();
+            var normalElementsList = new List<object>();
+
+            long requestedHwndVal = GetLong(req, "hwnd", 0L);
+            IntPtr targetHwnd = requestedHwndVal != 0 ? new IntPtr(requestedHwndVal) : GetRealForegroundWindow();
+
+            if (targetHwnd == IntPtr.Zero || !IsWindow(targetHwnd) || IsSpacediveWindow(targetHwnd))
+            {
+                List<object> emptyPwds = ScanAllVisiblePasswordRects(IntPtr.Zero, null);
+                return MakeOk(id)
+                    .Add("windows", windowsList)
+                    .Add("elements", normalElementsList)
+                    .Add("secure_rects", emptyPwds)
+                    .Add("elapsed_ms", (int)sw.ElapsedMilliseconds);
+            }
+
+            RECT wr;
+            bool hasTargetRect = GetWindowRect(targetHwnd, out wr);
+            long curUiGen = Interlocked.Read(ref UiGeneration);
+            long nowMs = NowMs();
+
+            // Ultra-fast SetWinEventHook snapshot reuse when UI generation & window rect haven't changed (<350ms)
+            AxQueryCacheSnapshot prevSnap = CachedAxQuery;
+            if (prevSnap != null &&
+                prevSnap.TargetHwnd == targetHwnd &&
+                prevSnap.UiGen == curUiGen &&
+                hasTargetRect &&
+                RectEquals(prevSnap.WinRect, wr) &&
+                (nowMs - prevSnap.TimestampMs) < 350)
+            {
+                return MakeOk(id)
+                    .Add("windows", prevSnap.Windows)
+                    .Add("elements", prevSnap.Elements)
+                    .Add("secure_rects", prevSnap.SecureRects)
+                    .Add("elapsed_ms", (int)sw.ElapsedMilliseconds);
+            }
+
+            uint rawPid = 0;
+            GetWindowThreadProcessId(targetHwnd, out rawPid);
+            uint resolvedPid = rawPid;
+            ResolveWindowProcessBaseName(targetHwnd, ref resolvedPid);
+
+            // Collect visible sibling WS_POPUP (#32768 context menus, flyouts, dropdowns) owned by target PID
+            List<IntPtr> siblingPopups = CollectSiblingPopupWindows(targetHwnd, rawPid, resolvedPid);
+            for (int p = 0; p < siblingPopups.Count; p++)
+            {
+                RECT pr;
+                if (GetWindowRect(siblingPopups[p], out pr))
+                {
+                    int pw = Math.Max(0, pr.Right - pr.Left);
+                    int ph = Math.Max(0, pr.Bottom - pr.Top);
+                    if (pw > 0 && ph > 0)
+                        windowsList.Add(new List<object>(4) { pr.Left, pr.Top, pw, ph });
+                }
+            }
+
+            if (hasTargetRect)
+            {
+                int winW = Math.Max(0, wr.Right - wr.Left);
+                int winH = Math.Max(0, wr.Bottom - wr.Top);
+                windowsList.Add(new List<object>(4) { wr.Left, wr.Top, winW, winH });
+            }
+
+            const int MaxActionable = 180;
+
+            // Detect Chromium / Electron / WebView2 / XAML content child; probe lazy Blink AXTree once per Chromium HWND
+            IntPtr renderChildHwnd = IntPtr.Zero;
+            bool isChromiumRenderChild = false;
+            try
+            {
+                EnumChildWindows(targetHwnd, delegate(IntPtr ch, IntPtr lp)
+                {
+                    if (!IsWindowVisible(ch)) return true;
+                    string ccls = GetWindowClass(ch);
+                    if (IsCompositeContentChildClass(ccls))
+                    {
+                        renderChildHwnd = ch;
+                        isChromiumRenderChild = ccls.IndexOf("Chrome_RenderWidgetHostHWND", StringComparison.OrdinalIgnoreCase) >= 0;
+                        return false;
+                    }
+                    return true;
+                }, IntPtr.Zero);
+
+                if (isChromiumRenderChild && renderChildHwnd != IntPtr.Zero && requestedHwndVal == 0 && !ProbedChromiumHwnds.Contains(renderChildHwnd))
+                {
+                    if (ProbedChromiumHwnds.Count > 128) ProbedChromiumHwnds.Clear();
+                    ProbedChromiumHwnds.Add(renderChildHwnd);
+                    RECT rrc;
+                    if (GetWindowRect(renderChildHwnd, out rrc) && (rrc.Right - rrc.Left) > 40 && (rrc.Bottom - rrc.Top) > 40)
+                    {
+                        int probeX = rrc.Left + (rrc.Right - rrc.Left) / 2;
+                        int probeY = rrc.Top + (int)((rrc.Bottom - rrc.Top) * 0.32);
+                        NativeUiaCom.IUIAutomation uiaProbe = GetNativeUia();
+                        if (uiaProbe != null)
+                        {
+                            var pt = new NativeUiaCom.tagPOINT();
+                            pt.x = probeX;
+                            pt.y = probeY;
+                            NativeUiaCom.IUIAutomationElement pe = null;
+                            try { pe = uiaProbe.ElementFromPoint(pt); } catch { }
+                            finally { NativeUiaCom.SafeRelease(pe); }
+                        }
+                        else
+                        {
+                            try { AutomationElement.FromPoint(new System.Windows.Point(probeX, probeY)); } catch { }
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            NativeUiaCom.IUIAutomation uia = GetNativeUia();
+            var targetPwdRects = new List<int[]>(4);
+
+            // 1. Walk sibling WS_POPUP / #32768 windows FIRST so open menus & flyouts take priority
+            for (int p = 0; p < siblingPopups.Count; p++)
+            {
+                IntPtr popHwnd = siblingPopups[p];
+                string popCls = GetWindowClass(popHwnd);
+                string popLayer = string.Equals(popCls, "#32768", StringComparison.Ordinal) ? "menu" :
+                                  (string.Equals(popCls, "#32770", StringComparison.Ordinal) ? "dialog" : "popover");
+                var popPwds = new List<int[]>(2);
+                bool popOk = WalkNativeCachedSubtree(
+                    uia,
+                    popHwnd,
+                    popLayer,
+                    "",
+                    MaxActionable,
+                    layerElementsList,
+                    normalElementsList,
+                    popPwds);
+                if (!popOk)
+                {
+                    WalkManagedFallbackSubtree(
+                        popHwnd,
+                        IntPtr.Zero,
+                        popLayer,
+                        180,
+                        sw,
+                        MaxActionable,
+                        layerElementsList,
+                        normalElementsList,
+                        popPwds);
+                }
+            }
+
+            // 2. Walk main targetHwnd via single-RPC Native COM CUIAutomation8 BuildCache (with managed fallback)
+            bool mainOk = WalkNativeCachedSubtree(
+                uia,
+                targetHwnd,
+                "",
+                "",
+                MaxActionable,
+                layerElementsList,
+                normalElementsList,
+                targetPwdRects);
+
+            if (!mainOk)
+            {
+                long budgetMs = renderChildHwnd != IntPtr.Zero ? 320 : 160;
+                WalkManagedFallbackSubtree(
+                    targetHwnd,
+                    renderChildHwnd,
+                    "",
+                    budgetMs,
+                    sw,
+                    MaxActionable,
+                    layerElementsList,
+                    normalElementsList,
+                    targetPwdRects);
+            }
+
+            // 3. Scan ALL visible non-cloaked top-level windows for IsPassword (unbounded by MaxActionable!)
+            List<object> secureRectsList = ScanAllVisiblePasswordRects(targetHwnd, targetPwdRects);
+
+            // Open menus, popovers, and dialogs are listed first!
+            var elementsList = new List<object>(layerElementsList.Count + normalElementsList.Count);
+            for (int i = 0; i < layerElementsList.Count; i++) elementsList.Add(layerElementsList[i]);
+            for (int i = 0; i < normalElementsList.Count; i++) elementsList.Add(normalElementsList[i]);
+
+            int elapsed = (int)sw.ElapsedMilliseconds;
+            if (hasTargetRect)
+            {
+                var snap = new AxQueryCacheSnapshot();
+                snap.TargetHwnd = targetHwnd;
+                snap.UiGen = curUiGen;
+                snap.WinRect = wr;
+                snap.TimestampMs = NowMs();
+                snap.Windows = windowsList;
+                snap.Elements = elementsList;
+                snap.SecureRects = secureRectsList;
+                snap.ElapsedMs = elapsed;
+                CachedAxQuery = snap;
+            }
+
+            return MakeOk(id)
+                .Add("windows", windowsList)
+                .Add("elements", elementsList)
+                .Add("secure_rects", secureRectsList)
+                .Add("elapsed_ms", elapsed);
+        }
+
+        // ------------------------------------------------------------------
+        // Post-Action State Snapshot & 60ms Auto-Escalation Ladder
+        // ------------------------------------------------------------------
+        private struct PreActionSnapshot
+        {
+            public long UiGen;
+            public IntPtr TopHwnd;
+            public string TopTitle;
+            public IntPtr FgHwnd;
+            public bool HasToggle;
+            public ToggleState Toggle;
+            public bool HasSelected;
+            public bool IsSelected;
+            public bool HasExpand;
+            public ExpandCollapseState Expand;
+            public bool HasValue;
+            public string Value;
+            public bool HasFocus;
+            public string Name;
+            public bool Enabled;
+        }
+
+        private static PreActionSnapshot CapturePreActionSnapshot(AutomationElement el, IntPtr topHwnd)
+        {
+            var snap = new PreActionSnapshot();
+            snap.UiGen = Interlocked.Read(ref UiGeneration);
+            snap.TopHwnd = topHwnd;
+            snap.TopTitle = topHwnd != IntPtr.Zero ? GetWindowTitle(topHwnd) : "";
+            snap.FgHwnd = GetForegroundWindow();
+
+            if (el != null)
+            {
+                try { snap.HasFocus = el.Current.HasKeyboardFocus; } catch { }
+                try { snap.Name = el.Current.Name ?? ""; } catch { }
+                try { snap.Enabled = el.Current.IsEnabled; } catch { }
+
+                try
+                {
+                    object pat;
+                    if (el.TryGetCurrentPattern(TogglePattern.Pattern, out pat) && pat != null)
+                    {
+                        snap.Toggle = ((TogglePattern)pat).Current.ToggleState;
+                        snap.HasToggle = true;
+                    }
+                }
+                catch { }
+
+                try
+                {
+                    object pat;
+                    if (el.TryGetCurrentPattern(SelectionItemPattern.Pattern, out pat) && pat != null)
+                    {
+                        snap.IsSelected = ((SelectionItemPattern)pat).Current.IsSelected;
+                        snap.HasSelected = true;
+                    }
+                }
+                catch { }
+
+                try
+                {
+                    object pat;
+                    if (el.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out pat) && pat != null)
+                    {
+                        snap.Expand = ((ExpandCollapsePattern)pat).Current.ExpandCollapseState;
+                        snap.HasExpand = true;
+                    }
+                }
+                catch { }
+
+                try
+                {
+                    object pat;
+                    if (el.TryGetCurrentPattern(ValuePattern.Pattern, out pat) && pat != null)
+                    {
+                        snap.Value = ((ValuePattern)pat).Current.Value ?? "";
+                        snap.HasValue = true;
+                    }
+                }
+                catch { }
+            }
+            return snap;
+        }
+
+        private static bool HasPostActionStateChanged(PreActionSnapshot pre, AutomationElement el)
+        {
+            if (Interlocked.Read(ref UiGeneration) != pre.UiGen)
+                return true;
+            if (pre.TopHwnd != IntPtr.Zero)
+            {
+                if (!IsWindow(pre.TopHwnd)) return true;
+                if (!string.Equals(GetWindowTitle(pre.TopHwnd), pre.TopTitle, StringComparison.Ordinal))
+                    return true;
+            }
+            if (GetForegroundWindow() != pre.FgHwnd)
+                return true;
+
+            if (el != null)
+            {
+                try
+                {
+                    if (el.Current.HasKeyboardFocus != pre.HasFocus) return true;
+                    if (!string.Equals(el.Current.Name ?? "", pre.Name, StringComparison.Ordinal)) return true;
+                    if (el.Current.IsEnabled != pre.Enabled) return true;
+
+                    object pat;
+                    if (pre.HasToggle && el.TryGetCurrentPattern(TogglePattern.Pattern, out pat) && pat != null)
+                    {
+                        if (((TogglePattern)pat).Current.ToggleState != pre.Toggle) return true;
+                    }
+                    if (pre.HasSelected && el.TryGetCurrentPattern(SelectionItemPattern.Pattern, out pat) && pat != null)
+                    {
+                        if (((SelectionItemPattern)pat).Current.IsSelected != pre.IsSelected) return true;
+                    }
+                    if (pre.HasExpand && el.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out pat) && pat != null)
+                    {
+                        if (((ExpandCollapsePattern)pat).Current.ExpandCollapseState != pre.Expand) return true;
+                    }
+                    if (pre.HasValue && el.TryGetCurrentPattern(ValuePattern.Pattern, out pat) && pat != null)
+                    {
+                        if (!string.Equals(((ValuePattern)pat).Current.Value ?? "", pre.Value, StringComparison.Ordinal))
+                            return true;
+                    }
+                }
+                catch (ElementNotAvailableException)
+                {
+                    // Element disappeared (dialog closed / navigated) -> action clearly took effect!
+                    return true;
+                }
+                catch { }
+            }
+            return false;
+        }
+
+        private static bool WaitActionChangeMs(PreActionSnapshot pre, AutomationElement el, int maxWaitMs)
+        {
+            int waited = 0;
+            const int stepMs = 20;
+            while (waited < maxWaitMs)
+            {
+                Thread.Sleep(stepMs);
+                waited += stepMs;
+                if (HasPostActionStateChanged(pre, el))
+                    return true;
+            }
+            return HasPostActionStateChanged(pre, el);
+        }
+
+        private static bool TryNativeLegacyDefaultActionAt(int sx, int sy)
+        {
+            NativeUiaCom.IUIAutomation uia = GetNativeUia();
+            if (uia == null) return false;
+            NativeUiaCom.IUIAutomationElement el = null;
+            object patObj = null;
+            try
+            {
+                var pt = new NativeUiaCom.tagPOINT();
+                pt.x = sx;
+                pt.y = sy;
+                el = uia.ElementFromPoint(pt);
+                if (el == null) return false;
+                if (IsSpacedivePid((uint)el.CurrentProcessId) || el.CurrentIsPassword != 0)
+                    return false;
+                patObj = el.GetCurrentPattern(NativeUiaCom.UIA_LegacyIAccessiblePatternId);
+                var leg = patObj as NativeUiaCom.IUIAutomationLegacyIAccessiblePattern;
+                if (leg != null)
+                {
+                    leg.DoDefaultAction();
+                    return true;
+                }
+            }
+            catch { }
+            finally
+            {
+                NativeUiaCom.SafeRelease(patObj);
+                NativeUiaCom.SafeRelease(el);
+            }
+            return false;
+        }
+
+        private static void PostSyntheticLeftClick(IntPtr hwnd, int sx, int sy)
+        {
+            if (hwnd == IntPtr.Zero) return;
+            var pt = new POINT();
+            pt.X = sx;
+            pt.Y = sy;
+            ScreenToClient(hwnd, ref pt);
+            IntPtr lParam = MakeLParam(pt.X, pt.Y);
+            PostMessageW(hwnd, WM_MOUSEMOVE, IntPtr.Zero, lParam);
+            PostMessageW(hwnd, WM_LBUTTONDOWN, new IntPtr(MK_LBUTTON), lParam);
+            PostMessageW(hwnd, WM_LBUTTONUP, IntPtr.Zero, lParam);
+        }
+
+        private static string ExecuteLeftPressWithEscalation(AutomationElement targetEl, double x, double y, bool axOnly)
+        {
+            int sx = (int)Math.Round(x);
+            int sy = (int)Math.Round(y);
+            IntPtr deepestHwnd = FindDeepestWindowAtPoint(sx, sy);
+            IntPtr topHwnd = deepestHwnd != IntPtr.Zero ? GetAncestor(deepestHwnd, GA_ROOT) : IntPtr.Zero;
+            if (topHwnd == IntPtr.Zero) topHwnd = deepestHwnd;
+
+            PreActionSnapshot pre = CapturePreActionSnapshot(targetEl, topHwnd);
+
+            bool triedInvoke = false;
+            bool triedSelect = false;
+            string initialMethod = null;
+
+            if (targetEl != null)
+            {
+                try
+                {
+                    object pat;
+                    if (targetEl.TryGetCurrentPattern(TogglePattern.Pattern, out pat) && pat != null)
+                    {
+                        ((TogglePattern)pat).Toggle();
+                        if (WaitActionChangeMs(pre, targetEl, 60))
+                            return "uia_toggle";
+                        initialMethod = "uia_toggle";
+                    }
+                    else if (targetEl.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out pat) && pat != null)
+                    {
+                        var ecp = (ExpandCollapsePattern)pat;
+                        ExpandCollapseState st = ecp.Current.ExpandCollapseState;
+                        if (st == ExpandCollapseState.Collapsed) ecp.Expand();
+                        else if (st == ExpandCollapseState.Expanded || st == ExpandCollapseState.PartiallyExpanded) ecp.Collapse();
+                        else ecp.Expand();
+                        if (WaitActionChangeMs(pre, targetEl, 60))
+                            return "uia_expand";
+                        initialMethod = "uia_expand";
+                    }
+                    else if (targetEl.TryGetCurrentPattern(InvokePattern.Pattern, out pat) && pat != null)
+                    {
+                        triedInvoke = true;
+                        ((InvokePattern)pat).Invoke();
+                        if (WaitActionChangeMs(pre, targetEl, 60))
+                            return "uia_invoke";
+                        initialMethod = "uia_invoke";
+                    }
+                    else if (targetEl.TryGetCurrentPattern(SelectionItemPattern.Pattern, out pat) && pat != null)
+                    {
+                        triedSelect = true;
+                        ((SelectionItemPattern)pat).Select();
+                        if (WaitActionChangeMs(pre, targetEl, 60))
+                            return "uia_select";
+                        initialMethod = "uia_select";
+                    }
+                    else
+                    {
+                        ControlType ct = targetEl.Current.ControlType;
+                        if (ct == ControlType.Edit || ct == ControlType.Document || ct == ControlType.ComboBox)
+                        {
+                            targetEl.SetFocus();
+                            return "uia_focus";
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            if (initialMethod == null && !axOnly && deepestHwnd != IntPtr.Zero)
+            {
+                PostSyntheticLeftClick(deepestHwnd, sx, sy);
+                initialMethod = "postmessage_left";
+                if (WaitActionChangeMs(pre, targetEl, 60))
+                    return "postmessage_left";
+            }
+
+            // Escalation Ladder (60ms elapsed with zero observed state change):
+            // Step 1: InvokePattern (if not tried yet)
+            if (targetEl != null && !triedInvoke)
+            {
+                try
+                {
+                    object pat;
+                    if (targetEl.TryGetCurrentPattern(InvokePattern.Pattern, out pat) && pat != null)
+                    {
+                        triedInvoke = true;
+                        ((InvokePattern)pat).Invoke();
+                        if (WaitActionChangeMs(pre, targetEl, 35))
+                            return "uia_invoke_escalated";
+                    }
+                }
+                catch { }
+            }
+
+            // Step 2: SelectionItemPattern -> LegacyIAccessible.DoDefaultAction
+            if (targetEl != null && !triedSelect)
+            {
+                try
+                {
+                    object pat;
+                    if (targetEl.TryGetCurrentPattern(SelectionItemPattern.Pattern, out pat) && pat != null)
+                    {
+                        triedSelect = true;
+                        ((SelectionItemPattern)pat).Select();
+                        if (WaitActionChangeMs(pre, targetEl, 35))
+                            return "uia_select_escalated";
+                    }
+                }
+                catch { }
+            }
+
+            if (TryNativeLegacyDefaultActionAt(sx, sy))
+            {
+                if (WaitActionChangeMs(pre, targetEl, 35))
+                    return "uia_legacy_escalated";
+            }
+
+            // Step 3: SetFocus + PostMessageW click
+            if (targetEl != null)
+            {
+                try { targetEl.SetFocus(); } catch { }
+            }
+            if (!axOnly && deepestHwnd != IntPtr.Zero)
+            {
+                PostSyntheticLeftClick(deepestHwnd, sx, sy);
+                return initialMethod != null ? (initialMethod + "+focus_postmessage") : "focus_postmessage_escalated";
+            }
+
+            return initialMethod;
+        }
+
+        // ------------------------------------------------------------------
+        // 3b. op="ax_act" (Live #N Element Re-Read, Password Guard & Direct UIA Invoke + Escalation)
+        // ------------------------------------------------------------------
+        private static string NormalizeSimpleAxRole(string rawRole)
+        {
+            if (string.IsNullOrEmpty(rawRole)) return "";
+            string r = rawRole.Trim().ToLowerInvariant();
+            if (r.StartsWith("ax", StringComparison.Ordinal)) r = r.Substring(2);
+            if (r == "textfield" || r == "textarea" || r == "searchfield" || r == "edit") return "field";
+            if (r == "row") return "listitem";
+            if (r == "statictext") return "text";
+            return r;
+        }
+
+        private static bool RolesCompatible(string expectedNorm, ControlType actualCt)
+        {
+            if (string.IsNullOrEmpty(expectedNorm)) return true;
+            string actual = MapControlRole(actualCt);
+            if (string.Equals(expectedNorm, actual, StringComparison.OrdinalIgnoreCase)) return true;
+            if (expectedNorm == "field" && (actual == "field" || actual == "document" || actual == "combobox")) return true;
+            if (expectedNorm == "listitem" && (actual == "listitem" || actual == "cell" || actual == "button")) return true;
+            if (expectedNorm == "slider" && (actual == "slider" || actual == "field")) return true;
+            return false;
+        }
+
+        private static AutomationElement ResolveLiveAxElement(
+            double expCx,
+            double expCy,
+            string expRoleNorm,
+            string expTitle,
+            string expAutoId,
+            IntPtr optionalHwnd,
+            out bool hitPassword)
+        {
+            hitPassword = false;
+            TreeWalker walker = TreeWalker.ControlViewWalker;
+
+            // Step 1: Fast hit-test at expected center (plus up to 3 ancestor hops)
+            try
+            {
+                AutomationElement hit = AutomationElement.FromPoint(new System.Windows.Point(expCx, expCy));
+                if (hit != null && !IsSpacedivePid((uint)hit.Current.ProcessId))
+                {
+                    AutomationElement cur = hit;
+                    AutomationElement fallbackAtPoint = null;
+                    for (int hop = 0; hop < 4 && cur != null; hop++)
+                    {
+                        bool isPwd = false;
+                        try { isPwd = cur.Current.IsPassword; } catch { }
+                        if (isPwd)
+                        {
+                            hitPassword = true;
+                            return null;
+                        }
+                        ControlType ct = null;
+                        string nm = "";
+                        string aid = "";
+                        try
+                        {
+                            ct = cur.Current.ControlType;
+                            nm = (cur.Current.Name ?? "").Trim();
+                            aid = (cur.Current.AutomationId ?? "").Trim();
+                        }
+                        catch { break; }
+
+                        if (fallbackAtPoint == null && IsActionableControl(ct))
+                            fallbackAtPoint = cur;
+
+                        bool idMatch = !string.IsNullOrEmpty(expAutoId) &&
+                                       string.Equals(aid, expAutoId, StringComparison.OrdinalIgnoreCase);
+                        // Security fix: NEVER allow reverse expTitle.IndexOf(nm) 3-char match!
+                        bool titleMatch = !string.IsNullOrEmpty(expTitle) &&
+                                          (string.Equals(nm, expTitle, StringComparison.OrdinalIgnoreCase) ||
+                                           (expTitle.Length >= 3 && nm.IndexOf(expTitle, StringComparison.OrdinalIgnoreCase) >= 0));
+                        if (idMatch || (titleMatch && RolesCompatible(expRoleNorm, ct)))
+                        {
+                            return cur;
+                        }
+                        if (string.IsNullOrEmpty(expAutoId) && string.IsNullOrEmpty(expTitle) && RolesCompatible(expRoleNorm, ct))
+                        {
+                            return cur;
+                        }
+                        AutomationElement parent = null;
+                        try { parent = walker.GetParent(cur); } catch { }
+                        if (parent == null || Automation.Compare(parent, AutomationElement.RootElement))
+                            break;
+                        cur = parent;
+                    }
+                    if (string.IsNullOrEmpty(expTitle) && string.IsNullOrEmpty(expAutoId) && fallbackAtPoint != null)
+                        return fallbackAtPoint;
+                }
+            }
+            catch { }
+
+            // Step 2: Bounded target/foreground window re-scan if the element scrolled or window is occluded
+            if (string.IsNullOrEmpty(expTitle) && string.IsNullOrEmpty(expAutoId))
+                return null;
+
+            IntPtr scanHwnd = (optionalHwnd != IntPtr.Zero && IsWindow(optionalHwnd)) ? optionalHwnd : GetRealForegroundWindow();
+            if (scanHwnd == IntPtr.Zero || !IsWindow(scanHwnd) || IsSpacediveWindow(scanHwnd) || IsHungAppWindow(scanHwnd))
+                return null;
+
+            Stopwatch sw = Stopwatch.StartNew();
+            AutomationElement bestEl = null;
+            double bestScore = -1e9;
+            try
+            {
+                var cacheReq = new CacheRequest();
+                cacheReq.Add(AutomationElement.ControlTypeProperty);
+                cacheReq.Add(AutomationElement.NameProperty);
+                cacheReq.Add(AutomationElement.AutomationIdProperty);
+                cacheReq.Add(AutomationElement.BoundingRectangleProperty);
+                cacheReq.Add(AutomationElement.IsOffscreenProperty);
+                cacheReq.Add(AutomationElement.IsPasswordProperty);
+                cacheReq.Add(AutomationElement.NativeWindowHandleProperty);
+                cacheReq.TreeFilter = Automation.ControlViewCondition;
+                cacheReq.TreeScope = TreeScope.Element;
+
+                using (cacheReq.Activate())
+                {
+                    var q = new Queue<BfsEntry>(128);
+                    IntPtr renderChild = IntPtr.Zero;
+                    EnumChildWindows(scanHwnd, delegate(IntPtr ch, IntPtr lp)
+                    {
+                        if (!IsWindowVisible(ch)) return true;
+                        string ccls = GetWindowClass(ch);
+                        if (IsCompositeContentChildClass(ccls))
+                        {
+                            renderChild = ch;
+                            return false;
+                        }
+                        return true;
+                    }, IntPtr.Zero);
+
+                    bool enqueuedRender = false;
+                    if (renderChild != IntPtr.Zero)
+                    {
+                        try
+                        {
+                            AutomationElement rel = AutomationElement.FromHandle(renderChild);
+                            if (rel != null)
+                            {
+                                var re = new BfsEntry();
+                                re.Element = rel;
+                                re.Depth = 1;
+                                q.Enqueue(re);
+                                enqueuedRender = true;
+                            }
+                        }
+                        catch { }
+                    }
+                    AutomationElement rootEl = AutomationElement.FromHandle(scanHwnd);
+                    if (rootEl != null)
+                    {
+                        var rootE = new BfsEntry();
+                        rootE.Element = rootEl;
+                        rootE.Depth = 0;
+                        q.Enqueue(rootE);
+                    }
+
+                    int visited = 0;
+                    while (q.Count > 0 && visited < 1500 && sw.ElapsedMilliseconds < 110)
+                    {
+                        BfsEntry cur = q.Dequeue();
+                        if (cur.Depth >= 26) continue;
+                        AutomationElementCollection kids = null;
+                        try { kids = cur.Element.FindAll(TreeScope.Children, Condition.TrueCondition); }
+                        catch { continue; }
+                        if (kids == null) continue;
+                        int cnt = kids.Count;
+                        for (int i = 0; i < cnt && visited < 1500; i++)
+                        {
+                            visited++;
+                            AutomationElement ch = kids[i];
+                            if (ch == null) continue;
+                            if (enqueuedRender)
+                            {
+                                try
+                                {
+                                    int chNh = ch.Cached.NativeWindowHandle;
+                                    if (chNh != 0 && new IntPtr(chNh) == renderChild)
+                                        continue;
+                                }
+                                catch { }
+                            }
+
+                            ControlType ct;
+                            string nm, aid;
+                            bool off, pwd;
+                            int rx, ry, rw, rh;
+                            bool hasR;
+                            try
+                            {
+                                ct = ch.Cached.ControlType;
+                                nm = (ch.Cached.Name ?? "").Trim();
+                                aid = (ch.Cached.AutomationId ?? "").Trim();
+                                off = ch.Cached.IsOffscreen;
+                                pwd = ch.Cached.IsPassword;
+                                hasR = TryUnpackRect(ch.Cached.BoundingRectangle, out rx, out ry, out rw, out rh);
+                            }
+                            catch { continue; }
+                            if (pwd) continue;
+
+                            if (!off && hasR && rw > 1 && rh > 1 && (IsActionableControl(ct) || ct == ControlType.Group || ct == ControlType.Custom))
+                            {
+                                bool idOk = !string.IsNullOrEmpty(expAutoId) &&
+                                            string.Equals(aid, expAutoId, StringComparison.OrdinalIgnoreCase);
+                                bool exactTitle = !string.IsNullOrEmpty(expTitle) &&
+                                                  string.Equals(nm, expTitle, StringComparison.OrdinalIgnoreCase);
+                                bool subTitle = !exactTitle && !string.IsNullOrEmpty(expTitle) && expTitle.Length >= 3 &&
+                                                nm.IndexOf(expTitle, StringComparison.OrdinalIgnoreCase) >= 0;
+                                if (idOk || exactTitle || subTitle)
+                                {
+                                    double cx = rx + rw * 0.5;
+                                    double cy = ry + rh * 0.5;
+                                    double dist = Math.Sqrt((cx - expCx) * (cx - expCx) + (cy - expCy) * (cy - expCy));
+                                    if (dist <= 640.0)
+                                    {
+                                        double sc = (idOk ? 300.0 : 0.0) +
+                                                    (exactTitle ? 220.0 : (subTitle ? 120.0 : 0.0)) +
+                                                    (RolesCompatible(expRoleNorm, ct) ? 80.0 : -40.0) -
+                                                    dist * 0.35;
+                                        if (sc > bestScore)
+                                        {
+                                            bestScore = sc;
+                                            bestEl = ch;
+                                        }
+                                    }
+                                }
+                            }
+                            if (cur.Depth + 1 < 26)
+                            {
+                                var nx = new BfsEntry();
+                                nx.Element = ch;
+                                nx.Depth = cur.Depth + 1;
+                                q.Enqueue(nx);
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            return bestEl;
+        }
+
+        private static JsonObj HandleAxAct(string id, Dictionary<string, object> req)
+        {
+            double expX = GetDouble(req, "x", 0.0);
+            double expY = GetDouble(req, "y", 0.0);
+            double expW = Math.Max(2.0, GetDouble(req, "w", 20.0));
+            double expH = Math.Max(2.0, GetDouble(req, "h", 20.0));
+            string expRoleNorm = NormalizeSimpleAxRole(GetString(req, "role", ""));
+            string expTitle = (GetString(req, "title", "") ?? "").Trim();
+            string expAutoId = (GetString(req, "auto_id", "") ?? "").Trim();
+            string action = (GetString(req, "action", "locate") ?? "locate").Trim().ToLowerInvariant();
+            string mode = (GetString(req, "mode", "drive") ?? "drive").Trim().ToLowerInvariant();
+            string text = GetString(req, "text", "");
+            bool axOnly = GetBool(req, "ax_only", false);
+            long reqHwndVal = GetLong(req, "hwnd", 0L);
+            IntPtr optionalHwnd = reqHwndVal != 0 ? new IntPtr(reqHwndVal) : IntPtr.Zero;
+
+            double expCx = expX + expW * 0.5;
+            double expCy = expY + expH * 0.5;
+
+            bool hitPassword;
+            AutomationElement liveEl = ResolveLiveAxElement(expCx, expCy, expRoleNorm, expTitle, expAutoId, optionalHwnd, out hitPassword);
+            if (hitPassword)
+            {
+                return MakeError(id, "off_target_element");
+            }
+
+            int rx = (int)Math.Round(expX);
+            int ry = (int)Math.Round(expY);
+            int rw = (int)Math.Round(expW);
+            int rh = (int)Math.Round(expH);
+            bool foundLive = false;
+
+            if (liveEl != null)
+            {
+                if (IsElementOrAncestorPassword(liveEl))
+                {
+                    return MakeError(id, "off_target_element");
+                }
+                int lx, ly, lw, lh;
+                try
+                {
+                    if (TryUnpackRect(liveEl.Current.BoundingRectangle, out lx, out ly, out lw, out lh) && lw > 1 && lh > 1)
+                    {
+                        rx = lx; ry = ly; rw = lw; rh = lh;
+                        foundLive = true;
+                    }
+                }
+                catch { }
+            }
+
+            double rcx = rx + rw * 0.5;
+            double rcy = ry + rh * 0.5;
+
+            if (action == "locate" || mode == "guide" || mode == "dry-run")
+            {
+                return MakeAxActReply(id, foundLive, false, "locate", rx, ry, rw, rh, rcx, rcy);
+            }
+
+            if (action == "focus")
+            {
+                if (liveEl != null)
+                {
+                    try
+                    {
+                        liveEl.SetFocus();
+                        return MakeAxActReply(id, foundLive, true, "uia_focus", rx, ry, rw, rh, rcx, rcy);
+                    }
+                    catch { }
+                }
+                if (axOnly)
+                {
+                    return MakeError(id, "ax_focus_failed");
+                }
+                return MakeAxActReply(id, foundLive, false, "fallback_coord", rx, ry, rw, rh, rcx, rcy);
+            }
+
+            if (mode == "drive")
+            {
+                if (axOnly && liveEl == null)
+                {
+                    return MakeError(id, "ax_focus_failed");
+                }
+                if (axOnly && action == "set_value" && liveEl != null)
+                {
+                    try
+                    {
+                        liveEl.SetFocus();
+                        return MakeAxActReply(id, foundLive, false, "uia_focused_for_drive", rx, ry, rw, rh, rcx, rcy);
+                    }
+                    catch
+                    {
+                        return MakeError(id, "ax_focus_failed");
+                    }
+                }
+                return MakeAxActReply(id, foundLive, false, "drive_coord", rx, ry, rw, rh, rcx, rcy);
+            }
+
+            // Background mode direct execution (zero cursor movement) with 60ms post-action escalation!
+            if (action == "press")
+            {
+                if (axOnly && liveEl == null)
+                {
+                    return MakeError(id, "ax_focus_failed");
+                }
+                string method = ExecuteLeftPressWithEscalation(liveEl, rcx, rcy, axOnly);
+                if (string.IsNullOrEmpty(method))
+                {
+                    if (axOnly) return MakeError(id, "ax_focus_failed");
+                    return MakeError(id, "no_target_window");
+                }
+                return MakeAxActReply(id, foundLive, true, method, rx, ry, rw, rh, rcx, rcy);
+            }
+
+            if (action == "set_value")
+            {
+                if (liveEl != null)
+                {
+                    if (IsElementOrAncestorPassword(liveEl))
+                    {
+                        return MakeError(id, "off_target_element");
+                    }
+                    try { liveEl.SetFocus(); } catch { }
+                    if (text.IndexOf('\n') < 0 && text.IndexOf('\r') < 0)
+                    {
+                        try
+                        {
+                            object vpObj;
+                            if (liveEl.TryGetCurrentPattern(ValuePattern.Pattern, out vpObj) && vpObj != null)
+                            {
+                                var vp = (ValuePattern)vpObj;
+                                if (!vp.Current.IsReadOnly)
+                                {
+                                    vp.SetValue(text);
+                                    return MakeAxActReply(id, foundLive, true, "uia_value", rx, ry, rw, rh, rcx, rcy);
+                                }
+                            }
+                        }
+                        catch { }
+                    }
+                }
+                if (axOnly)
+                {
+                    return MakeError(id, "ax_focus_failed");
+                }
+                var typeReq = new Dictionary<string, object>();
+                typeReq["x"] = rcx;
+                typeReq["y"] = rcy;
+                typeReq["text"] = text;
+                JsonObj bgRes = HandleBgType(id, typeReq);
+                for (int i = 0; i < bgRes.Fields.Count; i++)
+                {
+                    if (bgRes.Fields[i].Key == "ok" && bgRes.Fields[i].Value is bool && !(bool)bgRes.Fields[i].Value)
+                        return bgRes;
+                }
+                return MakeAxActReply(id, foundLive, true, "bg_type_fallback", rx, ry, rw, rh, rcx, rcy);
+            }
+
+            return MakeAxActReply(id, foundLive, false, "noop", rx, ry, rw, rh, rcx, rcy);
+        }
+
+        private static JsonObj MakeAxActReply(
+            string id,
+            bool foundLive,
+            bool performed,
+            string method,
+            int rx,
+            int ry,
+            int rw,
+            int rh,
+            double rcx,
+            double rcy)
+        {
+            return MakeOk(id)
+                .Add("found", foundLive)
+                .Add("performed", performed)
+                .Add("method", method ?? "locate")
+                .Add("x", rx)
+                .Add("y", ry)
+                .Add("w", rw)
+                .Add("h", rh)
+                .Add("cx", Math.Round(rcx, 1))
+                .Add("cy", Math.Round(rcy, 1));
+        }
+
+        // ------------------------------------------------------------------
+        // Password Guard Helpers (Hoisted to Top of bg_click & bg_type)
+        // ------------------------------------------------------------------
+        private static bool IsHwndPasswordControl(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return false;
+            try
+            {
+                string cls = GetWindowClass(hwnd);
+                if (cls.IndexOf("Edit", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    int style = GetWindowLongW(hwnd, GWL_STYLE);
+                    if ((style & ES_PASSWORD) != 0)
+                        return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private static bool IsElementOrAncestorPassword(AutomationElement el)
+        {
+            if (el == null) return false;
+            try
+            {
+                TreeWalker walker = TreeWalker.ControlViewWalker;
+                AutomationElement cur = el;
+                for (int hop = 0; hop < 3 && cur != null; hop++)
+                {
+                    try
+                    {
+                        if (cur.Current.IsPassword) return true;
+                    }
+                    catch { }
+                    try
+                    {
+                        int nh = cur.Current.NativeWindowHandle;
+                        if (nh != 0 && IsHwndPasswordControl(new IntPtr(nh)))
+                            return true;
+                    }
+                    catch { }
+                    AutomationElement parent = null;
+                    try { parent = walker.GetParent(cur); } catch { }
+                    if (parent == null || Automation.Compare(parent, AutomationElement.RootElement))
+                        break;
+                    cur = parent;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        // ------------------------------------------------------------------
+        // 4. op="bg_click" (Zero physical cursor movement + Password Guard + 60ms Escalation)
+        // ------------------------------------------------------------------
+        private static IntPtr MakeLParam(int loWord, int hiWord)
+        {
+            int packed = ((hiWord & 0xFFFF) << 16) | (loWord & 0xFFFF);
+            return new IntPtr(packed);
+        }
+
+        private static bool PointInRect(int x, int y, RECT r)
+        {
+            return x >= r.Left && x < r.Right && y >= r.Top && y < r.Bottom;
+        }
+
+        private static IntPtr FindTopLevelNonSpacediveAtPoint(int sx, int sy)
+        {
+            var pt = new POINT();
+            pt.X = sx;
+            pt.Y = sy;
+            IntPtr hit = WindowFromPoint(pt);
+            if (hit != IntPtr.Zero && !IsSpacediveWindow(hit))
+                return hit;
+
+            IntPtr found = IntPtr.Zero;
+            EnumWindows(delegate(IntPtr hWnd, IntPtr lParam)
+            {
+                if (!IsWindowVisible(hWnd) || IsIconic(hWnd) || IsWindowCloaked(hWnd))
+                    return true;
+                if (IsSpacediveWindow(hWnd))
+                    return true;
+                RECT r;
+                if (!GetWindowRect(hWnd, out r) || !PointInRect(sx, sy, r))
+                    return true;
+                string cls = GetWindowClass(hWnd);
+                if (cls == "WorkerW" || cls == "Progman")
+                    return true;
+                found = hWnd;
+                return false;
+            }, IntPtr.Zero);
+
+            return found;
+        }
+
+        private static IntPtr FindDeepestWindowAtPoint(int sx, int sy)
+        {
+            IntPtr cur = FindTopLevelNonSpacediveAtPoint(sx, sy);
+            if (cur == IntPtr.Zero) return IntPtr.Zero;
+
+            uint flags = CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT;
+            for (int guard = 0; guard < 24; guard++)
+            {
+                var clientPt = new POINT();
+                clientPt.X = sx;
+                clientPt.Y = sy;
+                if (!ScreenToClient(cur, ref clientPt)) break;
+                IntPtr child = ChildWindowFromPointEx(cur, clientPt, flags);
+                if (child == IntPtr.Zero || child == cur)
+                {
+                    child = ChildWindowFromPointEx(cur, clientPt, CWP_SKIPINVISIBLE);
+                }
+                if (child == IntPtr.Zero || child == cur)
+                    break;
+                cur = child;
+            }
+
+            IntPtr bestChild = cur;
+            long bestArea = long.MaxValue;
+            RECT curRect;
+            if (GetWindowRect(cur, out curRect) && PointInRect(sx, sy, curRect))
+            {
+                bestArea = (long)Math.Max(1, curRect.Right - curRect.Left) * Math.Max(1, curRect.Bottom - curRect.Top);
+            }
+
+            EnumChildWindows(cur, delegate(IntPtr childHwnd, IntPtr lParam)
+            {
+                if (!IsWindowVisible(childHwnd) || !IsWindowEnabled(childHwnd))
+                    return true;
+                RECT cr;
+                if (!GetWindowRect(childHwnd, out cr) || !PointInRect(sx, sy, cr))
+                    return true;
+                long w = Math.Max(1, cr.Right - cr.Left);
+                long h = Math.Max(1, cr.Bottom - cr.Top);
+                long area = w * h;
+                if (area > 0 && area <= bestArea)
+                {
+                    bestArea = area;
+                    bestChild = childHwnd;
+                }
+                return true;
+            }, IntPtr.Zero);
+
+            return bestChild;
+        }
+
+        private static AutomationElement ResolveActionableCandidateAtPoint(double x, double y, out bool hitPassword)
+        {
+            hitPassword = false;
+            try
+            {
+                AutomationElement el = AutomationElement.FromPoint(new System.Windows.Point(x, y));
+                if (el == null) return null;
+                uint pid = (uint)el.Current.ProcessId;
+                if (IsSpacedivePid(pid)) return null;
+
+                TreeWalker walker = TreeWalker.ControlViewWalker;
+                AutomationElement candidate = el;
+
+                for (int hop = 0; hop < 3 && candidate != null; hop++)
+                {
+                    bool isPwd = false;
+                    try { isPwd = candidate.Current.IsPassword; } catch { }
+                    if (isPwd)
+                    {
+                        hitPassword = true;
+                        return null;
+                    }
+
+                    object pat;
+                    if ((candidate.TryGetCurrentPattern(InvokePattern.Pattern, out pat) && pat != null) ||
+                        (candidate.TryGetCurrentPattern(TogglePattern.Pattern, out pat) && pat != null) ||
+                        (candidate.TryGetCurrentPattern(SelectionItemPattern.Pattern, out pat) && pat != null) ||
+                        (candidate.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out pat) && pat != null))
+                    {
+                        return candidate;
+                    }
+
+                    ControlType ct = candidate.Current.ControlType;
+                    if (ct == ControlType.Edit || ct == ControlType.Document || ct == ControlType.ComboBox)
+                    {
+                        return candidate;
+                    }
+
+                    if (ct != ControlType.Text && ct != ControlType.Image && ct != ControlType.Custom && ct != ControlType.Group)
+                        break;
+
+                    AutomationElement parent = walker.GetParent(candidate);
+                    if (parent == null || Automation.Compare(parent, AutomationElement.RootElement))
+                        break;
+                    int px, py, pw, ph;
+                    if (!TryUnpackRect(parent.Current.BoundingRectangle, out px, out py, out pw, out ph) || pw > 700 || ph > 240)
+                        break;
+                    candidate = parent;
+                }
+                return el;
+            }
+            catch { }
+            return null;
+        }
+
+        private static string TryUiaSingleLeftAction(double x, double y, out bool hitPassword)
+        {
+            AutomationElement candidate = ResolveActionableCandidateAtPoint(x, y, out hitPassword);
+            if (hitPassword) return null;
+            return ExecuteLeftPressWithEscalation(candidate, x, y, false);
+        }
+
+        private static JsonObj HandleBgClick(string id, Dictionary<string, object> req)
+        {
+            double x = GetDouble(req, "x", 0.0);
+            double y = GetDouble(req, "y", 0.0);
+            string button = (GetString(req, "button", "left") ?? "left").Trim().ToLowerInvariant();
+            int count = Math.Max(1, GetInt(req, "count", 1));
+
+            int sx = (int)Math.Round(x);
+            int sy = (int)Math.Round(y);
+            IntPtr hwnd = FindDeepestWindowAtPoint(sx, sy);
+            if (IsHwndPasswordControl(hwnd))
+            {
+                return MakeError(id, "off_target_element");
+            }
+
+            if (button == "left" && count == 1)
+            {
+                bool hitPwd;
+                string uiaMethod = TryUiaSingleLeftAction(x, y, out hitPwd);
+                if (hitPwd)
+                {
+                    return MakeError(id, "off_target_element");
+                }
+                if (!string.IsNullOrEmpty(uiaMethod))
+                {
+                    return MakeOk(id).Add("method", uiaMethod);
+                }
+            }
+            else
+            {
+                // Always enforce IsPassword refusal even on double/right/middle clicks!
+                bool hitPwdOther;
+                ResolveActionableCandidateAtPoint(x, y, out hitPwdOther);
+                if (hitPwdOther)
+                {
+                    return MakeError(id, "off_target_element");
+                }
+            }
+
+            if (hwnd == IntPtr.Zero)
+            {
+                return MakeError(id, "no_target_window");
+            }
+
+            var pt = new POINT();
+            pt.X = sx;
+            pt.Y = sy;
+            ScreenToClient(hwnd, ref pt);
+            IntPtr lParam = MakeLParam(pt.X, pt.Y);
+
+            string method;
+            if (button == "right")
+            {
+                if (count >= 2)
+                {
+                    PostMessageW(hwnd, WM_RBUTTONDOWN, new IntPtr(MK_RBUTTON), lParam);
+                    PostMessageW(hwnd, WM_RBUTTONUP, IntPtr.Zero, lParam);
+                    PostMessageW(hwnd, WM_RBUTTONDBLCLK, new IntPtr(MK_RBUTTON), lParam);
+                    PostMessageW(hwnd, WM_RBUTTONUP, IntPtr.Zero, lParam);
+                    method = "postmessage_right_dblclk";
+                }
+                else
+                {
+                    PostMessageW(hwnd, WM_RBUTTONDOWN, new IntPtr(MK_RBUTTON), lParam);
+                    PostMessageW(hwnd, WM_RBUTTONUP, IntPtr.Zero, lParam);
+                    method = "postmessage_right";
+                }
+            }
+            else if (button == "middle")
+            {
+                PostMessageW(hwnd, WM_MBUTTONDOWN, new IntPtr(MK_MBUTTON), lParam);
+                PostMessageW(hwnd, WM_MBUTTONUP, IntPtr.Zero, lParam);
+                method = "postmessage_middle";
+            }
+            else if (count >= 2)
+            {
+                PostMessageW(hwnd, WM_MOUSEMOVE, IntPtr.Zero, lParam);
+                PostMessageW(hwnd, WM_LBUTTONDOWN, new IntPtr(MK_LBUTTON), lParam);
+                PostMessageW(hwnd, WM_LBUTTONUP, IntPtr.Zero, lParam);
+                Thread.Sleep(25);
+                PostMessageW(hwnd, WM_LBUTTONDBLCLK, new IntPtr(MK_LBUTTON), lParam);
+                PostMessageW(hwnd, WM_LBUTTONUP, IntPtr.Zero, lParam);
+                method = "postmessage_dblclk";
+            }
+            else
+            {
+                PostSyntheticLeftClick(hwnd, sx, sy);
+                method = "postmessage_left";
+            }
+
+            return MakeOk(id).Add("method", method);
+        }
+
+        // ------------------------------------------------------------------
+        // 5. op="bg_type" (Hoisted IsPassword Refusal + Silent WM_CHAR / ValuePattern)
+        // ------------------------------------------------------------------
+        private static IntPtr ResolveFocusedTargetHwnd()
+        {
+            try
+            {
+                AutomationElement focused = AutomationElement.FocusedElement;
+                if (focused != null)
+                {
+                    uint fPid = (uint)focused.Current.ProcessId;
+                    if (!IsSpacedivePid(fPid))
+                    {
+                        int nh = focused.Current.NativeWindowHandle;
+                        if (nh != 0)
+                            return new IntPtr(nh);
+                    }
+                }
+            }
+            catch { }
+
+            IntPtr fg = GetRealForegroundWindow();
+            if (fg == IntPtr.Zero) return IntPtr.Zero;
+
+            uint pid;
+            uint tid = GetWindowThreadProcessId(fg, out pid);
+            if (tid != 0)
+            {
+                var gti = new GUITHREADINFO();
+                gti.cbSize = Marshal.SizeOf(typeof(GUITHREADINFO));
+                if (GetGUIThreadInfo(tid, ref gti))
+                {
+                    if (gti.hwndFocus != IntPtr.Zero) return gti.hwndFocus;
+                    if (gti.hwndCaret != IntPtr.Zero) return gti.hwndCaret;
+                    if (gti.hwndActive != IntPtr.Zero) return gti.hwndActive;
+                }
+            }
+
+            IntPtr editChild = IntPtr.Zero;
+            EnumChildWindows(fg, delegate(IntPtr child, IntPtr lParam)
+            {
+                if (!IsWindowVisible(child)) return true;
+                string cls = GetWindowClass(child);
+                if (cls.IndexOf("RichEdit", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    string.Equals(cls, "Edit", StringComparison.OrdinalIgnoreCase) ||
+                    cls.IndexOf("Scintilla", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    cls.IndexOf("Chrome_RenderWidgetHostHWND", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    editChild = child;
+                    return false;
+                }
+                return true;
+            }, IntPtr.Zero);
+
+            return editChild != IntPtr.Zero ? editChild : fg;
+        }
+
+        private static JsonObj HandleBgType(string id, Dictionary<string, object> req)
+        {
+            string text = GetString(req, "text", "");
+            bool replace = GetBool(req, "replace", false);
+            bool hasCoords = HasNumber(req, "x") && HasNumber(req, "y");
+
+            AutomationElement targetEl = null;
+            IntPtr targetHwnd = IntPtr.Zero;
+
+            if (hasCoords)
+            {
+                double x = GetDouble(req, "x", 0.0);
+                double y = GetDouble(req, "y", 0.0);
+                try
+                {
+                    AutomationElement el = AutomationElement.FromPoint(new System.Windows.Point(x, y));
+                    if (el != null && !IsSpacedivePid((uint)el.Current.ProcessId))
+                    {
+                        targetEl = el;
+                        // Check IsPassword BEFORE SetFocus!
+                        if (IsElementOrAncestorPassword(targetEl))
+                        {
+                            return MakeError(id, "off_target_element");
+                        }
+                        try
+                        {
+                            if (el.Current.IsKeyboardFocusable)
+                                el.SetFocus();
+                        }
+                        catch { }
+                        int nh = el.Current.NativeWindowHandle;
+                        if (nh != 0) targetHwnd = new IntPtr(nh);
+                    }
+                }
+                catch { }
+
+                if (targetHwnd == IntPtr.Zero)
+                {
+                    targetHwnd = FindDeepestWindowAtPoint((int)Math.Round(x), (int)Math.Round(y));
+                }
+            }
+            else
+            {
+                try
+                {
+                    AutomationElement el = AutomationElement.FocusedElement;
+                    if (el != null && !IsSpacedivePid((uint)el.Current.ProcessId))
+                        targetEl = el;
+                }
+                catch { }
+                targetHwnd = ResolveFocusedTargetHwnd();
+            }
+
+            // P0 Security Fix: Hoist IsPassword check unconditionally (even when replace == false!)
+            if (IsElementOrAncestorPassword(targetEl) || IsHwndPasswordControl(targetHwnd))
+            {
+                return MakeError(id, "off_target_element");
+            }
+            if (targetEl == null && targetHwnd != IntPtr.Zero && !IsHungAppWindow(targetHwnd))
+            {
+                try
+                {
+                    AutomationElement hwndEl = AutomationElement.FromHandle(targetHwnd);
+                    if (IsElementOrAncestorPassword(hwndEl))
+                    {
+                        return MakeError(id, "off_target_element");
+                    }
+                }
+                catch { }
+            }
+
+            if (replace && targetEl != null && text.IndexOf('\n') < 0 && text.IndexOf('\r') < 0)
+            {
+                try
+                {
+                    object vpObj;
+                    if (targetEl.TryGetCurrentPattern(ValuePattern.Pattern, out vpObj) && vpObj != null)
+                    {
+                        var vp = (ValuePattern)vpObj;
+                        if (!vp.Current.IsReadOnly)
+                        {
+                            vp.SetValue(text);
+                            return MakeOk(id).Add("method", "uia_value");
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            if (targetHwnd == IntPtr.Zero)
+            {
+                return MakeError(id, "no_target_window");
+            }
+
+            for (int i = 0; i < text.Length; i++)
+            {
+                char ch = text[i];
+                if (ch == '\r')
+                {
+                    if (i + 1 < text.Length && text[i + 1] == '\n')
+                        continue;
+                    ch = '\n';
+                }
+
+                if (ch == '\n')
+                {
+                    PostMessageW(targetHwnd, WM_KEYDOWN, new IntPtr(VK_RETURN), new IntPtr(0x001C0001));
+                    PostMessageW(targetHwnd, WM_KEYUP, new IntPtr(VK_RETURN), unchecked(new IntPtr((int)0xC01C0001)));
+                    if (i + 1 < text.Length)
+                        Thread.Sleep(20);
+                }
+                else if (ch == '\t')
+                {
+                    PostMessageW(targetHwnd, WM_KEYDOWN, new IntPtr(VK_TAB), new IntPtr(0x000F0001));
+                    PostMessageW(targetHwnd, WM_CHAR, new IntPtr((int)'\t'), new IntPtr(1));
+                    PostMessageW(targetHwnd, WM_KEYUP, new IntPtr(VK_TAB), unchecked(new IntPtr((int)0xC00F0001)));
+                }
+                else
+                {
+                    PostMessageW(targetHwnd, WM_CHAR, new IntPtr((int)ch), new IntPtr(1));
+                }
+            }
+
+            return MakeOk(id).Add("method", "postmessage_char");
+        }
+
+        // ------------------------------------------------------------------
+        // 5b. op="bg_scroll" (ScrollPattern -> WM_MOUSEWHEEL / WM_MOUSEHWHEEL fallback)
+        // ------------------------------------------------------------------
+        private static JsonObj HandleBgScroll(string id, Dictionary<string, object> req)
+        {
+            double x = GetDouble(req, "x", 0.0);
+            double y = GetDouble(req, "y", 0.0);
+            int dx = GetInt(req, "dx", 0);
+            int dy = GetInt(req, "dy", 0);
+
+            if (!HasNumber(req, "x") || !HasNumber(req, "y"))
+            {
+                IntPtr fg = GetRealForegroundWindow();
+                RECT r;
+                if (fg != IntPtr.Zero && GetWindowRect(fg, out r))
+                {
+                    x = (r.Left + r.Right) * 0.5;
+                    y = (r.Top + r.Bottom) * 0.5;
+                }
+            }
+
+            if (dx == 0 && dy == 0)
+            {
+                return MakeOk(id).Add("method", "noop");
+            }
+
+            // Step 1: Try UIA ScrollPattern on element at (x, y) or scrollable ancestor
+            try
+            {
+                AutomationElement cur = AutomationElement.FromPoint(new System.Windows.Point(x, y));
+                if (cur != null && !IsSpacedivePid((uint)cur.Current.ProcessId))
+                {
+                    TreeWalker walker = TreeWalker.ControlViewWalker;
+                    for (int hop = 0; hop < 10 && cur != null; hop++)
+                    {
+                        object spObj;
+                        if (cur.TryGetCurrentPattern(ScrollPattern.Pattern, out spObj) && spObj != null)
+                        {
+                            var sp = (ScrollPattern)spObj;
+                            bool canV = dy != 0 && sp.Current.VerticallyScrollable;
+                            bool canH = dx != 0 && sp.Current.HorizontallyScrollable;
+                            if (canV || canH)
+                            {
+                                double preV = canV ? sp.Current.VerticalScrollPercent : 0.0;
+                                double preH = canH ? sp.Current.HorizontalScrollPercent : 0.0;
+
+                                bool largeV = Math.Abs(dy) >= 240;
+                                bool largeH = Math.Abs(dx) >= 240;
+                                int steps = Math.Max(
+                                    canV ? Math.Max(1, Math.Min(10, (int)Math.Round(Math.Abs(dy) / (largeV ? 240.0 : 40.0)))) : 0,
+                                    canH ? Math.Max(1, Math.Min(10, (int)Math.Round(Math.Abs(dx) / (largeH ? 240.0 : 40.0)))) : 0);
+
+                                ScrollAmount vAmt = !canV ? ScrollAmount.NoAmount :
+                                    (dy > 0 ? (largeV ? ScrollAmount.LargeIncrement : ScrollAmount.SmallIncrement)
+                                            : (largeV ? ScrollAmount.LargeDecrement : ScrollAmount.SmallDecrement));
+                                ScrollAmount hAmt = !canH ? ScrollAmount.NoAmount :
+                                    (dx > 0 ? (largeH ? ScrollAmount.LargeIncrement : ScrollAmount.SmallIncrement)
+                                            : (largeH ? ScrollAmount.LargeDecrement : ScrollAmount.SmallDecrement));
+
+                                for (int s = 0; s < steps; s++)
+                                {
+                                    sp.Scroll(hAmt, vAmt);
+                                }
+
+                                double postV = canV ? sp.Current.VerticalScrollPercent : preV;
+                                double postH = canH ? sp.Current.HorizontalScrollPercent : preH;
+                                if (Math.Abs(postV - preV) > 0.01 || Math.Abs(postH - preH) > 0.01)
+                                {
+                                    return MakeOk(id).Add("method", "uia_scroll");
+                                }
+                                break;
+                            }
+                        }
+
+                        AutomationElement parent = walker.GetParent(cur);
+                        if (parent == null || Automation.Compare(parent, AutomationElement.RootElement))
+                            break;
+                        cur = parent;
+                    }
+                }
+            }
+            catch { }
+
+            // Step 2: WM_MOUSEWHEEL / WM_MOUSEHWHEEL fallback
+            int sx = (int)Math.Round(x);
+            int sy = (int)Math.Round(y);
+            IntPtr hwnd = FindDeepestWindowAtPoint(sx, sy);
+            if (hwnd == IntPtr.Zero)
+            {
+                return MakeError(id, "no_target_window");
+            }
+
+            IntPtr lp = MakeLParam(sx, sy);
+            if (dy != 0)
+            {
+                int linesY = -(int)Math.Round(dy / 40.0);
+                if (linesY == 0) linesY = dy > 0 ? -1 : 1;
+                int wheelY = Math.Max(-30000, Math.Min(30000, linesY * WHEEL_DELTA));
+                IntPtr wpY = new IntPtr((wheelY & 0xFFFF) << 16);
+                PostMessageW(hwnd, WM_MOUSEWHEEL, wpY, lp);
+            }
+            if (dx != 0)
+            {
+                int linesX = (int)Math.Round(dx / 40.0);
+                if (linesX == 0) linesX = dx > 0 ? 1 : -1;
+                int wheelX = Math.Max(-30000, Math.Min(30000, linesX * WHEEL_DELTA));
+                IntPtr wpX = new IntPtr((wheelX & 0xFFFF) << 16);
+                PostMessageW(hwnd, WM_MOUSEHWHEEL, wpX, lp);
+            }
+
+            return MakeOk(id).Add("method", "postmessage_wheel");
+        }
+
+        // ------------------------------------------------------------------
+        // 5c. op="selected_text" (Highlighted text via TextPattern.GetSelection())
+        // ------------------------------------------------------------------
+        private static string TryReadTextPatternSelection(AutomationElement el)
+        {
+            if (el == null) return null;
+            if (IsElementOrAncestorPassword(el)) return "";
+            try
+            {
+                object tpObj;
+                if (el.TryGetCurrentPattern(TextPattern.Pattern, out tpObj) && tpObj != null)
+                {
+                    System.Windows.Automation.Text.TextPatternRange[] ranges = ((TextPattern)tpObj).GetSelection();
+                    if (ranges != null && ranges.Length > 0)
+                    {
+                        var sb = new StringBuilder();
+                        for (int i = 0; i < ranges.Length; i++)
+                        {
+                            if (ranges[i] == null) continue;
+                            string piece = ranges[i].GetText(4096) ?? "";
+                            if (piece.Length > 0)
+                            {
+                                if (sb.Length > 0) sb.Append('\n');
+                                sb.Append(piece);
+                            }
+                        }
+                        if (sb.Length > 4000) sb.Length = 4000;
+                        return sb.ToString();
+                    }
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        private static JsonObj HandleSelectedText(string id, Dictionary<string, object> req)
+        {
+            string selected = "";
+            try
+            {
+                if (HasNumber(req, "x") && HasNumber(req, "y"))
+                {
+                    double x = GetDouble(req, "x", 0.0);
+                    double y = GetDouble(req, "y", 0.0);
+                    AutomationElement hit = AutomationElement.FromPoint(new System.Windows.Point(x, y));
+                    if (hit != null && !IsSpacedivePid((uint)hit.Current.ProcessId))
+                    {
+                        string s = TryReadTextPatternSelection(hit);
+                        if (!string.IsNullOrEmpty(s)) selected = s;
+                    }
+                }
+
+                if (string.IsNullOrEmpty(selected))
+                {
+                    IntPtr fg = GetRealForegroundWindow();
+                    if (fg != IntPtr.Zero && !IsHungAppWindow(fg))
+                    {
+                        AutomationElement focused = AutomationElement.FocusedElement;
+                        if (focused != null && !IsSpacedivePid((uint)focused.Current.ProcessId))
+                        {
+                            string s = TryReadTextPatternSelection(focused);
+                            if (s != null)
+                            {
+                                selected = s;
+                            }
+                            else
+                            {
+                                TreeWalker walker = TreeWalker.ControlViewWalker;
+                                AutomationElement parent = walker.GetParent(focused);
+                                if (parent != null && !Automation.Compare(parent, AutomationElement.RootElement))
+                                {
+                                    string ps = TryReadTextPatternSelection(parent);
+                                    if (!string.IsNullOrEmpty(ps)) selected = ps;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            return MakeOk(id).Add("text", selected ?? "");
+        }
+
+        // ------------------------------------------------------------------
+        // 5d. op="find_window" (Non-Activating Window Lookup for Private Mode!)
+        // ------------------------------------------------------------------
+        private static JsonObj HandleFindWindow(string id, Dictionary<string, object> req)
+        {
+            string text = GetString(req, "text", "");
+            if (string.IsNullOrEmpty(text)) text = GetString(req, "target", "");
+            if (string.IsNullOrEmpty(text)) text = GetString(req, "name", "");
+            text = (text ?? "").Trim().Trim('"');
+            if (string.IsNullOrEmpty(text))
+            {
+                return MakeError(id, "window_not_found");
+            }
+
+            string matchedTitle;
+            IntPtr hwnd = FindExistingMatchingWindow(text, true, out matchedTitle);
+            if (hwnd == IntPtr.Zero)
+            {
+                hwnd = FindExistingMatchingWindow(text, false, out matchedTitle);
+            }
+            if (hwnd == IntPtr.Zero)
+            {
+                return MakeError(id, "window_not_found");
+            }
+
+            int wx = 0, wy = 0, ww = 0, wh = 0;
+            RECT wr;
+            if (GetWindowRect(hwnd, out wr))
+            {
+                wx = wr.Left;
+                wy = wr.Top;
+                ww = Math.Max(0, wr.Right - wr.Left);
+                wh = Math.Max(0, wr.Bottom - wr.Top);
+            }
+
+            // NEVER call ForceForegroundWindow here — keeps window silently in background!
+            return MakeOk(id)
+                .Add("hwnd", (long)hwnd)
+                .Add("title", matchedTitle ?? "")
+                .Add("rect", new List<object>(4) { wx, wy, ww, wh })
+                .Add("minimized", IsIconic(hwnd));
+        }
+
+        // ------------------------------------------------------------------
+        // 6. op="open" (Locked-Down App & Folder Switcher / Launcher)
+        // ------------------------------------------------------------------
+        private static readonly Dictionary<string, string[]> KnownProcessStems = InitKnownProcessStems();
+        private static readonly Dictionary<string, string> KnownAppAliases = InitKnownAppAliases();
+        private static readonly HashSet<string> BlockedFileExtensions = InitBlockedFileExtensions();
+
+        private static HashSet<string> InitBlockedFileExtensions()
+        {
+            var s = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            string[] exts = new string[]
+            {
+                ".bat", ".cmd", ".ps1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh",
+                ".hta", ".reg", ".msi", ".msp", ".exe", ".scr", ".com", ".pif", ".cpl", ".jar"
+            };
+            for (int i = 0; i < exts.Length; i++) s.Add(exts[i]);
+            return s;
+        }
+
+        private static Dictionary<string, string[]> InitKnownProcessStems()
+        {
+            var d = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase);
+            d["notepad"] = new string[] { "notepad" };
+            d["calculator"] = new string[] { "calculatorapp", "calc", "win32calc" };
+            d["calc"] = new string[] { "calculatorapp", "calc", "win32calc" };
+            d["paint"] = new string[] { "mspaint" };
+            d["mspaint"] = new string[] { "mspaint" };
+            d["explorer"] = new string[] { "explorer" };
+            d["file explorer"] = new string[] { "explorer" };
+            d["files"] = new string[] { "explorer" };
+            d["cmd"] = new string[] { "cmd" };
+            d["command prompt"] = new string[] { "cmd" };
+            d["powershell"] = new string[] { "powershell", "pwsh" };
+            d["terminal"] = new string[] { "windowsterminal", "wt" };
+            d["windows terminal"] = new string[] { "windowsterminal", "wt" };
+            d["wt"] = new string[] { "windowsterminal", "wt" };
+            d["settings"] = new string[] { "systemsettings" };
+            d["task manager"] = new string[] { "taskmgr" };
+            d["taskmgr"] = new string[] { "taskmgr" };
+            d["chrome"] = new string[] { "chrome" };
+            d["google chrome"] = new string[] { "chrome" };
+            d["edge"] = new string[] { "msedge" };
+            d["microsoft edge"] = new string[] { "msedge" };
+            d["msedge"] = new string[] { "msedge" };
+            d["code"] = new string[] { "code" };
+            d["vscode"] = new string[] { "code" };
+            d["vs code"] = new string[] { "code" };
+            d["visual studio code"] = new string[] { "code" };
+            d["spotify"] = new string[] { "spotify" };
+            d["telegram"] = new string[] { "telegram" };
+            d["discord"] = new string[] { "discord" };
+            d["whatsapp"] = new string[] { "whatsapp" };
+            return d;
+        }
+
+        private static Dictionary<string, string> InitKnownAppAliases()
+        {
+            var d = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            d["notepad"] = "notepad.exe";
+            d["calculator"] = "calc.exe";
+            d["calc"] = "calc.exe";
+            d["paint"] = "mspaint.exe";
+            d["mspaint"] = "mspaint.exe";
+            d["explorer"] = "explorer.exe";
+            d["file explorer"] = "explorer.exe";
+            d["files"] = "explorer.exe";
+            d["terminal"] = "wt.exe";
+            d["windows terminal"] = "wt.exe";
+            d["wt"] = "wt.exe";
+            d["settings"] = "ms-settings:";
+            d["windows settings"] = "ms-settings:";
+            d["chrome"] = "chrome.exe";
+            d["google chrome"] = "chrome.exe";
+            d["edge"] = "msedge.exe";
+            d["microsoft edge"] = "msedge.exe";
+            d["msedge"] = "msedge.exe";
+            d["code"] = "code";
+            d["vscode"] = "code";
+            d["vs code"] = "code";
+            d["visual studio code"] = "code";
+            d["control panel"] = "control.exe";
+            d["snipping tool"] = "snippingtool.exe";
+            return d;
+        }
+
+        internal static bool IsRefusedOpenPath(string rawText)
+        {
+            if (string.IsNullOrEmpty(rawText)) return false;
+            string q = rawText.Trim().Trim('"');
+            if (string.IsNullOrEmpty(q)) return false;
+
+            // 1. Refuse all UNC paths (raw or after %ENV% expansion) to block SMB/NTLM hash leaks & remote execution
+            if (q.StartsWith(@"\\", StringComparison.Ordinal) || q.StartsWith("//", StringComparison.Ordinal))
+                return true;
+
+            string expanded = Environment.ExpandEnvironmentVariables(q);
+            if (expanded.StartsWith(@"\\", StringComparison.Ordinal) || expanded.StartsWith("//", StringComparison.Ordinal))
+                return true;
+
+            string userHome = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            if (expanded.StartsWith(@"~\", StringComparison.Ordinal) || expanded.StartsWith("~/", StringComparison.Ordinal))
+            {
+                expanded = Path.Combine(userHome, expanded.Substring(2));
+            }
+
+            // Skip explicit non-drive URI schemes (handled by ValidateExplicitUriScheme)
+            int colon = q.IndexOf(':');
+            if (colon > 1 && q.IndexOf('\\') < 0)
+            {
+                bool validSchemeChars = true;
+                for (int i = 0; i < colon; i++)
+                {
+                    char c = q[i];
+                    bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                              (i > 0 && ((c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'));
+                    if (!ok) { validSchemeChars = false; break; }
+                }
+                if (validSchemeChars)
+                    return false;
+            }
+
+            // 2. Check if input is passed as a filesystem path (contains '\', '/', or drive 'X:')
+            bool hasPathSyntax = q.IndexOf('\\') >= 0 || q.IndexOf('/') >= 0 ||
+                                 expanded.IndexOf('\\') >= 0 || expanded.IndexOf('/') >= 0 ||
+                                 (q.Length >= 2 && q[1] == ':') || (expanded.Length >= 2 && expanded[1] == ':');
+
+            if (hasPathSyntax)
+            {
+                // Allow ONLY existing local directories (never file paths or executable/script paths!)
+                try
+                {
+                    if (Path.IsPathRooted(expanded) && Directory.Exists(expanded) && !File.Exists(expanded))
+                        return false;
+                }
+                catch { }
+                return true;
+            }
+
+            // 3. Refuse bare script / installer / executable extensions (except bare allowlisted app stems without extension)
+            try
+            {
+                string ext = Path.GetExtension(q);
+                if (!string.IsNullOrEmpty(ext) && BlockedFileExtensions.Contains(ext))
+                {
+                    return true;
+                }
+            }
+            catch { }
+
+            return false;
+        }
+
+        private static string ResolveExistingDirectoryOnly(string rawText)
+        {
+            if (string.IsNullOrEmpty(rawText)) return null;
+            string q = rawText.Trim().Trim('"');
+            if (IsRefusedOpenPath(q)) return null;
+
+            string ql = q.ToLowerInvariant();
+            string userHome = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+
+            if (ql == "downloads" || ql == "download")
+                return Path.Combine(userHome, "Downloads");
+            if (ql == "documents" || ql == "my documents")
+                return Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+            if (ql == "desktop")
+                return Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+            if (ql == "pictures" || ql == "photos")
+                return Environment.GetFolderPath(Environment.SpecialFolder.MyPictures);
+            if (ql == "music")
+                return Environment.GetFolderPath(Environment.SpecialFolder.MyMusic);
+            if (ql == "videos")
+                return Environment.GetFolderPath(Environment.SpecialFolder.MyVideos);
+
+            string expanded = Environment.ExpandEnvironmentVariables(q);
+            if (expanded.StartsWith(@"~\", StringComparison.Ordinal) || expanded.StartsWith("~/", StringComparison.Ordinal))
+            {
+                expanded = Path.Combine(userHome, expanded.Substring(2));
+            }
+
+            if (expanded.StartsWith(@"\\", StringComparison.Ordinal) || expanded.StartsWith("//", StringComparison.Ordinal))
+                return null;
+
+            try
+            {
+                if (Path.IsPathRooted(expanded) && Directory.Exists(expanded) && !File.Exists(expanded))
+                    return expanded;
+            }
+            catch { }
+
+            return null;
+        }
+
+        private static bool ContainsWordIgnoreCase(string haystack, string needle)
+        {
+            if (string.IsNullOrEmpty(haystack) || string.IsNullOrEmpty(needle)) return false;
+            int pos = 0;
+            while (pos <= haystack.Length - needle.Length)
+            {
+                int idx = haystack.IndexOf(needle, pos, StringComparison.OrdinalIgnoreCase);
+                if (idx < 0) return false;
+                bool leftOk = (idx == 0) || !char.IsLetterOrDigit(haystack[idx - 1]);
+                int end = idx + needle.Length;
+                bool rightOk = (end >= haystack.Length) || !char.IsLetterOrDigit(haystack[end]);
+                if (leftOk && rightOk) return true;
+                pos = idx + 1;
+            }
+            return false;
+        }
+
+        private static IntPtr FindExistingMatchingWindow(string rawQuery, out string matchedTitle)
+        {
+            return FindExistingMatchingWindow(rawQuery, false, out matchedTitle);
+        }
+
+        private static IntPtr FindExistingMatchingWindow(string rawQuery, bool excludeIconic, out string matchedTitle)
+        {
+            matchedTitle = "";
+            string q = (rawQuery ?? "").Trim().Trim('"');
+            if (string.IsNullOrEmpty(q)) return IntPtr.Zero;
+            if (q.IndexOf('\\') >= 0 || q.IndexOf('/') >= 0) return IntPtr.Zero;
+            if (q.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                q = q.Substring(0, q.Length - 4);
+
+            string[] mappedStems;
+            bool hasMappedStems = KnownProcessStems.TryGetValue(q, out mappedStems);
+
+            IntPtr bestHwnd = IntPtr.Zero;
+            string bestTitle = "";
+            int bestScore = 0;
+
+            EnumWindows(delegate(IntPtr hWnd, IntPtr lParam)
+            {
+                if (!IsWindowVisible(hWnd))
+                    return true;
+                bool iconic = IsIconic(hWnd);
+                if (excludeIconic && iconic)
+                    return true;
+                if (!iconic && IsWindowCloaked(hWnd))
+                    return true;
+                if (IsSpacediveWindow(hWnd))
+                    return true;
+
+                string title = GetWindowTitle(hWnd);
+                if (string.IsNullOrEmpty(title))
+                    return true;
+                string cls = GetWindowClass(hWnd);
+                if (IsIgnoredShellWindow(hWnd, title, cls))
+                    return true;
+
+                uint pid;
+                GetWindowThreadProcessId(hWnd, out pid);
+                string proc = ResolveWindowProcessBaseName(hWnd, ref pid);
+
+                if (string.Equals(proc, "explorer", StringComparison.OrdinalIgnoreCase) &&
+                    cls != "CabinetWClass" && cls != "ExploreWClass")
+                {
+                    return true;
+                }
+
+                int score = 0;
+                bool isUwpHost = string.Equals(proc, "ApplicationFrameHost", StringComparison.OrdinalIgnoreCase);
+
+                if (hasMappedStems)
+                {
+                    for (int i = 0; i < mappedStems.Length; i++)
+                    {
+                        if (string.Equals(proc, mappedStems[i], StringComparison.OrdinalIgnoreCase))
+                        {
+                            score = 100;
+                            break;
+                        }
+                    }
+                    if (score == 0 && isUwpHost)
+                    {
+                        if (string.Equals(title, q, StringComparison.OrdinalIgnoreCase) || ContainsWordIgnoreCase(title, q))
+                            score = 95;
+                    }
+                }
+                else
+                {
+                    if (string.Equals(proc, q, StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(title, q, StringComparison.OrdinalIgnoreCase))
+                    {
+                        score = 100;
+                    }
+                    else if (q.Length >= 3 && ContainsWordIgnoreCase(proc, q))
+                    {
+                        score = 90;
+                    }
+                    else if (q.Length >= 3 && ContainsWordIgnoreCase(title, q))
+                    {
+                        score = 80;
+                    }
+                    else if (q.Length >= 4 && title.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        score = 70;
+                    }
+                }
+
+                if (score > 0)
+                {
+                    if (!IsIconic(hWnd))
+                    {
+                        RECT mr;
+                        if (GetWindowRect(hWnd, out mr) && (mr.Right - mr.Left) >= 64 && (mr.Bottom - mr.Top) >= 48)
+                        {
+                            score += 35; // Strongly prefer non-minimized windows over minimized (-32000,-32000) windows!
+                        }
+                    }
+                }
+
+                if (score > bestScore)
+                {
+                    bestScore = score;
+                    bestHwnd = hWnd;
+                    bestTitle = title;
+                    if (bestScore >= 135)
+                        return false;
+                }
+                return true;
+            }, IntPtr.Zero);
+
+            matchedTitle = bestTitle;
+            return bestHwnd;
+        }
+
+        private static void ForceForegroundWindow(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return;
+            try
+            {
+                if (IsIconic(hwnd))
+                {
+                    ShowWindow(hwnd, SW_RESTORE);
+                }
+
+                if (SetForegroundWindow(hwnd) && GetForegroundWindow() == hwnd)
+                    return;
+
+                IntPtr curFg = GetForegroundWindow();
+                if (curFg != IntPtr.Zero && IsHungAppWindow(curFg))
+                {
+                    BringWindowToTop(hwnd);
+                    SetForegroundWindow(hwnd);
+                    return;
+                }
+
+                uint curTid = GetCurrentThreadId();
+                uint fgPid, targetPid;
+                uint fgTid = curFg != IntPtr.Zero ? GetWindowThreadProcessId(curFg, out fgPid) : 0;
+                uint targetTid = GetWindowThreadProcessId(hwnd, out targetPid);
+
+                bool attachedFg = false;
+                bool attachedTarget = false;
+                try
+                {
+                    if (fgTid != 0 && fgTid != curTid)
+                        attachedFg = AttachThreadInput(curTid, fgTid, true);
+                    if (targetTid != 0 && targetTid != curTid && targetTid != fgTid)
+                        attachedTarget = AttachThreadInput(curTid, targetTid, true);
+
+                    BringWindowToTop(hwnd);
+                    SetForegroundWindow(hwnd);
+                }
+                finally
+                {
+                    if (attachedTarget) AttachThreadInput(curTid, targetTid, false);
+                    if (attachedFg) AttachThreadInput(curTid, fgTid, false);
+                }
+
+                if (GetForegroundWindow() != hwnd)
+                {
+                    SwitchToThisWindow(hwnd, true);
+                }
+            }
+            catch { }
+        }
+
+        private static string FindExecutableInPath(string exeName)
+        {
+            if (string.IsNullOrEmpty(exeName)) return null;
+            if (exeName.EndsWith(":", StringComparison.Ordinal)) return exeName;
+            // Never accept paths with slashes or colons in FindExecutableInPath!
+            if (exeName.IndexOf('\\') >= 0 || exeName.IndexOf('/') >= 0 || exeName.IndexOf(':') >= 0)
+                return null;
+
+            var candidates = new List<string>();
+            if (exeName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            {
+                candidates.Add(exeName);
+            }
+            else
+            {
+                candidates.Add(exeName + ".exe");
+            }
+
+            var searchDirs = new List<string>();
+            try { searchDirs.Add(Environment.SystemDirectory); } catch { }
+            try { searchDirs.Add(Environment.GetFolderPath(Environment.SpecialFolder.Windows)); } catch { }
+            try
+            {
+                string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                if (!string.IsNullOrEmpty(localAppData))
+                {
+                    searchDirs.Add(Path.Combine(localAppData, @"Microsoft\WindowsApps"));
+                    searchDirs.Add(Path.Combine(localAppData, @"Programs\Microsoft VS Code"));
+                }
+            }
+            catch { }
+
+            try
+            {
+                string pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+                string pfx86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
+                if (!string.IsNullOrEmpty(pf))
+                {
+                    searchDirs.Add(Path.Combine(pf, @"Google\Chrome\Application"));
+                    searchDirs.Add(Path.Combine(pf, @"Microsoft\Edge\Application"));
+                    searchDirs.Add(Path.Combine(pf, @"Microsoft VS Code"));
+                }
+                if (!string.IsNullOrEmpty(pfx86))
+                {
+                    searchDirs.Add(Path.Combine(pfx86, @"Google\Chrome\Application"));
+                    searchDirs.Add(Path.Combine(pfx86, @"Microsoft\Edge\Application"));
+                }
+            }
+            catch { }
+
+            string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
+            string[] parts = pathEnv.Split(';');
+            for (int i = 0; i < parts.Length; i++)
+            {
+                string p = parts[i].Trim().Trim('"');
+                if (!string.IsNullOrEmpty(p) && !p.StartsWith(@"\\", StringComparison.Ordinal))
+                    searchDirs.Add(p);
+            }
+
+            for (int d = 0; d < searchDirs.Count; d++)
+            {
+                string dir = searchDirs[d];
+                if (string.IsNullOrEmpty(dir)) continue;
+                for (int c = 0; c < candidates.Count; c++)
+                {
+                    try
+                    {
+                        string full = Path.Combine(dir, candidates[c]);
+                        if (File.Exists(full))
+                            return full;
+                    }
+                    catch { }
+                }
+            }
+            return null;
+        }
+
+        private static string LookupRegistryAppPaths(string query)
+        {
+            if (string.IsNullOrEmpty(query)) return null;
+            if (query.IndexOf('\\') >= 0 || query.IndexOf('/') >= 0 || query.IndexOf(':') >= 0)
+                return null;
+
+            string stem = query.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+                ? query.Substring(0, query.Length - 4)
+                : query;
+            string exeKey = stem + ".exe";
+
+            RegistryKey[] roots = new RegistryKey[] { Registry.CurrentUser, Registry.LocalMachine };
+            const string SubPath = @"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths";
+
+            for (int r = 0; r < roots.Length; r++)
+            {
+                try
+                {
+                    using (RegistryKey baseKey = roots[r].OpenSubKey(SubPath, false))
+                    {
+                        if (baseKey == null) continue;
+                        using (RegistryKey sk = baseKey.OpenSubKey(exeKey, false) ?? baseKey.OpenSubKey(query, false))
+                        {
+                            if (sk != null)
+                            {
+                                string val = Convert.ToString(sk.GetValue(null), CultureInfo.InvariantCulture);
+                                if (!string.IsNullOrEmpty(val))
+                                {
+                                    val = Environment.ExpandEnvironmentVariables(val.Trim().Trim('"'));
+                                    if (!val.StartsWith(@"\\", StringComparison.Ordinal) && File.Exists(val))
+                                        return val;
+                                }
+                            }
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            if (stem.Length >= 3)
+            {
+                for (int r = 0; r < roots.Length; r++)
+                {
+                    try
+                    {
+                        using (RegistryKey baseKey = roots[r].OpenSubKey(SubPath, false))
+                        {
+                            if (baseKey == null) continue;
+                            string[] names = baseKey.GetSubKeyNames();
+                            for (int i = 0; i < names.Length; i++)
+                            {
+                                string subStem = Path.GetFileNameWithoutExtension(names[i]) ?? "";
+                                if (string.Equals(subStem, stem, StringComparison.OrdinalIgnoreCase) ||
+                                    (stem.Length >= 4 && subStem.IndexOf(stem, StringComparison.OrdinalIgnoreCase) >= 0))
+                                {
+                                    using (RegistryKey sk = baseKey.OpenSubKey(names[i], false))
+                                    {
+                                        if (sk == null) continue;
+                                        string val = Convert.ToString(sk.GetValue(null), CultureInfo.InvariantCulture);
+                                        if (!string.IsNullOrEmpty(val))
+                                        {
+                                            val = Environment.ExpandEnvironmentVariables(val.Trim().Trim('"'));
+                                            if (!val.StartsWith(@"\\", StringComparison.Ordinal) && File.Exists(val))
+                                                return val;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    catch { }
+                }
+            }
+
+            return null;
+        }
+
+        private static void CollectStartMenuShortcuts(string dir, List<string> outFiles, int depth)
+        {
+            if (depth > 6 || string.IsNullOrEmpty(dir)) return;
+            try
+            {
+                if (!Directory.Exists(dir)) return;
+                string[] lnks = Directory.GetFiles(dir, "*.lnk");
+                for (int i = 0; i < lnks.Length; i++) outFiles.Add(lnks[i]);
+            }
+            catch { }
+
+            try
+            {
+                string[] subDirs = Directory.GetDirectories(dir);
+                for (int i = 0; i < subDirs.Length; i++)
+                    CollectStartMenuShortcuts(subDirs[i], outFiles, depth + 1);
+            }
+            catch { }
+        }
+
+        private static string LookupStartMenuShortcut(string query)
+        {
+            if (string.IsNullOrEmpty(query)) return null;
+            if (query.IndexOf('\\') >= 0 || query.IndexOf('/') >= 0 || query.IndexOf(':') >= 0)
+                return null;
+
+            var shortcuts = new List<string>(256);
+            try { CollectStartMenuShortcuts(Environment.GetFolderPath(Environment.SpecialFolder.StartMenu), shortcuts, 0); } catch { }
+            try { CollectStartMenuShortcuts(Environment.GetFolderPath(Environment.SpecialFolder.CommonStartMenu), shortcuts, 0); } catch { }
+
+            string bestPath = null;
+            int bestScore = 0;
+
+            for (int i = 0; i < shortcuts.Count; i++)
+            {
+                string full = shortcuts[i];
+                string name = Path.GetFileNameWithoutExtension(full) ?? "";
+                if (string.IsNullOrEmpty(name)) continue;
+                if (name.IndexOf("uninstall", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+
+                int score = 0;
+                if (string.Equals(name, query, StringComparison.OrdinalIgnoreCase))
+                    score = 100;
+                else if (name.StartsWith(query, StringComparison.OrdinalIgnoreCase))
+                    score = 88;
+                else if (query.Length >= 3 && ContainsWordIgnoreCase(name, query))
+                    score = 80;
+                else if (query.Length >= 4 && name.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0)
+                    score = 65;
+
+                if (score > bestScore)
+                {
+                    bestScore = score;
+                    bestPath = full;
+                    if (bestScore == 100) break;
+                }
+            }
+
+            return bestPath;
+        }
+
+        internal static string ResolveAppTarget(string rawQuery)
+        {
+            if (string.IsNullOrEmpty(rawQuery)) return null;
+            string q = rawQuery.Trim().Trim('"');
+            if (string.IsNullOrEmpty(q)) return null;
+
+            if (IsRefusedOpenPath(q))
+                return null;
+
+            string dirTarget = ResolveExistingDirectoryOnly(q);
+            if (!string.IsNullOrEmpty(dirTarget))
+                return dirTarget;
+
+            string aliasTarget;
+            if (KnownAppAliases.TryGetValue(q, out aliasTarget))
+            {
+                if (aliasTarget.EndsWith(":", StringComparison.Ordinal))
+                    return aliasTarget;
+
+                if (string.Equals(aliasTarget, "code", StringComparison.OrdinalIgnoreCase))
+                {
+                    string codeExe = FindExecutableInPath("Code.exe");
+                    if (!string.IsNullOrEmpty(codeExe)) return codeExe;
+                }
+
+                string foundAlias = FindExecutableInPath(aliasTarget) ?? LookupRegistryAppPaths(aliasTarget);
+                if (!string.IsNullOrEmpty(foundAlias))
+                    return foundAlias;
+            }
+
+            string regPath = LookupRegistryAppPaths(q);
+            if (!string.IsNullOrEmpty(regPath))
+                return regPath;
+
+            string lnkPath = LookupStartMenuShortcut(q);
+            if (!string.IsNullOrEmpty(lnkPath))
+                return lnkPath;
+
+            return null;
+        }
+
+        internal static string ValidateExplicitUriScheme(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return null;
+            int colon = text.IndexOf(':');
+            if (colon <= 1) return null; // drive letter like C:\ or no scheme
+            for (int i = 0; i < colon; i++)
+            {
+                char c = text[i];
+                bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                          (i > 0 && ((c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'));
+                if (!ok) return null;
+            }
+            string scheme = text.Substring(0, colon).ToLowerInvariant();
+            if (scheme == "ms-settings")
+            {
+                if (string.Equals(text, "ms-settings:", StringComparison.OrdinalIgnoreCase))
+                    return "VALID_URI";
+                // Allow simple ms-settings:page-slug without spaces/slashes/quotes
+                string rest = text.Substring(colon + 1);
+                for (int i = 0; i < rest.Length; i++)
+                {
+                    char c = rest[i];
+                    bool okSlug = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_';
+                    if (!okSlug) return "open_scheme_refused";
+                }
+                return "VALID_URI";
+            }
+            if (scheme != "http" && scheme != "https" && scheme != "mailto")
+            {
+                return "open_scheme_refused";
+            }
+            for (int i = 0; i < text.Length; i++)
+            {
+                char c = text[i];
+                if (c <= 32 || c == '"' || c == '<' || c == '>' || c == '\\')
+                    return "open_invalid_url";
+            }
+            Uri parsedUri;
+            if (!Uri.TryCreate(text, UriKind.Absolute, out parsedUri))
+                return "open_invalid_url";
+            if ((scheme == "http" || scheme == "https") && string.IsNullOrEmpty(parsedUri.Host))
+                return "open_invalid_url";
+            return "VALID_URI";
+        }
+
+        private static JsonObj HandleOpen(string id, Dictionary<string, object> req)
+        {
+            string text = GetString(req, "text", "");
+            if (string.IsNullOrEmpty(text)) text = GetString(req, "target", "");
+            if (string.IsNullOrEmpty(text)) text = GetString(req, "name", "");
+            text = (text ?? "").Trim().Trim('"');
+            if (string.IsNullOrEmpty(text))
+            {
+                return MakeError(id, "open_not_found");
+            }
+
+            // 0. Hard-refuse UNC paths (\\server\share) and arbitrary file/script/executable paths
+            if (IsRefusedOpenPath(text))
+            {
+                return MakeError(id, "open_path_refused");
+            }
+
+            // 1. Validated URI guard (allow http, https, mailto, ms-settings:; refuse file://, javascript:, etc.)
+            string uriStatus = ValidateExplicitUriScheme(text);
+            if (uriStatus != null)
+            {
+                if (uriStatus != "VALID_URI")
+                    return MakeError(id, uriStatus);
+                try
+                {
+                    var psiUri = new ProcessStartInfo(text);
+                    psiUri.UseShellExecute = true;
+                    using (Process p = Process.Start(psiUri)) { }
+                    return MakeOk(id).Add("switched", false).Add("resolved", text);
+                }
+                catch
+                {
+                    return MakeError(id, "open_invalid_url");
+                }
+            }
+
+            // 2. Existing local directories & folder aliases ONLY (never raw files!)
+            string existingDir = ResolveExistingDirectoryOnly(text);
+            if (!string.IsNullOrEmpty(existingDir))
+            {
+                try
+                {
+                    if (Directory.Exists(existingDir))
+                    {
+                        string winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+                        string explorerExe = Path.Combine(winDir, "explorer.exe");
+                        if (!File.Exists(explorerExe)) explorerExe = "explorer.exe";
+                        var psiDir = new ProcessStartInfo(explorerExe, "\"" + existingDir + "\"");
+                        psiDir.UseShellExecute = false;
+                        using (Process p = Process.Start(psiDir)) { }
+                        return MakeOk(id).Add("switched", false).Add("resolved", existingDir);
+                    }
+                }
+                catch
+                {
+                    return MakeError(id, "open_not_found");
+                }
+            }
+
+            // 3. Search existing visible top-level windows (excluding Spacedive)
+            string matchedTitle;
+            IntPtr existingHwnd = FindExistingMatchingWindow(text, out matchedTitle);
+            if (existingHwnd != IntPtr.Zero)
+            {
+                ForceForegroundWindow(existingHwnd);
+                return MakeOk(id).Add("switched", true).Add("resolved", matchedTitle);
+            }
+
+            // 4. Resolve allowlisted app aliases, Registry App Paths, Start Menu .lnk shortcuts
+            string resolved = ResolveAppTarget(text);
+            if (string.IsNullOrEmpty(resolved))
+            {
+                return MakeError(id, "open_not_found");
+            }
+
+            try
+            {
+                var psi = new ProcessStartInfo(resolved);
+                psi.UseShellExecute = true;
+                using (Process p = Process.Start(psi)) { }
+                return MakeOk(id).Add("switched", false).Add("resolved", resolved);
+            }
+            catch
+            {
+                return MakeError(id, "open_not_found");
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // 7. op="clipboard_png" (Runs on [STAThread] main thread)
+        // ------------------------------------------------------------------
+        private static System.Drawing.Bitmap DecodeBase64PngToBitmap(string b64)
+        {
+            if (string.IsNullOrEmpty(b64)) return null;
+            string clean = b64.Trim();
+            int comma = clean.IndexOf(',');
+            if (comma >= 0 && clean.StartsWith("data:image", StringComparison.OrdinalIgnoreCase))
+            {
+                clean = clean.Substring(comma + 1);
+            }
+            byte[] raw = Convert.FromBase64String(clean);
+            using (var ms = new MemoryStream(raw))
+            using (System.Drawing.Image img = System.Drawing.Image.FromStream(ms))
+            {
+                return new System.Drawing.Bitmap(img);
+            }
+        }
+
+        private static JsonObj HandleClipboardPngOnSta(string id, Dictionary<string, object> req)
+        {
+            string b64 = GetString(req, "png_b64", "");
+            if (string.IsNullOrEmpty(b64))
+                return MakeError(id, "missing_png_b64");
+
+            try
+            {
+                using (System.Drawing.Bitmap bmp = DecodeBase64PngToBitmap(b64))
+                {
+                    if (bmp == null || bmp.Width <= 0 || bmp.Height <= 0)
+                        return MakeError(id, "invalid_png");
+
+                    Exception lastErr = null;
+                    for (int attempt = 0; attempt < 5; attempt++)
+                    {
+                        try
+                        {
+                            System.Windows.Forms.Clipboard.SetImage(bmp);
+                            lastErr = null;
+                            break;
+                        }
+                        catch (Exception ex)
+                        {
+                            lastErr = ex;
+                            Thread.Sleep(20);
+                        }
+                    }
+
+                    if (lastErr != null)
+                        return MakeError(id, "clipboard_busy: " + lastErr.Message);
+
+                    return MakeOk(id).Add("width", bmp.Width).Add("height", bmp.Height);
+                }
+            }
+            catch (Exception ex)
+            {
+                return MakeError(id, "invalid_png: " + ex.Message);
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // Selftest (--selftest)
+        // ------------------------------------------------------------------
+        private static bool GetJsonBoolField(JsonObj obj, string key)
+        {
+            if (obj == null) return false;
+            for (int i = 0; i < obj.Fields.Count; i++)
+            {
+                if (obj.Fields[i].Key == key && obj.Fields[i].Value is bool)
+                    return (bool)obj.Fields[i].Value;
+            }
+            return false;
+        }
+
+        private static bool HasJsonField(JsonObj obj, string key)
+        {
+            if (obj == null) return false;
+            for (int i = 0; i < obj.Fields.Count; i++)
+            {
+                if (obj.Fields[i].Key == key)
+                    return true;
+            }
+            return false;
+        }
+
+        private static int RunSelfTest()
+        {
+            EnsureWinEventHookStarted();
+
+            bool uiaOk = false;
+            bool clipboardOk = false;
+            bool resolverOk = false;
+            bool v03SecurityOk = false;
+
+            try
+            {
+                var uncReq = new Dictionary<string, object>();
+                uncReq["text"] = @"\\attacker\share\x";
+                JsonObj uncRes = HandleOpen("t_unc", uncReq);
+
+                var cmdReq = new Dictionary<string, object>();
+                cmdReq["text"] = @"C:\Windows\System32\cmd.exe";
+                JsonObj cmdRes = HandleOpen("t_cmd", cmdReq);
+
+                var batReq = new Dictionary<string, object>();
+                batReq["text"] = "evil.bat";
+                JsonObj batRes = HandleOpen("t_bat", batReq);
+
+                v03SecurityOk =
+                    MapControlRole(ControlType.Edit) == "field" &&
+                    MapControlRole(ControlType.Document) == "document" &&
+                    IsActionableControl(ControlType.Document) &&
+                    IsActionableControl(ControlType.Slider) &&
+                    IsActionableControl(ControlType.Spinner) &&
+                    ValidateExplicitUriScheme("https://spacedive.dev/docs") == "VALID_URI" &&
+                    ValidateExplicitUriScheme("mailto:test@example.com") == "VALID_URI" &&
+                    ValidateExplicitUriScheme("ms-settings:") == "VALID_URI" &&
+                    ValidateExplicitUriScheme("javascript:alert(1)") == "open_scheme_refused" &&
+                    ValidateExplicitUriScheme("file:///C:/Windows/System32/cmd.exe") == "open_scheme_refused" &&
+                    !GetJsonBoolField(uncRes, "ok") &&
+                    !GetJsonBoolField(cmdRes, "ok") &&
+                    !GetJsonBoolField(batRes, "ok") &&
+                    ResolveAppTarget(@"\\attacker\share\x") == null &&
+                    ResolveAppTarget(@"C:\Windows\System32\cmd.exe") == null;
+            }
+            catch { }
+
+            try
+            {
+                JsonObj uiaCheck = RunOnMtaWorker("selftest", delegate()
+                {
+                    NativeUiaCom.IUIAutomation nativeUia = GetNativeUia();
+                    bool rootValid = (nativeUia != null) || (AutomationElement.RootElement != null);
+                    JsonObj st = HandleState("st", null);
+                    JsonObj stCached = HandleState("st2", null);
+                    JsonObj ax = HandleAxQuery("ax", null);
+                    JsonObj sel = HandleSelectedText("sel", null);
+                    List<object> chain = QueryElementChainAt(64.0, 64.0, 2);
+                    bool stateFieldsOk =
+                        GetJsonBoolField(st, "ok") &&
+                        HasJsonField(st, "high_il") &&
+                        HasJsonField(st, "fg_hwnd") &&
+                        HasJsonField(st, "ui_gen") &&
+                        HasJsonField(st, "secure_rects") &&
+                        GetJsonBoolField(stCached, "ok") &&
+                        GetJsonBoolField(ax, "ok") &&
+                        HasJsonField(ax, "secure_rects") &&
+                        GetJsonBoolField(sel, "ok");
+                    bool ok = rootValid && stateFieldsOk && chain != null;
+                    return new JsonObj().Add("ok", ok);
+                }, 2500);
+                uiaOk = GetJsonBoolField(uiaCheck, "ok");
+            }
+            catch { }
+
+            try
+            {
+                using (System.Drawing.Bitmap bmp = DecodeBase64PngToBitmap(SelfTestPngB64))
+                {
+                    clipboardOk = (bmp != null && bmp.Width == 2 && bmp.Height == 2);
+                }
+            }
+            catch { }
+
+            try
+            {
+                string notepadTarget = ResolveAppTarget("Notepad");
+                string calcTarget = ResolveAppTarget("Calculator");
+                string downloadsTarget = ResolveAppTarget("Downloads");
+                resolverOk =
+                    !string.IsNullOrEmpty(notepadTarget) &&
+                    !string.IsNullOrEmpty(calcTarget) &&
+                    !string.IsNullOrEmpty(downloadsTarget);
+            }
+            catch { }
+
+            Console.WriteLine(string.Format(
+                CultureInfo.InvariantCulture,
+                "SELFTEST UIA={0} CLIPBOARD={1} RESOLVER={2} V03_SECURITY={3}",
+                uiaOk,
+                clipboardOk,
+                resolverOk,
+                v03SecurityOk));
+
+            return (uiaOk && clipboardOk && resolverOk && v03SecurityOk) ? 0 : 1;
+        }
+
+        private static JsonObj DispatchMtaOp(string id, string op, Dictionary<string, object> req)
+        {
+            switch (op)
+            {
+                case "state":
+                    return HandleState(id, req);
+                case "element_at":
+                    return HandleElementAt(id, req);
+                case "ax_query":
+                    return HandleAxQuery(id, req);
+                case "ax_act":
+                    return HandleAxAct(id, req);
+                case "bg_click":
+                    return HandleBgClick(id, req);
+                case "bg_type":
+                    return HandleBgType(id, req);
+                case "bg_scroll":
+                    return HandleBgScroll(id, req);
+                case "selected_text":
+                    return HandleSelectedText(id, req);
+                case "find_window":
+                    return HandleFindWindow(id, req);
+                case "open":
+                    return HandleOpen(id, req);
+                case "ping":
+                    return MakeOk(id).Add("pong", true).Add("ui_gen", Interlocked.Read(ref UiGeneration));
+                default:
+                    return MakeError(id, "unknown_op");
+            }
+        }
+
+        [STAThread]
+        public static int Main(string[] args)
+        {
+            InitDpiAwareness();
+            var utf8NoBom = new UTF8Encoding(false);
+            Console.InputEncoding = utf8NoBom;
+            Console.OutputEncoding = utf8NoBom;
+
+            if (args != null && args.Length > 0 && args[0] == "--selftest")
+            {
+                return RunSelfTest();
+            }
+
+            EnsureWinEventHookStarted();
+
+            lock (WorkerLock)
+            {
+                EnsureMtaWorkerLocked();
+            }
+
+            string line;
+            while ((line = Console.In.ReadLine()) != null)
+            {
+                string trimmed = line.Trim();
+                if (trimmed.Length == 0) continue;
+
+                Dictionary<string, object> req = null;
+                try
+                {
+                    req = MiniJson.ParseObject(trimmed);
+                }
+                catch
+                {
+                    req = null;
+                }
+
+                if (req == null)
+                {
+                    Console.Out.WriteLine(MiniJson.Serialize(MakeError("", "invalid_json")));
+                    Console.Out.Flush();
+                    continue;
+                }
+
+                string id = GetString(req, "id", "");
+                string op = GetString(req, "op", "");
+
+                if (op == "quit")
+                {
+                    Console.Out.WriteLine(MiniJson.Serialize(MakeOk(id)));
+                    Console.Out.Flush();
+                    break;
+                }
+
+                JsonObj resp;
+                if (op == "clipboard_png")
+                {
+                    resp = HandleClipboardPngOnSta(id, req);
+                }
+                else
+                {
+                    int timeoutMs = GetOpTimeoutMs(op);
+                    resp = RunOnMtaWorker(id, delegate() { return DispatchMtaOp(id, op, req); }, timeoutMs);
+                }
+
+                Console.Out.WriteLine(MiniJson.Serialize(resp));
+                Console.Out.Flush();
+            }
+
+            return 0;
+        }
+    }
+}

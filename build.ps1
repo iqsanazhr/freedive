@@ -1,7 +1,9 @@
 $ErrorActionPreference = "Stop"
 
-$root = Split-Path -Parent $MyInvocation.MyCommand.Path
-$csc  = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+$root   = Split-Path -Parent $MyInvocation.MyCommand.Path
+$fwDir  = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319"
+$csc    = Join-Path $fwDir "csc.exe"
+$wpfDir = Join-Path $fwDir "WPF"
 if (-not (Test-Path $csc)) {
     throw "x64 C# compiler not found at $csc"
 }
@@ -11,38 +13,55 @@ if (-not (Test-Path $binDir)) {
     New-Item -ItemType Directory -Path $binDir -Force | Out-Null
 }
 
-Get-Process -Name "Freedive", "electron" -ErrorAction SilentlyContinue | Where-Object {
+Write-Host "Stopping running Spacedive processes (Launcher, Electron, Bridge, Serve, UIA, VoiceSync)..."
+
+# 1. Stop Spacedive launcher and owned Electron processes first
+Get-Process -Name "Spacedive", "electron" -ErrorAction SilentlyContinue | Where-Object {
     try { $_.Path -like "$root*" } catch { $false }
 } | Stop-Process -Force -ErrorAction SilentlyContinue
-Start-Sleep -Milliseconds 300
 
-$outExe = Join-Path $binDir "Freedive.exe"
-$ico    = Join-Path $root "assets\freedive.ico"
+# 2. Stop Spacedive Python daemons without touching MCP stdio host
+Get-CimInstance Win32_Process -Filter "Name = 'python.exe' OR Name = 'pythonw.exe'" -ErrorAction SilentlyContinue | Where-Object {
+    $_.CommandLine -match "spacedive_bridge\.py|spacedive_serve\.py|voice_stt_worker\.py"
+} | ForEach-Object {
+    Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+}
+
+# 3. Stop SpacediveVoiceSync and SpacediveUia native daemons
+Get-Process -Name "SpacediveVoiceSync", "SpacediveUia" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+
+# Wait briefly for Windows kernel file locks on bin\*.exe to release
+for ($attempt = 0; $attempt -lt 10; $attempt++) {
+    $stillRunning = @(Get-Process -Name "Spacedive", "SpacediveVoiceSync", "SpacediveUia" -ErrorAction SilentlyContinue | Where-Object {
+        try { $_.Path -like "$root*" } catch { $true }
+    })
+    if ($stillRunning.Count -eq 0) { break }
+    Start-Sleep -Milliseconds 150
+}
+Start-Sleep -Milliseconds 250
+
+$outExe = Join-Path $binDir "Spacedive.exe"
+$ico    = Join-Path $root "assets\spacedive.ico"
 $src    = Join-Path $root "src\Launcher.cs"
 
-Write-Host "Compiling Freedive.exe x64 GPU Launcher (120Hz Chromium/Skia + Win32 DWM Acrylic)..."
+Write-Host "Compiling Spacedive.exe x64 Windowless GPU Launcher (0 MB Idle Exit + Win32 MessageBoxW)..."
 & $csc /nologo /target:winexe /platform:x64 /optimize+ `
     "/win32icon:$ico" `
     "/out:$outExe" `
     /r:System.dll `
-    /r:System.Windows.Forms.dll `
     $src
 
 if ($LASTEXITCODE -ne 0) {
-    throw "csc.exe failed with exit code $LASTEXITCODE"
+    throw "csc.exe failed for Spacedive.exe with exit code $LASTEXITCODE"
 }
 
 $size = (Get-Item $outExe).Length
 Write-Host "Build succeeded: $outExe ($size bytes)"
 
-$voiceOutExe = Join-Path $binDir "FreediveVoiceSync.exe"
+$voiceOutExe = Join-Path $binDir "SpacediveVoiceSync.exe"
 $voiceSrc    = Join-Path $root "src\VoiceSyncDaemon.cs"
-$wpfDir      = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\WPF"
 
-Get-Process -Name "FreediveVoiceSync" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-Start-Sleep -Milliseconds 150
-
-Write-Host "Compiling FreediveVoiceSync.exe x64 (Native Windows UIA Voice Mode Reader + Per-Process WASAPI 3-Band Sensor)..."
+Write-Host "Compiling SpacediveVoiceSync.exe x64 (On-Demand WASAPI Mic + Zero-Alloc 3-Band Sensor + MTA UIA Reader)..."
 & $csc /nologo /target:exe /platform:x64 /optimize+ `
     "/out:$voiceOutExe" `
     /r:System.dll `
@@ -53,19 +72,16 @@ Write-Host "Compiling FreediveVoiceSync.exe x64 (Native Windows UIA Voice Mode R
     $voiceSrc
 
 if ($LASTEXITCODE -ne 0) {
-    throw "csc.exe failed for FreediveVoiceSync.exe with exit code $LASTEXITCODE"
+    throw "csc.exe failed for SpacediveVoiceSync.exe with exit code $LASTEXITCODE"
 }
 
 $vSize = (Get-Item $voiceOutExe).Length
 Write-Host "Build succeeded: $voiceOutExe ($vSize bytes)"
 
-$uiaOutExe = Join-Path $binDir "FreediveUia.exe"
-$uiaSrc    = Join-Path $root "src\FreediveUiaServer.cs"
+$uiaOutExe = Join-Path $binDir "SpacediveUia.exe"
+$uiaSrc    = Join-Path $root "src\SpacediveUiaServer.cs"
 
-Get-Process -Name "FreediveUia" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-Start-Sleep -Milliseconds 150
-
-Write-Host "Compiling FreediveUia.exe x64 (Native Windows UIA + Silent Background Act + App Switcher + Clipboard Daemon)..."
+Write-Host "Compiling SpacediveUia.exe x64 (Native COM CUIAutomation8 + SetWinEventHook + All-Window IsPassword + Post-Action Escalation)..."
 & $csc /nologo /target:exe /platform:x64 /optimize+ `
     "/out:$uiaOutExe" `
     /r:System.dll `
@@ -78,7 +94,7 @@ Write-Host "Compiling FreediveUia.exe x64 (Native Windows UIA + Silent Backgroun
     $uiaSrc
 
 if ($LASTEXITCODE -ne 0) {
-    throw "csc.exe failed for FreediveUia.exe with exit code $LASTEXITCODE"
+    throw "csc.exe failed for SpacediveUia.exe with exit code $LASTEXITCODE"
 }
 
 $uSize = (Get-Item $uiaOutExe).Length

@@ -1,11 +1,12 @@
 "use strict";
 
 /**
- * Freedive PRISM — 120Hz GPU Electron Main Process (MacBook Obsidian Smoked Prism Edition).
- * - Zero white Windows titlebar: pure transparent:true + frame:false + thickFrame:false + Win32 stripWindowChrome().
- * - True 30px MacBook Apple 27 Liquid Glass popover with GPU desktopCapturer refraction, 1-click Hide (⌄),
- *   click-outside auto-hide (macOS Spotlight/Control Center style), and Ctrl+Space (^Space) toggle.
- * - Win32 SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE = 0x11) + setContentProtection(true).
+ * Spacedive — 120Hz GPU Electron Main Process (Kinetic Sleep + Lockout Guard + Live DWM PiP Edition).
+ * - Single-Active-Display Per-Monitor DPI v2 overlay binding (display-added / display-removed / display-metrics-changed).
+ * - Two-gear 120Hz (8ms) <-> Idle (120ms) cursor polling with cached bounds & raw coordinate delta check.
+ * - Pill-scoped Win32 SetWindowRgn + render-process-gone / unresponsive passthrough safety net.
+ * - Win32 Job Object (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) preventing orphaned child processes on crash.
+ * - Tier A 0% CPU 120Hz Live DWM Thumbnail PiP for occluded background targets inside popoverWin.
  */
 
 const { app, BrowserWindow, Tray, Menu, globalShortcut, ipcMain, screen, desktopCapturer } = require("electron");
@@ -13,6 +14,7 @@ const { spawn } = require("child_process");
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
+const { performance } = require("perf_hooks");
 const win32 = require("./win32");
 
 app.commandLine.appendSwitch("enable-gpu-rasterization");
@@ -29,7 +31,7 @@ const desktopShotPath = deskShotIdx >= 0 && args[deskShotIdx + 1] ? args[deskSho
 const isVerifyRun = Boolean(captureOutDir || desktopShotPath);
 
 if (isVerifyRun) {
-  app.setPath("userData", path.join(os.tmpdir(), `freedive-verify-${process.pid}`));
+  app.setPath("userData", path.join(os.tmpdir(), `spacedive-verify-${process.pid}`));
 } else {
   const gotLock = app.requestSingleInstanceLock();
   if (!gotLock) {
@@ -39,21 +41,56 @@ if (isVerifyRun) {
 }
 
 const ROOT_DIR = path.resolve(__dirname, "..");
-const ICON_PATH = path.join(ROOT_DIR, "assets", "freedive.ico");
-const SETTINGS_PATH = path.join(ROOT_DIR, "freedive_settings.json");
-const BRIDGE_PY = path.join(ROOT_DIR, "src", "freedive_bridge.py");
-const VOICE_SYNC_EXE = path.join(ROOT_DIR, "bin", "FreediveVoiceSync.exe");
-const VOICE_STT_PY = path.join(ROOT_DIR, "src", "voice_stt_worker.py");
-const VOICESTUDIO_PYTHON = "D:\\VoiceStudio\\runtime\\VoiceStudio\\project\\.venv\\Scripts\\python.exe";
-const FREEFALL_PYTHON = "C:\\Program Files\\Freefall\\brain\\python\\python.exe";
-const BRIDGE_LOG_DIR = path.join(os.homedir(), ".freefall");
-const BRIDGE_LOG_PATH = path.join(BRIDGE_LOG_DIR, "freedive-bridge.log");
+const ICON_PATH = path.join(ROOT_DIR, "assets", "spacedive.ico");
+const APP_ICON_PNG_PATH = path.join(ROOT_DIR, "assets", "mach-drop-256.png");
+const TRAY_ICON_PNG_PATH = path.join(ROOT_DIR, "assets", "mach-drop-64.png");
+function resolveWindowIconPath() {
+  if (fs.existsSync(ICON_PATH)) return ICON_PATH;
+  if (fs.existsSync(APP_ICON_PNG_PATH)) return APP_ICON_PNG_PATH;
+  if (fs.existsSync(TRAY_ICON_PNG_PATH)) return TRAY_ICON_PNG_PATH;
+  return undefined;
+}
+function resolveTrayIconPath() {
+  if (fs.existsSync(ICON_PATH)) return ICON_PATH;
+  if (fs.existsSync(TRAY_ICON_PNG_PATH)) return TRAY_ICON_PNG_PATH;
+  if (fs.existsSync(APP_ICON_PNG_PATH)) return APP_ICON_PNG_PATH;
+  return null;
+}
+const SETTINGS_PATH = path.join(ROOT_DIR, "spacedive_settings.json");
+const BRIDGE_PY = path.join(ROOT_DIR, "src", "spacedive_bridge.py");
+const VOICE_SYNC_EXE = path.join(ROOT_DIR, "bin", "SpacediveVoiceSync.exe");
+const SYSTEM_PYTHON_FALLBACK = "C:\\Program Files\\Freefall\\brain\\python\\python.exe";
+function resolveRuntimePython() {
+  const envPy = (process.env.SPACEDIVE_PYTHON || "").trim();
+  if (envPy && (envPy === "python" || envPy === "python.exe" || fs.existsSync(envPy))) {
+    return envPy;
+  }
+  if (fs.existsSync(SYSTEM_PYTHON_FALLBACK)) {
+    return SYSTEM_PYTHON_FALLBACK;
+  }
+  return "python";
+}
+function isPythonExecutableAvailable(pyCmd) {
+  if (!pyCmd) return false;
+  if (pyCmd === "python" || pyCmd === "python.exe") return true;
+  return fs.existsSync(pyCmd);
+}
+const RUNTIME_PYTHON = resolveRuntimePython();
+const BRIDGE_LOG_DIR = path.join(os.homedir(), ".spacedive");
+const BRIDGE_LOG_PATH = path.join(BRIDGE_LOG_DIR, "spacedive-bridge.log");
 const BRIDGE_LOG_MAX_BYTES = 512 * 1024;
 const BRIDGE_LOG_KEEP_BYTES = 256 * 1024;
 const VALID_MODES = ["dry-run", "background", "drive", "guide"];
-// Place overlayWin's top edge 64 DIP (128 physical px @ 200% DPI) ABOVE y=0 of the display so even if
-// Windows DWM ever attempted a 23-DIP top frame paint, it lies 100% off-screen above the monitor bezel.
+const VALID_SKINS = ["manta", "aero_dart", "mach_drop", "parawing"];
+const SKIN_LABELS = {
+  manta: "Pelagic Manta",
+  aero_dart: "Aero-Dart",
+  mach_drop: "Mach Drop",
+  parawing: "Para-Wing",
+};
 const OVERLAY_TOP_BLEED_DIP = isVerifyRun ? 0 : 64;
+const POPOVER_WIDTH_DIP = 496;
+const POPOVER_DEFAULT_HEIGHT_DIP = 310;
 const Engine = require("./physics");
 
 function normalizeMode(mode, fallback = "drive") {
@@ -97,17 +134,34 @@ let tray = null;
 let rebuildTrayMenuFn = null;
 let bridgeProc = null;
 let voiceSyncProc = null;
-let voiceSttProc = null;
 let lastUserSpokenText = "";
-let lastAliceText = "";
-let voiceSessionOpen = false;
-let userCurrentlySpeakingSeq = 0;
 let cursorTimer = null;
 let isQuitting = false;
 let suppressBlurUntil = 0;
 let lastPopoverBlurHideAt = 0;
 let overlayInteractiveMain = false;
+let overlayHitKeyMain = "";
 let parkedAgyWindow = null;
+
+// Active display & cached bounds for zero-syscall cursor delta checks
+let activeDisplayId = null;
+let cachedActiveDisplay = null;
+let cachedOverlayBounds = { x: 0, y: 0, width: 1440, height: 900 };
+let pinnedDisplayUntilMs = 0;
+
+// Active task tracking to prevent injected drive hotkeys from self-opening #promptInput
+let bridgeTaskActive = false;
+let bridgeTaskStartedAtMs = 0;
+
+// Popover drag anchor (main-process DIP coordinates prevent mixed-DPI seam jitter)
+let popoverDragAnchor = null;
+
+// Tier A Live 120Hz Background DWM Thumbnail PiP state
+const activePipState = {
+  hwnd: 0,
+  visibleInDom: false,
+  rect: null,
+};
 
 function flushParkedAgyWindow(reMinimize = true) {
   if (!parkedAgyWindow) return;
@@ -120,13 +174,12 @@ let appConfig = {
   defaultMode: "drive",
   speedLevel: 3,
   mascotColor: "cyan",
+  mascotSkin: "mach_drop",
   showAliceVoiceOrb: true,
   lightTheme: true,
   popoverOpen: !startHidden,
   followPointer: true,
   showEdgeAura: true,
-  // Controls pure-WS_POPUP + WDA_EXCLUDEFROMCAPTURE (0x11) capture shield on overlayWin
-  // and smart auto-hide on popoverWin during active AI tasks.
   smartAutoCloak: true,
   mouseTakeoverYield: true,
   autoHideOnBlur: true,
@@ -153,6 +206,9 @@ function loadPersistedSettings() {
     if (typeof raw.mascotColor === "string" && Engine.MANTA_PALETTES[raw.mascotColor]) {
       appConfig.mascotColor = raw.mascotColor;
     }
+    if (typeof raw.mascotSkin === "string" && VALID_SKINS.includes(raw.mascotSkin)) {
+      appConfig.mascotSkin = raw.mascotSkin;
+    }
     if (typeof raw.showAliceVoiceOrb === "boolean") appConfig.showAliceVoiceOrb = raw.showAliceVoiceOrb;
     if (typeof raw.lightTheme === "boolean") appConfig.lightTheme = raw.lightTheme;
     if (typeof raw.followPointer === "boolean") appConfig.followPointer = raw.followPointer;
@@ -173,6 +229,7 @@ function savePersistedSettings() {
       defaultMode: normalizeMode(appConfig.defaultMode, "drive"),
       speedLevel: appConfig.speedLevel,
       mascotColor: appConfig.mascotColor,
+      mascotSkin: appConfig.mascotSkin,
       showAliceVoiceOrb: appConfig.showAliceVoiceOrb,
       lightTheme: appConfig.lightTheme,
       followPointer: appConfig.followPointer,
@@ -200,24 +257,110 @@ const cliColorIdx = args.indexOf("--color");
 if (cliColorIdx >= 0 && args[cliColorIdx + 1] && Engine.MANTA_PALETTES[args[cliColorIdx + 1]]) {
   appConfig.mascotColor = args[cliColorIdx + 1];
 }
+const cliSkinIdx = args.indexOf("--skin");
+if (cliSkinIdx >= 0 && args[cliSkinIdx + 1] && VALID_SKINS.includes(args[cliSkinIdx + 1])) {
+  appConfig.mascotSkin = args[cliSkinIdx + 1];
+}
 
 let lastBridgeConnected = null;
 
+function isDriveTaskActivelyRunning() {
+  if (!bridgeTaskActive) return false;
+  if (normalizeMode(appConfig.defaultMode, "drive") !== "drive") return false;
+  // Auto-expire stale flag if bridge gave no update for 90s
+  if (bridgeTaskStartedAtMs > 0 && Date.now() - bridgeTaskStartedAtMs > 90000) {
+    bridgeTaskActive = false;
+    return false;
+  }
+  return true;
+}
+
+function getActiveOverlayDisplay() {
+  if (cachedActiveDisplay && activeDisplayId !== null) {
+    const found = screen.getAllDisplays().find((d) => d.id === activeDisplayId);
+    if (found) {
+      cachedActiveDisplay = found;
+      return found;
+    }
+  }
+  try {
+    const cursorPt = screen.getCursorScreenPoint();
+    const disp = screen.getDisplayNearestPoint(cursorPt) || screen.getPrimaryDisplay();
+    activeDisplayId = disp.id;
+    cachedActiveDisplay = disp;
+    return disp;
+  } catch {
+    const primary = screen.getPrimaryDisplay();
+    activeDisplayId = primary.id;
+    cachedActiveDisplay = primary;
+    return primary;
+  }
+}
+
+function getOverlayDipBounds(targetDisplay) {
+  const d = targetDisplay || getActiveOverlayDisplay();
+  const b = d.bounds;
+  // Keep width 1 DIP less than full display width whenever height >= display height (due to top bleed)
+  // so Windows 11 DWM never classifies overlayWin as fullscreen-exclusive opaque black!
+  return {
+    x: b.x,
+    y: b.y - OVERLAY_TOP_BLEED_DIP,
+    width: Math.max(320, b.width - 1),
+    height: b.height + OVERLAY_TOP_BLEED_DIP,
+  };
+}
+
+function syncOverlayToDisplay(targetDisplay, forceApply = false) {
+  const disp = targetDisplay || getActiveOverlayDisplay();
+  const nextBounds = getOverlayDipBounds(disp);
+  const changed =
+    forceApply ||
+    activeDisplayId !== disp.id ||
+    cachedOverlayBounds.x !== nextBounds.x ||
+    cachedOverlayBounds.y !== nextBounds.y ||
+    cachedOverlayBounds.width !== nextBounds.width ||
+    cachedOverlayBounds.height !== nextBounds.height;
+
+  activeDisplayId = disp.id;
+  cachedActiveDisplay = disp;
+  cachedOverlayBounds = nextBounds;
+
+  if (changed && overlayWin && !overlayWin.isDestroyed()) {
+    forceOverlayClickThroughMain();
+    overlayWin.setBounds(nextBounds, false);
+    cachedOverlayBounds = overlayWin.getBounds();
+    applyOverlayHardening();
+    broadcastConfig();
+  }
+}
+
+function resolveDisplayForPhysicalPoint(px, py) {
+  try {
+    const dip = screen.screenToDipPoint({
+      x: Math.round(Number(px) || 0),
+      y: Math.round(Number(py) || 0),
+    });
+    return screen.getDisplayNearestPoint(dip) || getActiveOverlayDisplay();
+  } catch {
+    return getActiveOverlayDisplay();
+  }
+}
+
 function broadcastEvent(ev) {
   if (overlayWin && !overlayWin.isDestroyed()) {
-    overlayWin.webContents.send("freedive:event", ev);
+    overlayWin.webContents.send("spacedive:event", ev);
   }
   if (popoverWin && !popoverWin.isDestroyed()) {
-    popoverWin.webContents.send("freedive:event", ev);
+    popoverWin.webContents.send("spacedive:event", ev);
   }
 }
 
 function getTaskbarBottomInsetDip() {
   try {
-    const primary = screen.getPrimaryDisplay();
-    const ob = getOverlayDipBounds();
+    const disp = getActiveOverlayDisplay();
+    const ob = cachedOverlayBounds || getOverlayDipBounds(disp);
     const overlayBottom = ob.y + ob.height;
-    const workBottom = primary.workArea.y + primary.workArea.height;
+    const workBottom = disp.workArea.y + disp.workArea.height;
     return Math.max(0, overlayBottom - workBottom);
   } catch {
     return 48;
@@ -231,10 +374,18 @@ function broadcastConfig() {
     topBleedDip: OVERLAY_TOP_BLEED_DIP,
   };
   if (overlayWin && !overlayWin.isDestroyed()) {
-    overlayWin.webContents.send("freedive:state", payload);
+    overlayWin.webContents.send("spacedive:state", payload);
   }
   if (popoverWin && !popoverWin.isDestroyed()) {
-    popoverWin.webContents.send("freedive:state", payload);
+    popoverWin.webContents.send("spacedive:state", payload);
+  }
+}
+
+function forceOverlayClickThroughMain() {
+  overlayInteractiveMain = false;
+  overlayHitKeyMain = "";
+  if (overlayWin && !overlayWin.isDestroyed()) {
+    win32.setOverlayClickThrough(overlayWin, true);
   }
 }
 
@@ -258,16 +409,58 @@ function applyPopoverHardening(win) {
   });
 }
 
+function syncNativePipThumbnail(forceHide = false) {
+  if (!popoverWin || popoverWin.isDestroyed()) return;
+  if (!activePipState.hwnd) {
+    win32.unregisterPipThumbnail(popoverWin);
+    return;
+  }
+  const popVisible = !forceHide && popoverWin.isVisible();
+  const pb = popoverWin.getBounds();
+  const disp = screen.getDisplayNearestPoint({ x: pb.x + 40, y: pb.y + 40 }) || screen.getPrimaryDisplay();
+  const sf = disp.scaleFactor || 1;
+  win32.updatePipThumbnail(popoverWin, activePipState.hwnd, activePipState.rect, {
+    visible: popVisible && activePipState.visibleInDom,
+    scaleFactor: sf,
+    clientAreaOnly: true,
+  });
+}
+
+function clearNativePipTarget() {
+  activePipState.hwnd = 0;
+  activePipState.visibleInDom = false;
+  activePipState.rect = null;
+  if (popoverWin && !popoverWin.isDestroyed()) {
+    win32.unregisterPipThumbnail(popoverWin);
+  }
+}
+
 function physToOverlayDip(px, py) {
   const dip = screen.screenToDipPoint({ x: Math.round(Number(px) || 0), y: Math.round(Number(py) || 0) });
-  const ob = overlayWin && !overlayWin.isDestroyed() ? overlayWin.getBounds() : { x: 0, y: 0 };
+  const ob = cachedOverlayBounds;
   return { x: dip.x - ob.x, y: dip.y - ob.y };
 }
 
 function convertDrawArgsToDip(rawArgs) {
   const a = { ...(rawArgs || {}) };
-  const primary = screen.getPrimaryDisplay();
-  const sf = primary.scaleFactor || 1;
+
+  let refPhys = null;
+  if ("x" in a && "y" in a) {
+    refPhys = { x: a.x, y: a.y };
+  } else if ("x1" in a && "y1" in a) {
+    refPhys = { x: a.x1, y: a.y1 };
+  } else if (Array.isArray(a.pts) && a.pts.length > 0) {
+    const p0 = a.pts[0];
+    if (Array.isArray(p0) && p0.length >= 2) refPhys = { x: p0[0], y: p0[1] };
+    else if (p0 && typeof p0 === "object") refPhys = { x: p0.x, y: p0.y };
+  }
+
+  const targetDisp = refPhys ? resolveDisplayForPhysicalPoint(refPhys.x, refPhys.y) : getActiveOverlayDisplay();
+  if (targetDisp && targetDisp.id !== activeDisplayId) {
+    pinnedDisplayUntilMs = Date.now() + 1800;
+    syncOverlayToDisplay(targetDisp);
+  }
+  const sf = (targetDisp && targetDisp.scaleFactor) || 1;
 
   if ("x" in a && "y" in a) {
     const p = physToOverlayDip(a.x, a.y);
@@ -284,6 +477,23 @@ function convertDrawArgsToDip(rawArgs) {
     a.x2 = p2.x;
     a.y2 = p2.y;
   }
+  if (Array.isArray(a.pts)) {
+    a.pts = a.pts.map((pt) => {
+      if (Array.isArray(pt) && pt.length >= 2) {
+        const p = physToOverlayDip(pt[0], pt[1]);
+        return [p.x, p.y];
+      }
+      if (pt && typeof pt === "object" && "x" in pt && "y" in pt) {
+        return physToOverlayDip(pt.x, pt.y);
+      }
+      return pt;
+    });
+  }
+  if (Array.isArray(a.moves)) {
+    a.moves = a.moves.map((mv) =>
+      Array.isArray(mv) && mv.length >= 2 ? [Number(mv[0] || 0) / sf, Number(mv[1] || 0) / sf] : mv
+    );
+  }
   if ("w" in a) a.w = Number(a.w) / sf;
   if ("h" in a) a.h = Number(a.h) / sf;
   if ("r" in a) a.r = Number(a.r) / sf;
@@ -299,55 +509,8 @@ function sendToBridge(payload) {
 
 function broadcastVoice(payload) {
   if (overlayWin && !overlayWin.isDestroyed()) {
-    overlayWin.webContents.send("freedive:voice", payload);
+    overlayWin.webContents.send("spacedive:voice", payload);
   }
-}
-
-function startUserVoiceSttWorker() {
-  if (!fs.existsSync(VOICESTUDIO_PYTHON) || !fs.existsSync(VOICE_STT_PY)) return;
-  try {
-    voiceSttProc = spawn(VOICESTUDIO_PYTHON, ["-B", VOICE_STT_PY], {
-      windowsHide: true,
-      stdio: ["pipe", "pipe", "ignore"],
-    });
-
-    let buf = "";
-    voiceSttProc.stdout.setEncoding("utf8");
-    voiceSttProc.stdout.on("data", (chunk) => {
-      buf += chunk;
-      let nl;
-      while ((nl = buf.indexOf("\n")) >= 0) {
-        const line = buf.slice(0, nl).trim();
-        buf = buf.slice(nl + 1);
-        if (!line || line[0] !== "{") continue;
-        try {
-          const msg = JSON.parse(line);
-          if (msg.ev === "you_stt" && msg.text && voiceSessionOpen) {
-            lastUserSpokenText = String(msg.text).trim();
-            // Show live YOU transcript immediately if user is speaking (or before Alice updates her reply)
-            if (msg.seq >= userCurrentlySpeakingSeq) {
-              broadcastVoice({
-                ev: "voice_chat",
-                active: true,
-                who: "you",
-                text: lastUserSpokenText,
-                prevUser: "",
-              });
-            }
-          }
-        } catch {}
-      }
-    });
-
-    voiceSttProc.on("exit", () => {
-      voiceSttProc = null;
-      if (!isQuitting) {
-        setTimeout(() => {
-          if (!isQuitting) startUserVoiceSttWorker();
-        }, 3000);
-      }
-    });
-  } catch {}
 }
 
 function handleVoiceSyncEvent(evObj) {
@@ -360,6 +523,11 @@ function handleVoiceSyncEvent(evObj) {
     }
     return;
   }
+  if (evObj.ev === "you_partial") {
+    if (typeof evObj.text === "string" && evObj.text.trim()) {
+      sendToBridge({ op: "voice_partial", text: evObj.text.trim() });
+    }
+  }
   broadcastVoice(evObj);
 }
 
@@ -370,6 +538,7 @@ function startAliceVoiceSyncDaemon() {
       windowsHide: true,
       stdio: ["pipe", "pipe", "ignore"],
     });
+    win32.assignProcessToJob(voiceSyncProc);
 
     let buf = "";
     voiceSyncProc.stdout.setEncoding("utf8");
@@ -398,20 +567,21 @@ function startAliceVoiceSyncDaemon() {
 }
 
 function startPythonSessionBridge() {
-  if (!fs.existsSync(FREEFALL_PYTHON) || !fs.existsSync(BRIDGE_PY)) {
-    appendBridgeLog(`[freedive] bridge missing: python=${FREEFALL_PYTHON} script=${BRIDGE_PY}`);
-    broadcastEvent({ ui: "error", message: "Freefall Python bridge not found" });
+  if (!isPythonExecutableAvailable(RUNTIME_PYTHON) || !fs.existsSync(BRIDGE_PY)) {
+    appendBridgeLog(`[spacedive] bridge missing: python=${RUNTIME_PYTHON} script=${BRIDGE_PY}`);
+    broadcastEvent({ ui: "error", message: "Spacedive Python bridge not found" });
     return;
   }
 
   const initialMode = normalizeMode(appConfig.defaultMode, "drive");
-  appendBridgeLog(`[freedive] spawning python session bridge (mode=${initialMode})`);
+  appendBridgeLog(`[spacedive] spawning python session bridge (mode=${initialMode})`);
 
-  bridgeProc = spawn(FREEFALL_PYTHON, ["-B", BRIDGE_PY, "--mode", initialMode], {
+  bridgeProc = spawn(RUNTIME_PYTHON, ["-B", BRIDGE_PY, "--mode", initialMode], {
     windowsHide: true,
     stdio: ["pipe", "pipe", "pipe"],
-    env: { ...process.env, FREEDIVE_DEFAULT_MODE: initialMode },
+    env: { ...process.env, SPACEDIVE_DEFAULT_MODE: initialMode },
   });
+  win32.assignProcessToJob(bridgeProc);
 
   let stdoutBuf = "";
   bridgeProc.stdout.setEncoding("utf8");
@@ -443,16 +613,18 @@ function startPythonSessionBridge() {
   });
 
   bridgeProc.on("error", (err) => {
-    appendBridgeLog(`[freedive] bridge process error: ${err ? err.message : "unknown"}`);
+    appendBridgeLog(`[spacedive] bridge process error: ${err ? err.message : "unknown"}`);
   });
 
   bridgeProc.on("exit", (code, signal) => {
+    bridgeTaskActive = false;
+    clearNativePipTarget();
     if (stderrBuf.trim().length > 0) {
       appendBridgeLog(stderrBuf.replace(/\r$/, ""));
       stderrBuf = "";
     }
     if (!isQuitting) {
-      appendBridgeLog(`[freedive] bridge exited (code=${code}, signal=${signal || "none"}); restarting in 2s`);
+      appendBridgeLog(`[spacedive] bridge exited (code=${code}, signal=${signal || "none"}); restarting in 2s`);
       broadcastEvent({ ui: "disconnected" });
       setTimeout(() => {
         if (!isQuitting) startPythonSessionBridge();
@@ -463,6 +635,7 @@ function startPythonSessionBridge() {
 
 function handleBridgeMessage(msg) {
   if (!msg || !msg.ui) return;
+
   if (msg.ui === "cloak_capture") {
     const hide = Boolean(msg.hide);
     if (appConfig.smartAutoCloak && !isVerifyRun) {
@@ -475,25 +648,62 @@ function handleBridgeMessage(msg) {
     }
     return;
   }
+
+  if (msg.ui === "task") {
+    if (msg.state === "active") {
+      bridgeTaskActive = true;
+      bridgeTaskStartedAtMs = Date.now();
+    } else if (msg.state === "done" || msg.state === "stopped" || msg.state === "idle") {
+      bridgeTaskActive = false;
+      clearNativePipTarget();
+    }
+  } else if (
+    msg.ui === "escape" ||
+    msg.ui === "stopped" ||
+    msg.ui === "error" ||
+    msg.ui === "disconnected" ||
+    msg.ui === "uipi_paused"
+  ) {
+    bridgeTaskActive = false;
+    if (msg.ui !== "uipi_paused") {
+      clearNativePipTarget();
+    }
+  } else if (msg.ui === "mode" && typeof msg.mode === "string" && VALID_MODES.includes(msg.mode)) {
+    appConfig.defaultMode = msg.mode;
+    if (msg.mode !== "background") {
+      clearNativePipTarget();
+    }
+  }
+
   if (
     (msg.ui === "fly" || (msg.ui === "task" && msg.state === "active")) &&
     appConfig.smartAutoCloak &&
+    normalizeMode(appConfig.defaultMode, "drive") !== "background" &&
     popoverWin &&
     !popoverWin.isDestroyed() &&
     popoverWin.isVisible() &&
     !isVerifyRun
   ) {
-    // Auto-cloak menu out of AI camera view during live agent actions
     popoverWin.hide();
   }
+
   if (msg.ui === "connected") {
     const desiredMode = normalizeMode(appConfig.defaultMode, "drive");
     msg = { ...msg, mode: desiredMode };
     lastBridgeConnected = msg;
     sendToBridge({ op: "set_mode", mode: desiredMode });
+    sendToBridge({ op: "set_speed", level: appConfig.speedLevel });
     sendToBridge({ op: "set_takeover", enabled: Boolean(appConfig.mouseTakeoverYield) });
     if (Array.isArray(appConfig.savedRoutines) && appConfig.savedRoutines.length > 0) {
       sendToBridge({ op: "routines_set", routines: appConfig.savedRoutines.slice(0, 32) });
+    }
+  } else if (msg.ui === "pip_target") {
+    const active = msg.active !== false && Number(msg.hwnd) > 0;
+    activePipState.hwnd = active ? Number(msg.hwnd) : 0;
+    if (!active) {
+      clearNativePipTarget();
+    } else {
+      syncNativePipThumbnail();
     }
   } else if (msg.ui === "live_transcript") {
     const who = msg.role === "user" ? "you" : "alice";
@@ -509,6 +719,14 @@ function handleBridgeMessage(msg) {
       hold_s: msg.final ? 2.4 : 1.6,
     });
   } else if (msg.ui === "fly") {
+    bridgeTaskStartedAtMs = Date.now();
+    const targetDisp = resolveDisplayForPhysicalPoint(msg.x, msg.y);
+    if (targetDisp && targetDisp.id !== activeDisplayId) {
+      pinnedDisplayUntilMs = Date.now() + 1800;
+      syncOverlayToDisplay(targetDisp);
+    } else {
+      pinnedDisplayUntilMs = Date.now() + 1200;
+    }
     const p = physToOverlayDip(msg.x, msg.y);
     msg = { ...msg, x: p.x, y: p.y };
   } else if (msg.ui === "draw") {
@@ -521,34 +739,11 @@ function handleBridgeMessage(msg) {
   broadcastEvent(msg);
 }
 
-/**
- * NOTE on Windows 11 transparent fullscreen BrowserWindow:
- * Making width/height 1 DIP smaller than exact monitor size OR using workArea/thickFrame:false
- * prevents Windows DWM from entering fullscreen-exclusive mode or flashing a white caption bar at y=0!
- */
-function getOverlayDipBounds() {
-  const displays = screen.getAllDisplays();
-  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-  for (const d of displays) {
-    minX = Math.min(minX, d.bounds.x);
-    minY = Math.min(minY, d.bounds.y);
-    maxX = Math.max(maxX, d.bounds.x + d.bounds.width);
-    maxY = Math.max(maxY, d.bounds.y + d.bounds.height);
-  }
-  // Keep width 1 DIP less than full display width whenever height >= display height (due to top bleed)
-  // so Windows 11 DWM never classifies overlayWin as fullscreen-exclusive opaque black!
-  return {
-    x: minX,
-    y: minY - OVERLAY_TOP_BLEED_DIP,
-    width: Math.max(320, maxX - minX - 1),
-    height: maxY - minY + OVERLAY_TOP_BLEED_DIP,
-  };
-}
-
 function createOverlayWindow() {
-  const vb = getOverlayDipBounds();
-  // Match popoverWin's exact verified frameless transparent flags (NEVER pass focusable:false or movable:false
-  // in BrowserWindow constructor on Windows 11 — Electron #39959 renders a 32px white bar at y=0 when focusable:false is set!).
+  const initialDisp = getActiveOverlayDisplay();
+  const vb = getOverlayDipBounds(initialDisp);
+  cachedOverlayBounds = vb;
+
   overlayWin = new BrowserWindow({
     x: vb.x,
     y: vb.y,
@@ -566,7 +761,7 @@ function createOverlayWindow() {
     resizable: false,
     maximizable: false,
     fullscreenable: false,
-    icon: fs.existsSync(ICON_PATH) ? ICON_PATH : undefined,
+    icon: resolveWindowIconPath(),
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
       contextIsolation: true,
@@ -577,15 +772,29 @@ function createOverlayWindow() {
 
   overlayWin.setMenuBarVisibility(false);
   overlayWin.setAlwaysOnTop(true, "screen-saver", 0);
-  // Call Electron's setIgnoreMouseEvents(true) ONCE at init (before pure-WS_POPUP shield), then use
-  // win32.setOverlayClickThrough() exclusively at runtime so Electron never re-calls DwmExtendFrameIntoClientArea(-1).
   overlayWin.setIgnoreMouseEvents(true);
   applyOverlayHardening();
   win32.setOverlayClickThrough(overlayWin, true);
   overlayWin.loadFile(path.join(__dirname, "overlay.html"));
 
+  overlayWin.on("move", () => {
+    if (overlayWin && !overlayWin.isDestroyed()) cachedOverlayBounds = overlayWin.getBounds();
+  });
+  overlayWin.on("resize", () => {
+    if (overlayWin && !overlayWin.isDestroyed()) cachedOverlayBounds = overlayWin.getBounds();
+  });
+
+  // Desktop-Lockout Fail-Safe: force 100% passthrough if overlay renderer hangs or crashes!
+  overlayWin.on("unresponsive", () => {
+    forceOverlayClickThroughMain();
+  });
+  overlayWin.webContents.on("render-process-gone", () => {
+    forceOverlayClickThroughMain();
+  });
+
   overlayWin.on("show", () => applyOverlayHardening());
   overlayWin.once("ready-to-show", () => {
+    cachedOverlayBounds = overlayWin.getBounds();
     applyOverlayHardening();
     overlayWin.showInactive();
   });
@@ -593,7 +802,7 @@ function createOverlayWindow() {
   overlayWin.webContents.on("did-finish-load", () => {
     applyOverlayHardening();
     broadcastConfig();
-    if (lastBridgeConnected) overlayWin.webContents.send("freedive:event", lastBridgeConnected);
+    if (lastBridgeConnected) overlayWin.webContents.send("spacedive:event", lastBridgeConnected);
   });
 }
 
@@ -603,27 +812,15 @@ function positionPopoverNearTray() {
   const disp = screen.getDisplayNearestPoint(cursorDip) || screen.getPrimaryDisplay();
   const wa = disp.workArea;
   const [w, h] = popoverWin.getSize();
-  const x = wa.x + wa.width - w + 8; // account for 24px transparent shadow margin
-  const y = wa.y + wa.height - 372 + 8;
+  const x = Math.max(wa.x + 8, wa.x + wa.width - w + 8);
+  const y = Math.max(wa.y + 8, wa.y + wa.height - h + 8);
   popoverWin.setPosition(x, y, false);
 }
 
-/**
- * Avoids calling Chromium desktopCapturer.getSources() during live popover show/drag on Windows 11:
- * spinning up and tearing down Windows.Graphics.Capture (WGC) causes DWM to switch hardware cursor
- * compositing planes, visibly blinking/flickering the mouse cursor and popover window.
- */
-async function refreshPopoverBackdrop() {
-  return;
-}
-
 function createPopoverWindow() {
-  // 452px Apple macOS 27 Light Liquid Glass Window + 22px*2 shadow margin = 496x372 DIP
-  // Pure frame:false + transparent:true WITHOUT thickFrame:false or GWL_STYLE mutation so Chromium's
-  // WM_NCCALCSIZE removes 100% of the Windows non-client titlebar!
   popoverWin = new BrowserWindow({
-    width: 496,
-    height: 500,
+    width: POPOVER_WIDTH_DIP,
+    height: POPOVER_DEFAULT_HEIGHT_DIP,
     title: "",
     show: false,
     frame: false,
@@ -634,17 +831,15 @@ function createPopoverWindow() {
     resizable: false,
     maximizable: false,
     fullscreenable: false,
-    icon: fs.existsSync(ICON_PATH) ? ICON_PATH : undefined,
+    icon: resolveWindowIconPath(),
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
       contextIsolation: true,
       nodeIntegration: false,
-      backgroundThrottling: false,
     },
   });
 
   popoverWin.setMenuBarVisibility(false);
-  // Keep popoverWin strictly above overlayWin (relativeLevel 1 > 0) so overlayWin never occludes or blurs it
   popoverWin.setAlwaysOnTop(true, "screen-saver", 1);
   applyPopoverHardening(popoverWin);
   applyOverlayHardening();
@@ -653,21 +848,24 @@ function createPopoverWindow() {
 
   popoverWin.on("show", () => {
     appConfig.popoverOpen = true;
-    if (overlayInteractiveMain && overlayWin && !overlayWin.isDestroyed()) {
-      overlayInteractiveMain = false;
-      win32.setOverlayClickThrough(overlayWin, true);
-    }
+    forceOverlayClickThroughMain();
     broadcastConfig();
     applyPopoverHardening(popoverWin);
-    popoverWin.webContents.send("freedive:popover-vis", true);
+    if (!popoverWin.isDestroyed()) {
+      popoverWin.webContents.send("spacedive:popover-vis", true);
+    }
+    syncNativePipThumbnail(false);
   });
 
   popoverWin.on("hide", () => {
     appConfig.popoverOpen = false;
+    syncNativePipThumbnail(true);
+    if (!popoverWin.isDestroyed()) {
+      popoverWin.webContents.send("spacedive:popover-vis", false);
+    }
     broadcastConfig();
   });
 
-  // MacBook Spotlight / Control Center style click-outside auto-hide!
   popoverWin.on("blur", () => {
     if (isVerifyRun || !appConfig.autoHideOnBlur) return;
     if (Date.now() < suppressBlurUntil) return;
@@ -680,7 +878,7 @@ function createPopoverWindow() {
   popoverWin.once("ready-to-show", () => {
     applyPopoverHardening(popoverWin);
     if (!startHidden) {
-      suppressBlurUntil = Date.now() + 2800; // keep visible during initial launch/demo
+      suppressBlurUntil = Date.now() + 2800;
       positionPopoverNearTray();
       popoverWin.show();
       popoverWin.focus();
@@ -690,8 +888,10 @@ function createPopoverWindow() {
   popoverWin.webContents.on("did-finish-load", () => {
     applyPopoverHardening(popoverWin);
     broadcastConfig();
-    if (lastBridgeConnected) popoverWin.webContents.send("freedive:event", lastBridgeConnected);
-    refreshPopoverBackdrop();
+    if (!popoverWin.isVisible()) {
+      popoverWin.webContents.send("spacedive:popover-vis", false);
+    }
+    if (lastBridgeConnected) popoverWin.webContents.send("spacedive:event", lastBridgeConnected);
   });
 }
 
@@ -699,25 +899,41 @@ function togglePopover() {
   if (!popoverWin || popoverWin.isDestroyed()) return;
   if (popoverWin.isVisible()) {
     popoverWin.hide();
-  } else {
-    // Prevent blur->toggle bounce when clicking the system tray icon while popover was open
-    if (Date.now() - lastPopoverBlurHideAt < 260) {
-      return;
-    }
-    suppressBlurUntil = Date.now() + 600;
-    positionPopoverNearTray();
-    popoverWin.show();
-    popoverWin.moveTop();
-    popoverWin.focus();
+    return;
   }
+  // Security Guard: block opening #promptInput while a live drive task is executing
+  // so injected OS keys/clicks can never self-open the prompt bar!
+  if (isDriveTaskActivelyRunning()) {
+    return;
+  }
+  if (Date.now() - lastPopoverBlurHideAt < 260) {
+    return;
+  }
+  suppressBlurUntil = Date.now() + 600;
+  positionPopoverNearTray();
+  popoverWin.show();
+  popoverWin.moveTop();
+  popoverWin.focus();
 }
 
 function createSystemTray() {
-  if (!fs.existsSync(ICON_PATH)) return;
-  tray = new Tray(ICON_PATH);
-  tray.setToolTip("Freedive (Alt+Space)");
+  const trayIconPath = resolveTrayIconPath();
+  if (!trayIconPath) return;
+  tray = new Tray(trayIconPath);
+  tray.setToolTip("Spacedive (Alt+Space)");
 
   const rebuildMenu = () => {
+    const skinItems = VALID_SKINS.map((sid) => ({
+      label: SKIN_LABELS[sid] || sid,
+      type: "radio",
+      checked: appConfig.mascotSkin === sid,
+      click: () => {
+        appConfig.mascotSkin = sid;
+        savePersistedSettings();
+        broadcastConfig();
+        rebuildMenu();
+      },
+    }));
     const colorItems = Engine.MANTA_PALETTE_ORDER.map((cid) => {
       const pal = Engine.MANTA_PALETTES[cid];
       return {
@@ -733,9 +949,10 @@ function createSystemTray() {
       };
     });
     const menu = Menu.buildFromTemplate([
-      { label: "Show / Hide Freedive Menu (Alt+Space)", click: () => togglePopover() },
+      { label: "Show / Hide Spacedive Menu (Alt+Space)", click: () => togglePopover() },
       { label: "Run Pelagic Manta Dive Showcase", click: () => runPelagicDiveShowcase() },
       { type: "separator" },
+      { label: "Mascot Skin", submenu: skinItems },
       { label: "Mascot Color", submenu: colorItems },
       {
         label: "Alice Top-Center Liquid Voice Orb",
@@ -785,6 +1002,7 @@ function createSystemTray() {
         click: (mi) => {
           appConfig.smartAutoCloak = mi.checked;
           applyOverlayHardening();
+          if (popoverWin && !popoverWin.isDestroyed()) applyPopoverHardening(popoverWin);
           savePersistedSettings();
           broadcastConfig();
         },
@@ -801,8 +1019,14 @@ function createSystemTray() {
         },
       },
       { type: "separator" },
-      { label: "Clear Screen Lenses", click: () => broadcastEvent({ ui: "clear_ink" }) },
-      { label: "Quit Freedive", click: () => quitFreedive() },
+      {
+        label: "Clear Screen Lenses",
+        click: () => {
+          broadcastEvent({ ui: "clear_ink" });
+          sendToBridge({ op: "clear_draw" });
+        },
+      },
+      { label: "Quit Spacedive", click: () => quitSpacedive() },
     ]);
     tray.setContextMenu(menu);
   };
@@ -817,9 +1041,9 @@ function runPelagicDiveShowcase() {
   showcaseTimers.forEach((t) => clearTimeout(t));
   showcaseTimers = [];
 
-  const primary = screen.getPrimaryDisplay();
-  const ob = overlayWin ? overlayWin.getBounds() : { x: 0, y: 0 };
-  const wa = primary.workArea;
+  const disp = getActiveOverlayDisplay();
+  const ob = cachedOverlayBounds;
+  const wa = disp.workArea;
   const cx = wa.x - ob.x + Math.round(wa.width * 0.36);
   const cy = wa.y - ob.y + Math.round(wa.height * 0.42);
   const tx2 = cx + 220;
@@ -872,34 +1096,81 @@ function runPelagicDiveShowcase() {
 
   showcaseTimers.push(
     setTimeout(() => {
-      broadcastEvent({ ui: "say", text: "Freedive PRISM 120Hz ready!" });
+      broadcastEvent({ ui: "say", text: "Spacedive 120Hz ready!" });
       broadcastEvent({ ui: "step", summary: "Surfaced ✓ Verified (120 Hz)" });
       broadcastEvent({ ui: "task", title: "Inspect & patch session loop", state: "done", notes: ["Surfaced ✓"] });
     }, 2380)
   );
 }
 
+/**
+ * Two-Gear Adaptive 120Hz Cursor Sync:
+ * - Checks raw screen.getCursorScreenPoint() delta BEFORE cached DIP subtraction (zero getBounds() syscalls!).
+ * - Runs at 8ms (~125Hz) ONLY while cursor is actively moving.
+ * - Automatically downshifts after 220ms of stillness to a lightweight 120ms idle check (0 IPC traffic at rest!).
+ */
 function startCursorSyncLoop() {
-  let lastX = -99999;
-  let lastY = -99999;
-  cursorTimer = setInterval(() => {
+  const FAST_MS = 8;
+  const IDLE_MS = 120;
+  const STILL_SLEEP_MS = 220;
+
+  let lastRawX = -999999;
+  let lastRawY = -999999;
+  let lastMoveMs = 0;
+  let currentIntervalMs = 0;
+
+  const armLoop = (intervalMs) => {
+    if (isQuitting || currentIntervalMs === intervalMs) return;
+    if (cursorTimer) clearInterval(cursorTimer);
+    currentIntervalMs = intervalMs;
+    cursorTimer = setInterval(tickCursor, intervalMs);
+  };
+
+  const tickCursor = () => {
     if (!overlayWin || overlayWin.isDestroyed()) return;
     const pt = screen.getCursorScreenPoint();
-    const ob = overlayWin.getBounds();
-    const lx = pt.x - ob.x;
-    const ly = pt.y - ob.y;
-    if (lx !== lastX || ly !== lastY) {
-      lastX = lx;
-      lastY = ly;
-      overlayWin.webContents.send("freedive:cursor", { x: lx, y: ly });
+    const nowMs = performance.now();
+
+    if (pt.x !== lastRawX || pt.y !== lastRawY) {
+      lastRawX = pt.x;
+      lastRawY = pt.y;
+      lastMoveMs = nowMs;
+
+      // Follow cursor onto another monitor seamlessly unless an active flight pinned the target display
+      if (cachedActiveDisplay && Date.now() >= pinnedDisplayUntilMs) {
+        const db = cachedActiveDisplay.bounds;
+        if (pt.x < db.x || pt.x >= db.x + db.width || pt.y < db.y || pt.y >= db.y + db.height) {
+          const nextDisp = screen.getDisplayNearestPoint(pt);
+          if (nextDisp && nextDisp.id !== activeDisplayId) {
+            syncOverlayToDisplay(nextDisp);
+          }
+        }
+      }
+
+      const lx = pt.x - cachedOverlayBounds.x;
+      const ly = pt.y - cachedOverlayBounds.y;
+      overlayWin.webContents.send("spacedive:cursor", { x: lx, y: ly, ts: nowMs });
+
+      if (currentIntervalMs !== FAST_MS) {
+        armLoop(FAST_MS);
+      }
+    } else if (currentIntervalMs === FAST_MS && nowMs - lastMoveMs > STILL_SLEEP_MS) {
+      armLoop(IDLE_MS);
     }
-  }, 16);
+  };
+
+  armLoop(IDLE_MS);
 }
 
-function quitFreedive() {
+function quitSpacedive() {
   if (isQuitting) return;
   isQuitting = true;
-  if (cursorTimer) clearInterval(cursorTimer);
+  if (cursorTimer) {
+    clearInterval(cursorTimer);
+    cursorTimer = null;
+  }
+  clearNativePipTarget();
+  forceOverlayClickThroughMain();
   try {
     globalShortcut.unregisterAll();
   } catch {}
@@ -916,12 +1187,6 @@ function quitFreedive() {
     } catch {}
   }
   flushParkedAgyWindow(true);
-  if (voiceSttProc && !voiceSttProc.killed) {
-    try {
-      if (voiceSttProc.stdin) voiceSttProc.stdin.end();
-      voiceSttProc.kill();
-    } catch {}
-  }
   if (tray) {
     tray.destroy();
     tray = null;
@@ -929,20 +1194,40 @@ function quitFreedive() {
   app.quit();
 }
 
-ipcMain.on("freedive:overlay-hit", (_ev, interactive) => {
+ipcMain.on("spacedive:overlay-hit", (_ev, payload) => {
   if (!overlayWin || overlayWin.isDestroyed()) return;
-  // Never make full-screen overlay interactive while the menu popover is open
-  const wantInteractive = Boolean(interactive) && !(popoverWin && !popoverWin.isDestroyed() && popoverWin.isVisible());
-  if (wantInteractive === overlayInteractiveMain) return;
+  const rawInteractive = payload && typeof payload === "object" ? Boolean(payload.interactive) : Boolean(payload);
+  const hitRect = payload && typeof payload === "object" && payload.rect ? payload.rect : null;
+  const popOpen = Boolean(popoverWin && !popoverWin.isDestroyed() && popoverWin.isVisible());
+  const wantInteractive = rawInteractive && !popOpen;
+
+  const rectKey =
+    wantInteractive && hitRect
+      ? `${Math.round(hitRect.x || 0)},${Math.round(hitRect.y || 0)},${Math.round(hitRect.w || 0)},${Math.round(hitRect.h || 0)}`
+      : "";
+  if (wantInteractive === overlayInteractiveMain && rectKey === overlayHitKeyMain) return;
+
   overlayInteractiveMain = wantInteractive;
-  win32.setOverlayClickThrough(overlayWin, !overlayInteractiveMain);
+  overlayHitKeyMain = rectKey;
+  const disp = getActiveOverlayDisplay();
+  const sf = (disp && disp.scaleFactor) || 1;
+  win32.setOverlayClickThrough(overlayWin, !overlayInteractiveMain, overlayInteractiveMain ? hitRect : null, sf);
 });
 
-ipcMain.on("freedive:action", (_ev, msg) => {
+ipcMain.on("spacedive:action", (_ev, msg) => {
   if (!msg || !msg.action) return;
   switch (msg.action) {
     case "ask":
-      if (appConfig.smartAutoCloak && popoverWin && !popoverWin.isDestroyed() && popoverWin.isVisible() && !isVerifyRun) {
+      bridgeTaskActive = true;
+      bridgeTaskStartedAtMs = Date.now();
+      if (
+        appConfig.smartAutoCloak &&
+        normalizeMode(appConfig.defaultMode, "drive") !== "background" &&
+        popoverWin &&
+        !popoverWin.isDestroyed() &&
+        popoverWin.isVisible() &&
+        !isVerifyRun
+      ) {
         popoverWin.hide();
       }
       sendToBridge({ op: "ask", text: msg.text || "" });
@@ -950,6 +1235,9 @@ ipcMain.on("freedive:action", (_ev, msg) => {
     case "set_mode": {
       const nextMode = normalizeMode(msg.mode, appConfig.defaultMode);
       appConfig.defaultMode = nextMode;
+      if (nextMode !== "background") {
+        clearNativePipTarget();
+      }
       savePersistedSettings();
       broadcastConfig();
       if (rebuildTrayMenuFn) rebuildTrayMenuFn();
@@ -957,10 +1245,14 @@ ipcMain.on("freedive:action", (_ev, msg) => {
       break;
     }
     case "stop":
+      bridgeTaskActive = false;
+      clearNativePipTarget();
+      forceOverlayClickThroughMain();
       broadcastEvent({ ui: "clear_ink" });
       sendToBridge({ op: "stop" });
       break;
     case "confirm":
+      forceOverlayClickThroughMain();
       sendToBridge({ op: "confirm", confirm_id: msg.confirm_id || "", approved: Boolean(msg.approved) });
       break;
     case "clear_ink":
@@ -992,6 +1284,8 @@ ipcMain.on("freedive:action", (_ev, msg) => {
       break;
     case "run_routine":
       if (typeof msg.name === "string" && msg.name.trim()) {
+        bridgeTaskActive = true;
+        bridgeTaskStartedAtMs = Date.now();
         sendToBridge({ op: "run_routine", name: msg.name.trim() });
       }
       break;
@@ -1010,16 +1304,26 @@ ipcMain.on("freedive:action", (_ev, msg) => {
       if (popoverWin && !popoverWin.isDestroyed()) popoverWin.hide();
       break;
     case "show_popover":
-      if (popoverWin && !popoverWin.isDestroyed()) {
-        if (overlayInteractiveMain && overlayWin && !overlayWin.isDestroyed()) {
-          overlayInteractiveMain = false;
-          win32.setOverlayClickThrough(overlayWin, true);
-        }
+      if (popoverWin && !popoverWin.isDestroyed() && !isDriveTaskActivelyRunning()) {
+        forceOverlayClickThroughMain();
         suppressBlurUntil = Date.now() + 600;
         positionPopoverNearTray();
         popoverWin.show();
         popoverWin.moveTop();
         popoverWin.focus();
+      }
+      break;
+    case "start_drag_popover":
+      if (popoverWin && !popoverWin.isDestroyed()) {
+        const pt = screen.getCursorScreenPoint();
+        const [wx, wy] = popoverWin.getPosition();
+        popoverDragAnchor = { offX: pt.x - wx, offY: pt.y - wy };
+      }
+      break;
+    case "drag_popover":
+      if (popoverWin && !popoverWin.isDestroyed() && popoverDragAnchor) {
+        const pt = screen.getCursorScreenPoint();
+        popoverWin.setPosition(pt.x - popoverDragAnchor.offX, pt.y - popoverDragAnchor.offY, false);
       }
       break;
     case "move_popover_by":
@@ -1028,12 +1332,35 @@ ipcMain.on("freedive:action", (_ev, msg) => {
         popoverWin.setPosition(cx + Math.round(msg.dx || 0), cy + Math.round(msg.dy || 0), false);
       }
       break;
-    case "refresh_backdrop":
-      refreshPopoverBackdrop();
+    case "sync_popover_layout":
+      if (popoverWin && !popoverWin.isDestroyed()) {
+        const nextH = Math.max(184, Math.min(540, Math.round(Number(msg.height) || POPOVER_DEFAULT_HEIGHT_DIP)));
+        const curBounds = popoverWin.getBounds();
+        if (Math.abs(curBounds.height - nextH) >= 2) {
+          const disp =
+            screen.getDisplayNearestPoint({ x: curBounds.x + 80, y: curBounds.y + 40 }) || screen.getPrimaryDisplay();
+          const wa = disp.workArea;
+          const anchoredNearBottom = curBounds.y + curBounds.height >= wa.y + wa.height - 20;
+          let nextY = anchoredNearBottom ? wa.y + wa.height - nextH + 8 : curBounds.y;
+          nextY = Math.max(wa.y + 8, Math.min(nextY, wa.y + wa.height - nextH + 8));
+          const nextX = Math.max(wa.x + 8, Math.min(curBounds.x, wa.x + wa.width - POPOVER_WIDTH_DIP + 8));
+          popoverWin.setBounds({ x: nextX, y: nextY, width: POPOVER_WIDTH_DIP, height: nextH }, false);
+        }
+        activePipState.visibleInDom = Boolean(msg.pipVisible);
+        activePipState.rect = msg.pipRect || null;
+        if (typeof msg.pipHwnd === "number" && msg.pipHwnd === 0 && !activePipState.visibleInDom) {
+          clearNativePipTarget();
+        } else {
+          syncNativePipThumbnail();
+        }
+      }
       break;
     case "config":
       if (typeof msg.mascotColor === "string" && Engine.MANTA_PALETTES[msg.mascotColor]) {
         appConfig.mascotColor = msg.mascotColor;
+      }
+      if (typeof msg.mascotSkin === "string" && VALID_SKINS.includes(msg.mascotSkin)) {
+        appConfig.mascotSkin = msg.mascotSkin;
       }
       if (typeof msg.showAliceVoiceOrb === "boolean") appConfig.showAliceVoiceOrb = msg.showAliceVoiceOrb;
       if (typeof msg.lightTheme === "boolean") appConfig.lightTheme = msg.lightTheme;
@@ -1055,13 +1382,14 @@ ipcMain.on("freedive:action", (_ev, msg) => {
       }
       if (typeof msg.speedLevel === "number" && msg.speedLevel >= 1 && msg.speedLevel <= 5) {
         appConfig.speedLevel = Math.round(msg.speedLevel);
+        sendToBridge({ op: "set_speed", level: appConfig.speedLevel });
       }
       savePersistedSettings();
       broadcastConfig();
       if (rebuildTrayMenuFn) rebuildTrayMenuFn();
       break;
     case "quit":
-      quitFreedive();
+      quitSpacedive();
       break;
   }
 });
@@ -1071,14 +1399,15 @@ app.on("second-instance", () => {
 });
 
 app.whenReady().then(() => {
+  win32.ensureKillOnCloseJob();
   createOverlayWindow();
   createPopoverWindow();
   createSystemTray();
   startCursorSyncLoop();
 
   if (!isVerifyRun) {
-    // Register Alt+Space (MacBook thumb Spotlight position, verified free!) + Ctrl+Shift+Space backup
-    for (const accel of ["Alt+Space", "CommandOrControl+Shift+Space", "CommandOrControl+Space"]) {
+    // Register ONLY Alt+Space and Ctrl+Shift+Space (NEVER CommandOrControl+Space so IDE autocomplete stays intact!)
+    for (const accel of ["Alt+Space", "CommandOrControl+Shift+Space"]) {
       try {
         globalShortcut.register(accel, () => togglePopover());
       } catch {}
@@ -1087,14 +1416,17 @@ app.whenReady().then(() => {
     startAliceVoiceSyncDaemon();
   }
 
-  screen.on("display-metrics-changed", () => {
-    if (overlayWin && !overlayWin.isDestroyed()) {
-      overlayWin.setBounds(getOverlayDipBounds());
-      applyOverlayHardening();
-    }
+  const handleDisplayChange = () => {
+    const nextDisp = getActiveOverlayDisplay();
+    syncOverlayToDisplay(nextDisp, true);
     positionPopoverNearTray();
+    syncNativePipThumbnail();
     broadcastConfig();
-  });
+  };
+
+  screen.on("display-added", handleDisplayChange);
+  screen.on("display-removed", handleDisplayChange);
+  screen.on("display-metrics-changed", handleDisplayChange);
 
   if (desktopShotPath) {
     setTimeout(async () => {
@@ -1110,7 +1442,7 @@ app.whenReady().then(() => {
       } catch (e) {
         console.error("[DesktopShot]", e);
       } finally {
-        quitFreedive();
+        quitSpacedive();
       }
     }, 1300);
   }
@@ -1125,21 +1457,21 @@ app.whenReady().then(() => {
         fs.mkdirSync(captureOutDir, { recursive: true });
         if (popoverWin && !popoverWin.isDestroyed()) {
           const popClosed = await popoverWin.webContents.capturePage();
-          fs.writeFileSync(path.join(captureOutDir, "freedive_macbook_popover.png"), popClosed.toPNG());
+          fs.writeFileSync(path.join(captureOutDir, "spacedive_macbook_popover.png"), popClosed.toPNG());
 
           await popoverWin.webContents.executeJavaScript("document.getElementById('btnGear').click();");
-          await new Promise((r) => setTimeout(r, 200));
+          await new Promise((r) => setTimeout(r, 220));
           const popGear = await popoverWin.webContents.capturePage();
-          fs.writeFileSync(path.join(captureOutDir, "freedive_macbook_settings_open.png"), popGear.toPNG());
+          fs.writeFileSync(path.join(captureOutDir, "spacedive_macbook_settings_open.png"), popGear.toPNG());
         }
         if (overlayWin && !overlayWin.isDestroyed()) {
           const ovImg = await overlayWin.webContents.capturePage();
-          fs.writeFileSync(path.join(captureOutDir, "freedive_demo_badges_verified.png"), ovImg.toPNG());
+          fs.writeFileSync(path.join(captureOutDir, "spacedive_demo_badges_verified.png"), ovImg.toPNG());
         }
       } catch (e) {
         console.error("[CaptureVerify]", e);
       } finally {
-        quitFreedive();
+        quitSpacedive();
       }
     }, 1550);
   }

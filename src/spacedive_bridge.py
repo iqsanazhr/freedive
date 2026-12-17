@@ -1,17 +1,22 @@
-"""Freedive PRISM Windows 11 Session Bridge (v0.3.0).
+"""Spacedive Windows 11 Session Bridge (v0.4.0).
 
-Connects the native Windows Freedive 120Hz overlay/popover UI to Freefall's
-patched Python brain (`freedive_serve.py` on ws://127.0.0.1:8765/v1/session)
-and native x64 UI Automation daemon (`FreediveUia.exe`).
+Connects the native Windows Spacedive 120Hz overlay/popover UI to Spacedive's
+patched Python brain (`spacedive_serve.py` on ws://127.0.0.1:8765/v1/session)
+and native x64 UI Automation daemon (`SpacediveUia.exe`).
 
-Because this bridge holds the single active /v1/session connection on port 8765,
-every MCP call from Google Antigravity (`agy`) and Hermes (`D:\\hermes`)
-automatically attaches via ~/.freefall/control-8765.json and drives:
-  - `drive`: smooth quadratic Bezier physical OS cursor glide synchronized with
-    the 120Hz Pelagic Manta (`OUR_TAG = 0x05C7D1FE`, instant `<16ms` Esc x2 halt).
-  - `background`: silent UI Automation / Win32 message dispatch via
-    `FreediveUia.exe` without moving or stealing the user's physical cursor.
-  - `guide` / `dry-run`: glass guidance lenses and non-acting simulation.
+Key SOTA Architecture:
+  - Demand-Driven `0%` Idle CPU Capture via `wgc_capture.SpacediveSmartBackend`
+    with synchronous fail-closed `IsPassword` blackout and `<5ms` 1:1 HiDPI RAM crops.
+  - Per-HWND Occlusion-Free Background `Private Mode` via `capture_window_jpeg(hwnd)`
+    + `ax_query(hwnd=...)` + 120Hz DWM Thumbnail PiP (`emit_ui("pip_target", ...)`).
+  - UIPI-Immune `GetCursorPos()` Mouse Takeover (`>= 110px` human nudge over Admin
+    windows, UAC Secure Desktop detection), High-IL Foreground `frames_held` guard,
+    and zero-hang `OSError` handling (`uipi_elevated_window`).
+  - Immediate post-injection `"at"` command timestamps + `"observed.opened_app"` +
+    async state pushes (eliminating `+1.5s` `_settle()` stalls & `done` refusals).
+  - Serialized `handle_commands`, lock-safe `SpacediveUiaClient` with 2-timeout
+    auto-restart, ctypes `iphlpapi.GetExtendedTcpTable`, Win32 Job Object lifecycle,
+    and speculative `voice_partial` UIA/HWND pre-warming.
 """
 
 from __future__ import annotations
@@ -19,15 +24,18 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+from contextlib import suppress
 import ctypes
 from ctypes import wintypes
 import hashlib
 import hmac
+import inspect
 from io import BytesIO
 import json
 import math
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import socket
@@ -39,15 +47,24 @@ import time
 from typing import Any
 import winreg
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageChops, ImageDraw
 
 SRC_DIR = Path(__file__).resolve().parent
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-import freefall_win_patch
+import spacedive_win_patch
 
-freefall_win_patch.apply()
+spacedive_win_patch.apply()
+
+try:
+    from wgc_capture import (
+        SpacediveSmartBackend as _SpacediveSmartBackend,
+        capture_window_jpeg as _capture_window_jpeg,
+    )
+except ImportError:
+    _SpacediveSmartBackend = None
+    _capture_window_jpeg = None
 
 try:
     from freefall.open_links import instant_link as _ff_instant_link, link_error as _ff_link_error
@@ -66,22 +83,75 @@ from freefall.act.mapping import Mapping
 from freefall.capture.backends import make_backend
 from freefall.capture.capturer import Capturer
 from freefall.capture.displays import cursor_position, list_displays, pick_display
-from freefall.capture.gate import ChangeGate
+from freefall.capture.gate import ChangeGate, downscale, encode_jpeg
 from freefall.capture.ring import FrameRing
 from freefall.clock import SessionClock
 from freefall.commands import ELEMENT_REF_VERBS, Command, describe_command, parse_line
 from freefall.config import load_config
 from freefall.safety import KillSwitch
-from freefall.server import socket_path
+from freefall.server import OWNER_APP_ROLE, OWNER_BRAIN_ROLE, socket_path
 from freefall.server.dispatch import crop_png
-from freefall.types import Frame
+from freefall.types import DisplayGeometry, Frame
 
 HEADER = struct.Struct(">BdI")
-DEFAULT_PORT = int(os.environ.get("FREEFALL_PORT", "8765"))
+DEFAULT_PORT = int(os.environ.get("SPACEDIVE_PORT", "8765"))
 VALID_MODES = ("dry-run", "background", "drive", "guide")
 DRIVE_GLIDE_VERBS = ("move", "click", "double", "scroll", "drag")
 MOUSE_TAKEOVER_DISTANCE_PX = 110.0
 MOUSE_TAKEOVER_WINDOW_S = 0.30
+DEFAULT_SESSION_MEMORY = "Spacedive Windows 11 desktop session (6-task follow-up context enabled)."
+
+SPEED_LEVEL_MULTIPLIERS: dict[int, float] = {
+    1: 1.45,
+    2: 1.18,
+    3: 1.00,
+    4: 0.64,
+    5: 0.38,
+}
+
+_DANGEROUS_OPEN_EXTS = frozenset(
+    {
+        ".bat",
+        ".cmd",
+        ".ps1",
+        ".psm1",
+        ".psd1",
+        ".vbs",
+        ".vbe",
+        ".js",
+        ".jse",
+        ".wsf",
+        ".wsh",
+        ".hta",
+        ".reg",
+        ".msi",
+        ".msp",
+        ".exe",
+        ".scr",
+        ".com",
+        ".pif",
+        ".cpl",
+        ".msc",
+        ".jar",
+        ".dll",
+        ".sys",
+        ".lnk",
+        ".url",
+    }
+)
+
+_VOICE_APP_MENTION_RE = re.compile(
+    r"\b(?:di|buka|ke|pada|in|on|open|inside)\s+(?:aplikasi\s+|jendela\s+)?([A-Za-z0-9][A-Za-z0-9 .+-]{1,32})$",
+    re.I,
+)
+_DEICTIC_ASK_RE = re.compile(
+    r"\b(this|that|here|these|those|selected|highlighted|ini|itu|di\s+sini|situ|terpilih|yang\s+dipilih)\b",
+    re.I,
+)
+
+
+class _UipiBlockedError(OSError):
+    """Raised when Win32 SendInput is blocked by UIPI against an elevated foreground window."""
 
 
 class _BridgeElementTable:
@@ -105,7 +175,7 @@ def _grab_native_crop_jpeg(
     secure_rects: list[tuple[int, int, int, int]],
     jpeg_quality: int = 88,
 ) -> tuple[int, int, int, int, str] | None:
-    """Grab a 1:1 physical pixel patch `(w x h)` centered at `(gx, gy)` directly from the display."""
+    """Fallback 1:1 physical pixel patch `(w x h)` centered at `(gx, gy)` with fail-closed `secure_rects` masking."""
     import mss
 
     dx, dy, dw, dh = disp_bounds
@@ -121,26 +191,28 @@ def _grab_native_crop_jpeg(
         im = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
 
     if secure_rects:
-        painter = ImageDraw.Draw(im)
-        for sx, sy, sw, sh in secure_rects:
-            ix1 = max(0, sx - ox - 4)
-            iy1 = max(0, sy - oy - 4)
-            ix2 = min(cw, sx + sw - ox + 4)
-            iy2 = min(ch, sy + sh - oy + 4)
-            if ix2 > ix1 and iy2 > iy1:
-                painter.rectangle([ix1, iy1, ix2, iy2], fill=(0, 0, 0))
+        try:
+            painter = ImageDraw.Draw(im)
+            for sx, sy, sw, sh in secure_rects:
+                ix1 = max(0, int(sx) - ox - 4)
+                iy1 = max(0, int(sy) - oy - 4)
+                ix2 = min(cw, int(sx) + int(sw) - ox + 4)
+                iy2 = min(ch, int(sy) + int(sh) - oy + 4)
+                if ix2 > ix1 and iy2 > iy1:
+                    painter.rectangle([ix1, iy1, ix2, iy2], fill=(0, 0, 0))
+        except Exception as exc:
+            raise RuntimeError("mask_error") from exc
 
     buf = BytesIO()
     im.save(buf, format="JPEG", quality=max(60, min(95, int(jpeg_quality))))
     b64 = base64.b64encode(buf.getvalue()).decode("ascii")
     return ox, oy, cw, ch, b64
 
+
 ROOT_DIR = SRC_DIR.parent
-SERVE_SCRIPT = SRC_DIR / "freedive_serve.py"
-UIA_EXE = ROOT_DIR / "bin" / "FreediveUia.exe"
-ACTIVE_PORT_FILE = Path.home() / ".freefall" / "freedive-active-port.txt"
-OWNER_APP_ROLE = b"freefall owner app\n"
-OWNER_BRAIN_ROLE = b"freefall owner brain\n"
+SERVE_SCRIPT = SRC_DIR / "spacedive_serve.py"
+UIA_EXE = ROOT_DIR / "bin" / "SpacediveUia.exe"
+ACTIVE_PORT_FILE = Path.home() / ".spacedive" / "spacedive-active-port.txt"
 
 
 def compute_owner_proof(token: str, role: bytes, nonce: str) -> str:
@@ -150,7 +222,7 @@ def compute_owner_proof(token: str, role: bytes, nonce: str) -> str:
 def log_err(msg: str) -> None:
     try:
         ts = time.strftime("%Y-%m-%d %H:%M:%S")
-        sys.stderr.write(f"[{ts}] [freedive-bridge] {msg}\n")
+        sys.stderr.write(f"[{ts}] [spacedive-bridge] {msg}\n")
         sys.stderr.flush()
     except OSError:
         pass
@@ -165,8 +237,17 @@ def emit_ui(event: str, **data: Any) -> None:
         pass
 
 
+def _safe_cursor_position() -> tuple[float, float] | None:
+    """Read physical cursor via `GetCursorPos()`, returning `None` on UAC Secure Desktop (`Winlogon`)."""
+    try:
+        cx, cy = cursor_position()
+        return float(cx), float(cy)
+    except OSError:
+        return None
+
+
 def resolve_initial_mode(cli_mode: str | None = None, env: dict[str, str] | None = None) -> str:
-    """Resolve initial session mode from `--mode` CLI flag or `FREEDIVE_DEFAULT_MODE`."""
+    """Resolve initial session mode from `--mode` CLI flag or `SPACEDIVE_DEFAULT_MODE`."""
     if cli_mode is not None and cli_mode.strip():
         candidate = cli_mode.strip().lower()
         if candidate in VALID_MODES:
@@ -174,14 +255,14 @@ def resolve_initial_mode(cli_mode: str | None = None, env: dict[str, str] | None
         log_err(f"Ignoring invalid --mode {cli_mode!r}; expected one of {VALID_MODES}")
 
     env_map = os.environ if env is None else env
-    raw_env = env_map.get("FREEDIVE_DEFAULT_MODE")
+    raw_env = env_map.get("SPACEDIVE_DEFAULT_MODE")
     if raw_env is not None and raw_env.strip():
         candidate = raw_env.strip().lower()
         if candidate in VALID_MODES:
             return candidate
         if candidate in ("1", "true", "yes", "default"):
             return "drive"
-        log_err(f"Invalid FREEDIVE_DEFAULT_MODE={raw_env!r}; defaulting to 'drive'")
+        log_err(f"Invalid SPACEDIVE_DEFAULT_MODE={raw_env!r}; defaulting to 'drive'")
         return "drive"
 
     return "background"
@@ -194,50 +275,187 @@ def extract_open_target(args: dict[str, Any]) -> str:
 
 def port_open(host: str, port: int) -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.settimeout(0.25)
+        sock.settimeout(0.20)
         return sock.connect_ex((host, port)) == 0
 
 
-def _listening_pid_on_port(port: int) -> int | None:
-    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+# --------------------- Fast ctypes TCP Port Lookup, Job Object & UIPI Integrity
+class _MIB_TCPROW_OWNER_PID(ctypes.Structure):
+    _fields_ = [
+        ("dwState", wintypes.DWORD),
+        ("dwLocalAddr", wintypes.DWORD),
+        ("dwLocalPort", wintypes.DWORD),
+        ("dwRemoteAddr", wintypes.DWORD),
+        ("dwRemotePort", wintypes.DWORD),
+        ("dwOwningPid", wintypes.DWORD),
+    ]
+
+
+class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("PerProcessUserTimeLimit", ctypes.c_longlong),
+        ("PerJobUserTimeLimit", ctypes.c_longlong),
+        ("LimitFlags", wintypes.DWORD),
+        ("MinimumWorkingSetSize", ctypes.c_size_t),
+        ("MaximumWorkingSetSize", ctypes.c_size_t),
+        ("ActiveProcessLimit", wintypes.DWORD),
+        ("Affinity", ctypes.c_size_t),
+        ("PriorityClass", wintypes.DWORD),
+        ("SchedulingClass", wintypes.DWORD),
+    ]
+
+
+class _IO_COUNTERS(ctypes.Structure):
+    _fields_ = [
+        ("ReadOperationCount", ctypes.c_ulonglong),
+        ("WriteOperationCount", ctypes.c_ulonglong),
+        ("OtherOperationCount", ctypes.c_ulonglong),
+        ("ReadTransferCount", ctypes.c_ulonglong),
+        ("WriteTransferCount", ctypes.c_ulonglong),
+        ("OtherTransferCount", ctypes.c_ulonglong),
+    ]
+
+
+class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+        ("IoInfo", _IO_COUNTERS),
+        ("ProcessMemoryLimit", ctypes.c_size_t),
+        ("JobMemoryLimit", ctypes.c_size_t),
+        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+        ("PeakJobMemoryUsed", ctypes.c_size_t),
+    ]
+
+
+_BRIDGE_JOB_HANDLE: int = 0
+
+
+def _ensure_child_job_object() -> int:
+    """Create a Win32 Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so children never orphan."""
+    global _BRIDGE_JOB_HANDLE
+    if _BRIDGE_JOB_HANDLE:
+        return _BRIDGE_JOB_HANDLE
     try:
-        res = subprocess.run(
-            ["netstat", "-ano", "-p", "tcp"],
-            capture_output=True,
-            text=True,
-            timeout=2.5,
-            creationflags=creationflags,
-        )
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        k32.CreateJobObjectW.restype = wintypes.HANDLE
+        k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        k32.SetInformationJobObject.restype = wintypes.BOOL
+
+        h_job = k32.CreateJobObjectW(None, None)
+        if not h_job:
+            return 0
+        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        info.BasicLimitInformation.LimitFlags = 0x00002000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not k32.SetInformationJobObject(
+            h_job,
+            9,  # JobObjectExtendedLimitInformation
+            ctypes.byref(info),
+            ctypes.sizeof(info),
+        ):
+            return 0
+        _BRIDGE_JOB_HANDLE = int(h_job)
+        return _BRIDGE_JOB_HANDLE
+    except Exception:
+        return 0
+
+
+def _assign_pid_to_bridge_job(pid: int | None) -> None:
+    if not pid or pid <= 0:
+        return
+    h_job = _ensure_child_job_object()
+    if not h_job:
+        return
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        k32.AssignProcessToJobObject.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        # PROCESS_SET_QUOTA (0x0100) | PROCESS_TERMINATE (0x0001)
+        h_proc = k32.OpenProcess(0x0101, False, int(pid))
+        if h_proc:
+            try:
+                k32.AssignProcessToJobObject(wintypes.HANDLE(h_job), h_proc)
+            finally:
+                k32.CloseHandle(h_proc)
+    except Exception:
+        pass
+
+
+def _listening_pid_on_port(port: int) -> int | None:
+    """Sub-millisecond `iphlpapi.GetExtendedTcpTable` TCPv4 listener PID lookup (zero subprocess spawns)."""
+    try:
+        iphlp = ctypes.WinDLL("iphlpapi", use_last_error=True)
+        iphlp.GetExtendedTcpTable.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(wintypes.DWORD),
+            wintypes.BOOL,
+            wintypes.ULONG,
+            ctypes.c_int,
+            wintypes.ULONG,
+        ]
+        iphlp.GetExtendedTcpTable.restype = wintypes.DWORD
+
+        AF_INET = 2
+        TCP_TABLE_OWNER_PID_LISTENER = 3
+        size = wintypes.DWORD(0)
+        iphlp.GetExtendedTcpTable(None, ctypes.byref(size), False, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0)
+        if size.value <= 0:
+            return None
+        buf = ctypes.create_string_buffer(size.value + 256)
+        size.value = len(buf)
+        rc = iphlp.GetExtendedTcpTable(buf, ctypes.byref(size), False, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0)
+        if rc != 0:
+            return None
+
+        num_entries = struct.unpack_from("<I", buf.raw, 0)[0]
+        row_size = ctypes.sizeof(_MIB_TCPROW_OWNER_PID)
+        loopback_le = struct.unpack("<I", socket.inet_aton("127.0.0.1"))[0]
+        for idx in range(num_entries):
+            off = 4 + idx * row_size
+            if off + row_size > size.value:
+                break
+            row = _MIB_TCPROW_OWNER_PID.from_buffer_copy(buf.raw, off)
+            local_port = socket.ntohs(int(row.dwLocalPort) & 0xFFFF)
+            if local_port == int(port) and int(row.dwLocalAddr) in (0, loopback_le):
+                return int(row.dwOwningPid)
     except Exception:
         return None
-    needle = f"127.0.0.1:{port}"
-    needle_any = f"0.0.0.0:{port}"
-    for line in res.stdout.splitlines():
-        parts = line.split()
-        if len(parts) >= 5 and parts[0].upper() == "TCP" and parts[3].upper() == "LISTENING":
-            if parts[1] in (needle, needle_any) and parts[4].isdigit():
-                return int(parts[4])
     return None
 
 
-def _process_command_line(pid: int) -> str:
-    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+def _process_image_path(pid: int) -> str:
+    """Unspoofable kernel executable image path via `QueryFullProcessImageNameW` (<0.05ms)."""
     try:
-        res = subprocess.run(
-            [
-                "powershell.exe",
-                "-NoProfile",
-                "-Command",
-                f"(Get-CimInstance Win32_Process -Filter 'ProcessId = {int(pid)}').CommandLine",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=3.0,
-            creationflags=creationflags,
-        )
-        return (res.stdout or "").strip()
+        _, k32 = _win32_apis()
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not h:
+            return ""
+        try:
+            size = wintypes.DWORD(512)
+            buf = ctypes.create_unicode_buffer(512)
+            if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+                return buf.value[: size.value]
+            return ""
+        finally:
+            k32.CloseHandle(h)
     except Exception:
         return ""
+
+
+def _is_owned_spacedive_python(exe_path: str) -> bool:
+    if not exe_path:
+        return False
+    norm = os.path.normcase(os.path.abspath(exe_path))
+    if norm == os.path.normcase(os.path.abspath(sys.executable)):
+        return True
+    return norm.endswith("\\python.exe") and (
+        "\\spacedive\\" in norm or "\\freefall\\brain\\python\\" in norm
+    )
 
 
 def _terminate_pid(pid: int) -> bool:
@@ -259,7 +477,7 @@ def _terminate_pid(pid: int) -> bool:
 
 
 def _prepare_brain_port(preferred_port: int) -> int:
-    """Stop orphaned Freefall/Freedive brain on `preferred_port`, or move to next free port if a foreign app holds it."""
+    """Stop orphaned Spacedive brain on `preferred_port` via fast ctypes, or move to next free port."""
     for offset in range(11):
         cand = preferred_port + offset
         if not port_open("127.0.0.1", cand):
@@ -267,17 +485,15 @@ def _prepare_brain_port(preferred_port: int) -> int:
         pid = _listening_pid_on_port(cand)
         if not pid or pid == os.getpid():
             continue
-        cmdline = _process_command_line(pid).lower()
-        if "freefall.cli" in cmdline or "freedive_serve.py" in cmdline:
-            log_err(f"Replacing existing Freefall brain (pid={pid}) on 127.0.0.1:{cand} for v0.3.0 owner handshake")
+        exe_path = _process_image_path(pid)
+        if _is_owned_spacedive_python(exe_path):
+            log_err(f"Replacing existing Spacedive brain (pid={pid}) on 127.0.0.1:{cand} for v0.4.0 owner handshake")
             if _terminate_pid(pid):
-                deadline = time.monotonic() + 3.0
+                deadline = time.monotonic() + 2.5
                 while time.monotonic() < deadline and port_open("127.0.0.1", cand):
-                    time.sleep(0.1)
-                try:
+                    time.sleep(0.06)
+                with suppress(OSError):
                     Path(socket_path(cand)).unlink(missing_ok=True)
-                except OSError:
-                    pass
                 if not port_open("127.0.0.1", cand):
                     return cand
         elif offset == 0:
@@ -289,8 +505,9 @@ def start_bundled_brain(preferred_port: int) -> tuple[subprocess.Popen, int, str
     port = _prepare_brain_port(preferred_port)
     owner_token = secrets.token_hex(32)
     env = dict(os.environ)
-    env["FREEFALL_EXIT_WITH_APP"] = "1"
-    env["FREEFALL_OWNER_TOKEN"] = owner_token
+    env["SPACEDIVE_EXIT_WITH_APP"] = "1"
+    env["SPACEDIVE_OWNER_TOKEN"] = owner_token
+    env["SPACEDIVE_PORT"] = str(port)
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
     cmd = [sys.executable, "-B", str(SERVE_SCRIPT), "--host", "127.0.0.1", "--port", str(port)]
     proc = subprocess.Popen(
@@ -301,21 +518,20 @@ def start_bundled_brain(preferred_port: int) -> tuple[subprocess.Popen, int, str
         env=env,
         creationflags=creationflags,
     )
+    _assign_pid_to_bridge_job(proc.pid)
     ctrl_file = Path(socket_path(port))
     deadline = time.monotonic() + 25.0
     while time.monotonic() < deadline:
         if proc.poll() is not None:
-            raise RuntimeError(f"freedive_serve.py exited early with code {proc.returncode}")
+            raise RuntimeError(f"spacedive_serve.py exited early with code {proc.returncode}")
         if port_open("127.0.0.1", port) and ctrl_file.is_file():
-            try:
+            with suppress(OSError):
                 ACTIVE_PORT_FILE.parent.mkdir(parents=True, exist_ok=True)
                 ACTIVE_PORT_FILE.write_text(str(port), encoding="utf-8")
-            except OSError:
-                pass
             return proc, port, owner_token
-        time.sleep(0.12)
+        time.sleep(0.08)
     proc.terminate()
-    raise RuntimeError(f"freedive_serve.py did not listen on 127.0.0.1:{port} within 25s")
+    raise RuntimeError(f"spacedive_serve.py did not listen on 127.0.0.1:{port} within 25s")
 
 
 async def control_call(port: int, op: str, **kwargs: Any) -> Any:
@@ -333,16 +549,19 @@ async def control_call(port: int, op: str, **kwargs: Any) -> Any:
         resp = json.loads(raw.decode("utf-8"))
     finally:
         writer.close()
+        with suppress(Exception):
+            await writer.wait_closed()
     if "error" in resp:
         raise RuntimeError(str(resp["error"]))
     return resp.get("value")
 
 
 # ------------------------------------------------ Bezier & Flight Choreography
-def flight_duration(x1: float, y1: float, x2: float, y2: float) -> float:
-    """Snappy macOS Skydive-class Bezier glide duration (120ms..260ms)."""
+def flight_duration(x1: float, y1: float, x2: float, y2: float, speed_scale: float = 1.0) -> float:
+    """Snappy Bezier glide duration scaled by user `speedLevel` (Level 5 = 0.38x)."""
     dist = math.hypot(x2 - x1, y2 - y1)
-    return min(max(dist / 3100.0, 0.12), 0.26)
+    base = min(max(dist / 3100.0, 0.12), 0.26)
+    return max(0.04, base * max(0.25, min(2.0, float(speed_scale))))
 
 
 def fast_smooth_ease(u: float) -> float:
@@ -436,6 +655,30 @@ def scale_rect_to_frame(
     return cx1, cy1, cx2 - cx1, cy2 - cy1
 
 
+def _draw_overlaps_secure_rect(phys_args: dict[str, Any], secure_rects: list[tuple[int, int, int, int]]) -> bool:
+    if not secure_rects:
+        return False
+    boxes: list[tuple[float, float, float, float]] = []
+    if all(k in phys_args for k in ("x", "y", "w", "h")):
+        x, y, w, h = float(phys_args["x"]), float(phys_args["y"]), float(phys_args["w"]), float(phys_args["h"])
+        boxes.append((x, y, x + w, y + h))
+    elif all(k in phys_args for k in ("x", "y", "r")):
+        x, y, r = float(phys_args["x"]), float(phys_args["y"]), float(phys_args["r"])
+        boxes.append((x - r, y - r, x + r, y + r))
+    elif "x" in phys_args and "y" in phys_args:
+        x, y = float(phys_args["x"]), float(phys_args["y"])
+        boxes.append((x - 8.0, y - 8.0, x + 8.0, y + 8.0))
+    elif "x2" in phys_args and "y2" in phys_args:
+        x, y = float(phys_args["x2"]), float(phys_args["y2"])
+        boxes.append((x - 8.0, y - 8.0, x + 8.0, y + 8.0))
+
+    for bx1, by1, bx2, by2 in boxes:
+        for sx, sy, sw, sh in secure_rects:
+            if bx1 < sx + sw + 4 and bx2 > sx - 4 and by1 < sy + sh + 4 and by2 > sy - 4:
+                return True
+    return False
+
+
 _AX_QUERY_ROLE_MAP = {
     "button": "AXButton",
     "axbutton": "AXButton",
@@ -462,6 +705,9 @@ _AX_QUERY_ROLE_MAP = {
     "listitem": "AXRow",
     "axrow": "AXRow",
     "axcell": "AXCell",
+    "slider": "AXSlider",
+    "axslider": "AXSlider",
+    "spinner": "AXIncrementor",
     "text": "AXStaticText",
     "static": "AXStaticText",
     "axstatictext": "AXStaticText",
@@ -495,6 +741,7 @@ class _GUITHREADINFO(ctypes.Structure):
 
 _U32 = None
 _K32 = None
+_ADV32 = None
 
 
 def _win32_apis() -> tuple[Any, Any]:
@@ -527,6 +774,8 @@ def _win32_apis() -> tuple[Any, Any]:
     u32.RealGetWindowClassW.restype = wintypes.UINT
     u32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
     u32.GetWindowRect.restype = wintypes.BOOL
+    u32.IsWindow.argtypes = [wintypes.HWND]
+    u32.IsWindow.restype = wintypes.BOOL
     u32.IsWindowVisible.argtypes = [wintypes.HWND]
     u32.IsWindowVisible.restype = wintypes.BOOL
     u32.IsIconic.argtypes = [wintypes.HWND]
@@ -537,6 +786,10 @@ def _win32_apis() -> tuple[Any, Any]:
     u32.SetForegroundWindow.restype = wintypes.BOOL
     u32.IsWindowEnabled.argtypes = [wintypes.HWND]
     u32.IsWindowEnabled.restype = wintypes.BOOL
+    u32.OpenInputDesktop.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    u32.OpenInputDesktop.restype = wintypes.HANDLE
+    u32.CloseDesktop.argtypes = [wintypes.HANDLE]
+    u32.CloseDesktop.restype = wintypes.BOOL
     u32.EnumWindows.argtypes = [ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM), wintypes.LPARAM]
     u32.EnumWindows.restype = wintypes.BOOL
     u32.EnumChildWindows.argtypes = [
@@ -560,6 +813,85 @@ def _win32_apis() -> tuple[Any, Any]:
 
     _U32, _K32 = u32, k32
     return u32, k32
+
+
+def _advapi32() -> Any:
+    global _ADV32
+    if _ADV32 is not None:
+        return _ADV32
+    adv = ctypes.WinDLL("advapi32", use_last_error=True)
+    adv.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+    adv.OpenProcessToken.restype = wintypes.BOOL
+    adv.GetTokenInformation.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    adv.GetTokenInformation.restype = wintypes.BOOL
+    adv.GetSidSubAuthorityCount.argtypes = [ctypes.c_void_p]
+    adv.GetSidSubAuthorityCount.restype = ctypes.POINTER(ctypes.c_ubyte)
+    adv.GetSidSubAuthority.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+    adv.GetSidSubAuthority.restype = ctypes.POINTER(wintypes.DWORD)
+    _ADV32 = adv
+    return adv
+
+
+def _is_foreground_high_il_or_secure_desktop() -> bool:
+    """Fast `<0.05ms` native check for UAC Secure Desktop or High-IL (>= 0x3000) Admin foreground process."""
+    try:
+        u32, k32 = _win32_apis()
+        # 1. Check UAC Secure Desktop / Winlogon (`OpenInputDesktop` fails when switched away from Default desktop)
+        h_desk = u32.OpenInputDesktop(0, False, 0x0001)  # DESKTOP_READOBJECTS
+        if not h_desk:
+            return True
+        u32.CloseDesktop(h_desk)
+
+        fg = u32.GetForegroundWindow()
+        if not fg:
+            return False
+        pid = wintypes.DWORD(0)
+        u32.GetWindowThreadProcessId(fg, ctypes.byref(pid))
+        if not pid.value or pid.value == os.getpid():
+            return False
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        TOKEN_QUERY = 0x0008
+        TokenIntegrityLevel = 25
+        SECURITY_MANDATORY_HIGH_RID = 0x3000
+
+        h_proc = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+        if not h_proc:
+            # Protected/System process that refuses even LIMITED_INFORMATION from Medium IL
+            return True
+        try:
+            adv = _advapi32()
+            h_tok = wintypes.HANDLE()
+            if not adv.OpenProcessToken(h_proc, TOKEN_QUERY, ctypes.byref(h_tok)):
+                return False
+            try:
+                needed = wintypes.DWORD(0)
+                adv.GetTokenInformation(h_tok, TokenIntegrityLevel, None, 0, ctypes.byref(needed))
+                if needed.value <= 0:
+                    return False
+                buf = ctypes.create_string_buffer(needed.value)
+                if not adv.GetTokenInformation(h_tok, TokenIntegrityLevel, buf, needed.value, ctypes.byref(needed)):
+                    return False
+                p_sid = ctypes.cast(buf, ctypes.POINTER(ctypes.c_void_p)).contents
+                if not p_sid:
+                    return False
+                p_cnt = adv.GetSidSubAuthorityCount(p_sid)
+                if not p_cnt or p_cnt.contents.value == 0:
+                    return False
+                rid_ptr = adv.GetSidSubAuthority(p_sid, p_cnt.contents.value - 1)
+                return bool(rid_ptr and int(rid_ptr.contents.value) >= SECURITY_MANDATORY_HIGH_RID)
+            finally:
+                k32.CloseHandle(h_tok)
+        finally:
+            k32.CloseHandle(h_proc)
+    except Exception:
+        return False
 
 
 def _hwnd_title(u32: Any, hwnd: int) -> str:
@@ -598,9 +930,9 @@ def _hwnd_proc_info(u32: Any, k32: Any, hwnd: int) -> tuple[int, str, str]:
         k32.CloseHandle(h)
 
 
-def _is_freedive_own_process(proc_name: str, full_path: str) -> bool:
+def _is_spacedive_own_process(proc_name: str, full_path: str) -> bool:
     plow = proc_name.lower()
-    if plow in ("freedive", "freedivevoicesync", "freediveuia"):
+    if plow in ("spacedive", "spacedivevoicesync", "spacediveuia"):
         return True
     if full_path:
         try:
@@ -613,6 +945,63 @@ def _is_freedive_own_process(proc_name: str, full_path: str) -> bool:
     return False
 
 
+_WIN_COUNT_CACHE: tuple[float, int] = (0.0, 1)
+
+
+def _count_visible_top_windows() -> int:
+    """Fast cached visible user window count for `media.frame.meta` (`windows` integer field)."""
+    global _WIN_COUNT_CACHE
+    now = time.monotonic()
+    if (now - _WIN_COUNT_CACHE[0]) < 0.50:
+        return _WIN_COUNT_CACHE[1]
+    u32, _ = _win32_apis()
+    count = 0
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def _cb(hwnd: int, _lp: int) -> bool:
+        nonlocal count
+        if u32.IsWindowVisible(hwnd) and not u32.IsIconic(hwnd):
+            rc = wintypes.RECT()
+            if u32.GetWindowRect(hwnd, ctypes.byref(rc)):
+                if (rc.right - rc.left) >= 80 and (rc.bottom - rc.top) >= 60:
+                    count += 1
+        return True
+
+    with suppress(Exception):
+        u32.EnumWindows(_cb, 0)
+    res = max(1, count)
+    _WIN_COUNT_CACHE = (now, res)
+    return res
+
+
+def _compute_changed_rect_thumb(
+    prev_thumb: Image.Image | None,
+    jpeg_bytes: bytes,
+    frame_w: int,
+    frame_h: int,
+) -> tuple[Image.Image | None, list[int]]:
+    """Compute `[x, y, w, h]` bounding rect of changed pixels on a `96x60` luma thumbnail in `<0.6ms`."""
+    try:
+        with Image.open(BytesIO(jpeg_bytes)) as im:
+            thumb = im.convert("L").resize((96, 60), Image.Resampling.NEAREST)
+        if prev_thumb is None:
+            return thumb, [0, 0, frame_w, frame_h]
+        diff = ImageChops.difference(prev_thumb, thumb)
+        bbox = diff.point(lambda p: 255 if p > 12 else 0).getbbox()
+        if bbox is None:
+            return thumb, []
+        tx1, ty1, tx2, ty2 = bbox
+        sx = frame_w / 96.0
+        sy = frame_h / 60.0
+        rx = max(0, int(tx1 * sx))
+        ry = max(0, int(ty1 * sy))
+        rw = min(frame_w - rx, max(1, int(math.ceil((tx2 - tx1) * sx))))
+        rh = min(frame_h - ry, max(1, int(math.ceil((ty2 - ty1) * sy))))
+        return thumb, [rx, ry, rw, rh]
+    except Exception:
+        return prev_thumb, [0, 0, frame_w, frame_h]
+
+
 def _pack_lparam_xy(x: int, y: int) -> int:
     return ((int(y) & 0xFFFF) << 16) | (int(x) & 0xFFFF)
 
@@ -621,10 +1010,7 @@ def _deepest_hwnd_at(u32: Any, gx: int, gy: int) -> int:
     hwnd = u32.WindowFromPoint(wintypes.POINT(gx, gy))
     if not hwnd:
         return 0
-    CWP_SKIPINVISIBLE = 0x0001
-    CWP_SKIPDISABLED = 0x0002
-    CWP_SKIPTRANSPARENT = 0x0004
-    flags = CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT
+    flags = 0x0001 | 0x0002 | 0x0004
     seen: set[int] = set()
     cur = hwnd
     while cur and int(cur) not in seen:
@@ -668,11 +1054,13 @@ def _fallback_bg_click(gx: int, gy: int, button: str = "left", count: int = 1) -
     return None
 
 
-def _fallback_bg_type(text: str, target_xy: tuple[int, int] | None = None) -> str | None:
+def _fallback_bg_type(text: str, target_xy: tuple[int, int] | None = None, target_hwnd: int = 0) -> str | None:
     u32, _ = _win32_apis()
     hwnd = 0
     if target_xy is not None:
         hwnd = _deepest_hwnd_at(u32, target_xy[0], target_xy[1])
+    if not hwnd and target_hwnd and u32.IsWindow(target_hwnd):
+        hwnd = int(target_hwnd)
     if not hwnd:
         fg = u32.GetForegroundWindow()
         if fg:
@@ -767,22 +1155,37 @@ def _fallback_focus_at_point(gx: int, gy: int, after_cmd: str) -> dict[str, Any]
     if not hwnd:
         return None
     _, pname, full_path = _hwnd_proc_info(u32, k32, hwnd)
-    if _is_freedive_own_process(pname, full_path):
+    if _is_spacedive_own_process(pname, full_path):
         return None
     role = _win32_role_from_class(_hwnd_class(u32, hwnd).lower())
     if not role:
         return None
     out: dict[str, Any] = {"role": role}
-    title = _hwnd_title(u32, hwnd)
+    title = spacedive_win_patch.sanitize_untrusted_uia_text(_hwnd_title(u32, hwnd), max_len=160)
     if title:
-        out["title"] = title[:200]
+        out["title"] = title
+    else:
+        out["title"] = ""
     fg = u32.GetForegroundWindow()
-    ctx = _hwnd_title(u32, fg) if fg else ""
+    ctx = spacedive_win_patch.sanitize_untrusted_uia_text(_hwnd_title(u32, fg), max_len=160) if fg else ""
     if ctx:
-        out["context"] = ctx[:200]
+        out["context"] = ctx
     if after_cmd:
         out["after_cmd"] = after_cmd
     return out
+
+
+def _quick_frontmost_app_name() -> str:
+    """Non-blocking `<0.1ms` foreground app name lookup for `observed.opened_app` & fallback state."""
+    u32, k32 = _win32_apis()
+    fg = u32.GetForegroundWindow()
+    if not fg:
+        return ""
+    _, proc_name, full_path = _hwnd_proc_info(u32, k32, fg)
+    if _is_spacedive_own_process(proc_name, full_path):
+        return ""
+    title = _hwnd_title(u32, fg)
+    return (proc_name or title or "").strip()[:120]
 
 
 def _fallback_state(after_cmd: str) -> dict[str, Any]:
@@ -792,19 +1195,18 @@ def _fallback_state(after_cmd: str) -> dict[str, Any]:
         return {}
     title = _hwnd_title(u32, fg)
     _, proc_name, full_path = _hwnd_proc_info(u32, k32, fg)
-    if _is_freedive_own_process(proc_name, full_path):
+    if _is_spacedive_own_process(proc_name, full_path):
         return {}
     frontmost = proc_name or title
     out: dict[str, Any] = {}
     if frontmost:
-        out["frontmost_app"] = frontmost
+        out["frontmost_app"] = frontmost[:120]
     tid = u32.GetWindowThreadProcessId(fg, None)
     gti = _GUITHREADINFO()
     gti.cbSize = ctypes.sizeof(_GUITHREADINFO)
     focus_hwnd = int(gti.hwndFocus) if (tid and u32.GetGUIThreadInfo(tid, ctypes.byref(gti)) and gti.hwndFocus) else int(fg)
     role = _win32_role_from_class(_hwnd_class(u32, focus_hwnd).lower())
     if not role:
-        # Check visible editable child HWND inside Win11 composite apps (bounded to <=64 children so huge Qt/Electron windows never stall)
         found_child = 0
         visited_children = 0
 
@@ -812,7 +1214,7 @@ def _fallback_state(after_cmd: str) -> dict[str, Any]:
         def _find_edit_cb(ch: int, _lp: int) -> bool:
             nonlocal found_child, role, visited_children
             visited_children += 1
-            if visited_children > 64:
+            if visited_children > 48:
                 return False
             if not u32.IsWindowVisible(ch) or not u32.IsWindowEnabled(ch):
                 return True
@@ -823,59 +1225,63 @@ def _fallback_state(after_cmd: str) -> dict[str, Any]:
                 return False
             return True
 
-        try:
+        with suppress(Exception):
             u32.EnumChildWindows(fg, _find_edit_cb, 0)
-        except Exception:
-            pass
         if found_child:
             focus_hwnd = found_child
 
     if role:
-        ax_focus: dict[str, Any] = {"role": role}
-        ftitle = _hwnd_title(u32, focus_hwnd)
-        if ftitle:
-            ax_focus["title"] = ftitle
-        if title:
-            ax_focus["context"] = title
+        ax_focus: dict[str, Any] = {
+            "role": role,
+            "title": spacedive_win_patch.sanitize_untrusted_uia_text(_hwnd_title(u32, focus_hwnd), max_len=160),
+        }
+        clean_ctx = spacedive_win_patch.sanitize_untrusted_uia_text(title, max_len=160)
+        if clean_ctx:
+            ax_focus["context"] = clean_ctx
         if after_cmd:
             ax_focus["after_cmd"] = after_cmd
         out["ax_focus"] = ax_focus
     return out
 
 
-def _switch_existing_window(query: str) -> bool:
+_APP_PROC_HINTS: dict[str, tuple[str, ...]] = {
+    "notepad": ("notepad",),
+    "calculator": ("calculatorapp", "calc"),
+    "calc": ("calculatorapp", "calc"),
+    "chrome": ("chrome",),
+    "google chrome": ("chrome",),
+    "edge": ("msedge",),
+    "microsoft edge": ("msedge",),
+    "explorer": ("explorer",),
+    "file explorer": ("explorer",),
+    "code": ("code",),
+    "vscode": ("code",),
+    "visual studio code": ("code",),
+    "terminal": ("windowsterminal", "wt"),
+    "windows terminal": ("windowsterminal", "wt"),
+    "paint": ("mspaint",),
+    "spotify": ("spotify",),
+    "telegram": ("telegram",),
+    "discord": ("discord",),
+    "whatsapp": ("whatsapp",),
+}
+
+
+def _find_existing_window(query: str, *, activate: bool) -> tuple[int, str]:
+    """Find a visible top-level window matching `query`; only bring to foreground when `activate=True`."""
     u32, k32 = _win32_apis()
     q = query.strip().lower().removesuffix(".exe")
     if not q:
-        return False
-    proc_hints = {
-        "notepad": ("notepad",),
-        "calculator": ("calculatorapp", "calc"),
-        "calc": ("calculatorapp", "calc"),
-        "chrome": ("chrome",),
-        "google chrome": ("chrome",),
-        "edge": ("msedge",),
-        "microsoft edge": ("msedge",),
-        "explorer": ("explorer",),
-        "file explorer": ("explorer",),
-        "code": ("code",),
-        "vscode": ("code",),
-        "visual studio code": ("code",),
-        "terminal": ("windowsterminal", "wt"),
-        "windows terminal": ("windowsterminal", "wt"),
-        "paint": ("mspaint",),
-        "spotify": ("spotify",),
-        "telegram": ("telegram",),
-        "discord": ("discord",),
-        "whatsapp": ("whatsapp",),
-    }.get(q, (q,))
+        return 0, ""
+    proc_hints = _APP_PROC_HINTS.get(q, (q,))
 
     matched_hwnd = 0
+    matched_title = ""
     own_pid = os.getpid()
 
     @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     def _enum_cb(hwnd: int, _lparam: int) -> bool:
-        nonlocal matched_hwnd
+        nonlocal matched_hwnd, matched_title
         if not u32.IsWindowVisible(hwnd):
             return True
         title = _hwnd_title(u32, hwnd)
@@ -883,25 +1289,34 @@ def _switch_existing_window(query: str) -> bool:
             return True
         pid, pname, full_path = _hwnd_proc_info(u32, k32, hwnd)
         plow = pname.lower()
-        if pid == own_pid or _is_freedive_own_process(pname, full_path):
+        if pid == own_pid or _is_spacedive_own_process(pname, full_path):
             return True
         tlow = title.lower()
         if any(h == plow or h in tlow for h in proc_hints):
             matched_hwnd = int(hwnd)
+            matched_title = title
             return False
         return True
 
     u32.EnumWindows(_enum_cb, 0)
     if not matched_hwnd:
-        return False
-    SW_RESTORE = 9
-    if u32.IsIconic(matched_hwnd):
-        u32.ShowWindow(matched_hwnd, SW_RESTORE)
-    u32.SetForegroundWindow(matched_hwnd)
-    return True
+        return 0, ""
+    if activate:
+        SW_RESTORE = 9
+        if u32.IsIconic(matched_hwnd):
+            u32.ShowWindow(matched_hwnd, SW_RESTORE)
+        u32.SetForegroundWindow(matched_hwnd)
+    return matched_hwnd, matched_title
+
+
+def _switch_existing_window(query: str) -> bool:
+    hwnd, _ = _find_existing_window(query, activate=True)
+    return hwnd != 0
 
 
 def _lookup_app_paths(exe_name: str) -> str | None:
+    if "\\" in exe_name or "/" in exe_name or ":" in exe_name:
+        return None
     candidates = [exe_name] if exe_name.lower().endswith(".exe") else [f"{exe_name}.exe", exe_name]
     for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
         for cand in candidates:
@@ -909,8 +1324,10 @@ def _lookup_app_paths(exe_name: str) -> str | None:
             try:
                 with winreg.OpenKey(root, subkey) as key:
                     val, _ = winreg.QueryValueEx(key, "")
-                    if isinstance(val, str) and val.strip() and Path(val.strip('"')).exists():
-                        return val.strip('"')
+                    if isinstance(val, str) and val.strip():
+                        clean_val = val.strip('"')
+                        if not clean_val.startswith("\\\\") and Path(clean_val).is_file():
+                            return clean_val
             except OSError:
                 continue
     return None
@@ -918,6 +1335,8 @@ def _lookup_app_paths(exe_name: str) -> str | None:
 
 def _lookup_start_menu_shortcut(query: str) -> str | None:
     q = query.strip().lower()
+    if not q or "\\" in q or "/" in q or ":" in q:
+        return None
     roots = [
         Path(os.environ.get("APPDATA", "")) / r"Microsoft\Windows\Start Menu\Programs",
         Path(os.environ.get("PROGRAMDATA", r"C:\ProgramData")) / r"Microsoft\Windows\Start Menu\Programs",
@@ -931,7 +1350,7 @@ def _lookup_start_menu_shortcut(query: str) -> str | None:
                 stem = lnk.stem.lower()
                 if stem == q:
                     return str(lnk)
-                if partial is None and q in stem:
+                if partial is None and len(q) >= 3 and q in stem:
                     partial = str(lnk)
         except OSError:
             continue
@@ -944,7 +1363,7 @@ def mask_jpeg_secure_rects(
     mapping: Mapping,
     jpeg_quality: int = 80,
 ) -> bytes:
-    """Black out visible `IsPassword` rectangles in `jpeg_bytes` before frame leaves the client."""
+    """Black out visible `IsPassword` rectangles in `jpeg_bytes` (FAIL-CLOSED: raises `RuntimeError` on error)."""
     if not secure_rects:
         return jpeg_bytes
     boxes: list[tuple[int, int, int, int]] = []
@@ -971,33 +1390,93 @@ def mask_jpeg_secure_rects(
             buf = BytesIO()
             rgb.save(buf, format="JPEG", quality=max(50, min(95, int(jpeg_quality))))
             return buf.getvalue()
-    except Exception:
-        return jpeg_bytes
+    except Exception as exc:
+        raise RuntimeError("mask_error") from exc
 
 
-def open_windows_app(name: str) -> str | None:
-    target = name.strip()
+def open_windows_app(name: str, *, activate_existing: bool = True) -> str | None:
+    """Hardened Windows app/folder/URI launcher:
+    - Hard-refuses UNC paths (`\\\\`, `//`) to block outbound SMB/NTLM leaks & remote execution.
+    - Hard-refuses raw file paths or filenames with executable/script extensions (`.bat`, `.cmd`, `.ps1`, `.exe`, ...).
+    - Allows existing local directories (`explorer.exe`), allowlisted app aliases, Registry `App Paths`,
+      Start Menu `.lnk` shortcuts, and validated `http`/`https`/`mailto`/`ms-settings:` URIs.
+    """
+    target = (name or "").strip()
     if not target:
         return "open_not_found"
 
+    # 1. Hard-refuse UNC paths (both raw and environment-expanded)
+    if target.startswith("\\\\") or target.startswith("//"):
+        return "open_scheme_refused"
+    expanded_str = os.path.expandvars(os.path.expanduser(target)).strip()
+    if expanded_str.startswith("\\\\") or expanded_str.startswith("//"):
+        return "open_scheme_refused"
+
     low = target.lower()
-    # Validate explicit URI schemes & spoken web addresses via Freefall v0.3.0 open_links rules
-    if low not in ("settings", "windows settings", "ms-settings:"):
+    ext_low = Path(expanded_str).suffix.lower()
+    looks_like_path = ("\\" in target) or ("/" in target) or (len(expanded_str) >= 2 and expanded_str[1] == ":")
+
+    # 2. Validate explicit URI schemes (http, https, mailto, ms-settings)
+    if low in ("settings", "windows settings", "ms-settings:"):
+        try:
+            os.startfile("ms-settings:")  # type: ignore[attr-defined]
+            return None
+        except OSError:
+            return "open_not_found"
+
+    if "://" in target or low.startswith("mailto:"):
         if _ff_link_error is not None:
             scheme_err = _ff_link_error(target)
             if scheme_err is not None:
                 return scheme_err
+        elif not low.startswith(("http://", "https://", "mailto:")):
+            return "open_scheme_refused"
+        try:
+            os.startfile(target)  # type: ignore[attr-defined]
+            return None
+        except OSError:
+            return "open_invalid_url"
+
+    # 3. Refuse arbitrary file paths and raw script/executable extensions
+    if ext_low in _DANGEROUS_OPEN_EXTS:
+        return "open_scheme_refused"
+
+    if looks_like_path:
+        cand_dir = Path(expanded_str)
+        if cand_dir.exists():
+            if cand_dir.is_dir():
+                try:
+                    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+                    subprocess.Popen(["explorer.exe", str(cand_dir)], creationflags=creationflags, close_fds=True)
+                    return None
+                except OSError:
+                    return "open_not_found"
+            # Existing local file (not a directory): refuse arbitrary file execution via `open`
+            return "open_scheme_refused"
         if _ff_instant_link is not None:
             maybe_url = _ff_instant_link(target)
-            if maybe_url is not None:
-                url_err = _ff_link_error(maybe_url) if _ff_link_error is not None else None
-                if url_err is not None:
-                    return url_err
+            if maybe_url is not None and (_ff_link_error is None or _ff_link_error(maybe_url) is None):
                 try:
                     os.startfile(maybe_url)  # type: ignore[attr-defined]
                     return None
                 except OSError:
                     return "open_invalid_url"
+        return "open_scheme_refused"
+
+    # 4. Spoken domains (e.g. "github.com")
+    if _ff_instant_link is not None and "." in target and " " not in target:
+        maybe_url = _ff_instant_link(target)
+        if maybe_url is not None:
+            url_err = _ff_link_error(maybe_url) if _ff_link_error is not None else None
+            if url_err is not None:
+                return url_err
+            try:
+                os.startfile(maybe_url)  # type: ignore[attr-defined]
+                return None
+            except OSError:
+                return "open_invalid_url"
+
+    # 5. Safe user folder aliases
     folder_aliases = {
         "downloads": Path.home() / "Downloads",
         "documents": Path.home() / "Documents",
@@ -1006,22 +1485,18 @@ def open_windows_app(name: str) -> str | None:
     }
     if low in folder_aliases:
         try:
-            os.startfile(str(folder_aliases[low]))  # type: ignore[attr-defined]
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            subprocess.Popen(["explorer.exe", str(folder_aliases[low])], creationflags=creationflags, close_fds=True)
             return None
         except OSError:
             return "open_not_found"
 
-    expanded = Path(os.path.expandvars(os.path.expanduser(target)))
-    if expanded.exists():
-        try:
-            os.startfile(str(expanded))  # type: ignore[attr-defined]
-            return None
-        except OSError:
-            return "open_not_found"
-
-    if _switch_existing_window(target):
+    # 6. Existing window match
+    found_hwnd, _ = _find_existing_window(target, activate=activate_existing)
+    if found_hwnd:
         return None
 
+    # 7. Allowlisted app aliases (note: `taskmgr` intentionally excluded from auto-elevating alias)
     aliases = {
         "notepad": "notepad.exe",
         "calculator": "calc.exe",
@@ -1029,48 +1504,40 @@ def open_windows_app(name: str) -> str | None:
         "explorer": "explorer.exe",
         "file explorer": "explorer.exe",
         "files": "explorer.exe",
-        "cmd": "cmd.exe",
-        "command prompt": "cmd.exe",
-        "powershell": "powershell.exe",
         "terminal": "wt.exe",
         "windows terminal": "wt.exe",
         "wt": "wt.exe",
         "paint": "mspaint.exe",
         "mspaint": "mspaint.exe",
-        "settings": "ms-settings:",
-        "task manager": "taskmgr.exe",
-        "taskmgr": "taskmgr.exe",
         "chrome": "chrome.exe",
         "google chrome": "chrome.exe",
         "edge": "msedge.exe",
         "microsoft edge": "msedge.exe",
+        "spotify": "spotify.exe",
         "code": "code",
         "vscode": "code",
         "visual studio code": "code",
     }
-    resolved = aliases.get(low, target)
-    resolved = _lookup_app_paths(resolved) or shutil.which(resolved) or _lookup_start_menu_shortcut(target) or resolved
+    alias_exe = aliases.get(low)
+    resolved = (
+        (_lookup_app_paths(alias_exe) if alias_exe else None)
+        or (shutil.which(alias_exe) if alias_exe else None)
+        or _lookup_app_paths(target)
+        or _lookup_start_menu_shortcut(target)
+        or alias_exe
+    )
+    if not resolved:
+        return "open_not_found"
 
     try:
         os.startfile(resolved)  # type: ignore[attr-defined]
         return None
     except OSError:
-        try:
-            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-            res = subprocess.run(
-                ["powershell.exe", "-NoProfile", "-Command", f"Start-Process -FilePath {json.dumps(resolved)}"],
-                capture_output=True,
-                text=True,
-                timeout=4.0,
-                creationflags=creationflags,
-            )
-            return None if res.returncode == 0 else "open_not_found"
-        except Exception:
-            return "open_not_found"
+        return "open_not_found"
 
 
 def _set_clipboard_png_fallback(png_b64: str) -> str | None:
-    """STA PowerShell fallback for setting a PNG on Windows clipboard if FreediveUia.exe is absent."""
+    """STA PowerShell fallback for setting a PNG on Windows clipboard if SpacediveUia.exe is absent."""
     ps_script = (
         "Add-Type -AssemblyName System.Windows.Forms, System.Drawing; "
         "$b64 = [Console]::In.ReadToEnd().Trim(); "
@@ -1096,9 +1563,242 @@ def _set_clipboard_png_fallback(png_b64: str) -> str | None:
         return "clipboard_failed"
 
 
-# --------------------------------------------------- FreediveUia.exe JSON IPC
-class FreediveUiaClient:
-    """Persistent async JSON-lines IPC client for `bin\\FreediveUia.exe`."""
+# ------------------------------------ Demand-Driven 0% Idle CPU & Per-HWND Capturer
+class DemandDrivenCapturer(Capturer):
+    """Demand-driven `Capturer` achieving `0.0%` CPU / `0 FPS` while idle, instant `<1ms` wakeup on demand,
+    fail-closed `IsPassword` blackout, and Per-HWND occlusion-free `capture_window_jpeg` in Background `Private Mode`.
+    """
+
+    def __init__(
+        self,
+        bridge: "SpacediveSessionBridge",
+        backend: Any,
+        display: DisplayGeometry,
+        clock: SessionClock,
+        ring: FrameRing,
+        *,
+        fps: float = 6.0,
+        max_edge: int = 1920,
+        jpeg_quality: int = 82,
+        gate: ChangeGate | None = None,
+    ) -> None:
+        super().__init__(
+            backend,
+            display,
+            clock,
+            ring,
+            fps=fps,
+            max_edge=max_edge,
+            jpeg_quality=jpeg_quality,
+            gate=gate,
+        )
+        self._bridge = bridge
+        self._wake_event = threading.Event()
+        self._active_until = time.monotonic() + 3.5
+        self._grab_arity = 2
+        with suppress(Exception):
+            sig = inspect.signature(backend.grab)
+            params = [
+                p
+                for p in sig.parameters.values()
+                if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            ]
+            has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values())
+            if not has_varargs and len(params) < 2:
+                self._grab_arity = 1
+
+    def wake(self, duration_s: float = 12.0) -> None:
+        self._active_until = max(self._active_until, time.monotonic() + max(0.5, float(duration_s)))
+        set_paused = getattr(self.backend, "set_paused", None)
+        if callable(set_paused):
+            with suppress(Exception):
+                set_paused(False)
+        self._wake_event.set()
+
+    def _should_stay_awake(self) -> bool:
+        b = self._bridge
+        return (
+            time.monotonic() < self._active_until
+            or b.task_active
+            or b.live_active
+            or bool(b.active_cmd_ids)
+        )
+
+    def _grab_display_image(self) -> Image.Image:
+        if self._grab_arity >= 2:
+            img = self.backend.grab(self.display, self.max_edge)
+        else:
+            img = self.backend.grab(self.display)
+        if max(img.width, img.height) > self.max_edge:
+            img = downscale(img, self.max_edge)
+        return img
+
+    def capture_once(self) -> Frame | None:
+        b = self._bridge
+        t = self.clock.now()
+        t0 = time.monotonic()
+
+        # Per-HWND Occlusion-Free Background `Private Mode` capture
+        if b.mode == "background" and b.bg_target_hwnd > 0 and _capture_window_jpeg is not None:
+            u32, _ = _win32_apis()
+            if not u32.IsWindow(b.bg_target_hwnd):
+                b.clear_bg_target_hwnd()
+            else:
+                win_cap = _capture_window_jpeg(
+                    int(b.bg_target_hwnd),
+                    max_edge=self.max_edge,
+                    jpeg_quality=self.jpeg_quality,
+                    secure_rects=list(b.secure_rects),
+                )
+                if win_cap is not None:
+                    jpeg_bytes, out_w, out_h, (wx, wy, ww, wh) = win_cap
+                    t1 = time.monotonic()
+                    self.stats["grabs"] += 1
+                    self.stats["grab_ms"] = round((t1 - t0) * 1000, 1)
+                    prev = self.ring.newest()
+                    if prev is not None and prev.jpeg == jpeg_bytes and (t - prev.t) < 2.0:
+                        prev.meta["verified_t"] = t
+                        return None
+                    self.stats["kept"] += 1
+                    win_disp = DisplayGeometry(
+                        int(self.display.display_id),
+                        float(wx),
+                        float(wy),
+                        float(max(1, ww)),
+                        float(max(1, wh)),
+                        float(self.display.scale),
+                    )
+                    frame = Frame(
+                        jpeg=jpeg_bytes,
+                        width=int(out_w),
+                        height=int(out_h),
+                        t=t,
+                        display=win_disp,
+                        changed=(prev is None or prev.jpeg != jpeg_bytes),
+                        meta={
+                            "grab_ms": self.stats["grab_ms"],
+                            "encode_ms": 0.0,
+                            "backend": "wgc_window",
+                            "region": [int(wx), int(wy), int(ww), int(wh)],
+                        },
+                    )
+                    b._capture_hold_reason = None
+                    self.ring.push(frame)
+                    if self.on_frame:
+                        self.on_frame(frame)
+                    return frame
+
+        # Refresh display dynamically if `cfg.display == 0` (cursor-following multi-monitor)
+        if getattr(b.cfg, "display", 0) == 0:
+            with suppress(Exception):
+                cur_disp = pick_display(0)
+                if (cur_disp.display_id, cur_disp.x, cur_disp.y, cur_disp.width_pt) != (
+                    self.display.display_id,
+                    self.display.x,
+                    self.display.y,
+                    self.display.width_pt,
+                ):
+                    self.display = cur_disp
+
+        img = self._grab_display_image()
+        t1 = time.monotonic()
+        self.stats["grabs"] += 1
+        self.stats["grab_ms"] = round((t1 - t0) * 1000, 1)
+        keep, changed, score = self.gate.check(img, t)
+        if not keep:
+            newest = self.ring.newest()
+            if newest is not None:
+                newest.meta["verified_t"] = t
+            b._capture_hold_reason = None
+            return None
+
+        # When fallback MSSBackend is in use (no SpacediveSmartBackend), black out `secure_rects` BEFORE encoding!
+        if _SpacediveSmartBackend is None and b.secure_rects:
+            dummy_map = Mapping(
+                img.width,
+                img.height,
+                self.display.x,
+                self.display.y,
+                self.display.width_pt,
+                self.display.height_pt,
+                self.display.display_id,
+            )
+            boxes: list[tuple[int, int, int, int]] = []
+            for gx, gy, gw, gh in list(b.secure_rects):
+                sr = scale_rect_to_frame(float(gx), float(gy), float(gw), float(gh), dummy_map)
+                if sr is not None:
+                    boxes.append((max(0, sr[0] - 4), max(0, sr[1] - 4), min(img.width, sr[0] + sr[2] + 4), min(img.height, sr[1] + sr[3] + 4)))
+            if boxes:
+                try:
+                    img = img.copy()
+                    painter = ImageDraw.Draw(img)
+                    for x1, y1, x2, y2 in boxes:
+                        painter.rectangle([x1, y1, x2, y2], fill=(0, 0, 0))
+                except Exception as exc:
+                    raise RuntimeError("mask_error") from exc
+
+        jpeg = encode_jpeg(img, self.jpeg_quality)
+        self.stats["encode_ms"] = round((time.monotonic() - t1) * 1000, 1)
+        self.stats["kept"] += 1
+        frame = Frame(
+            jpeg=jpeg,
+            width=img.width,
+            height=img.height,
+            t=t,
+            display=self.display,
+            changed=changed,
+            diff=round(score, 2),
+            meta={
+                "grab_ms": self.stats["grab_ms"],
+                "encode_ms": self.stats["encode_ms"],
+                "backend": getattr(self.backend, "name", "spacedive-smart"),
+            },
+        )
+        b._capture_hold_reason = None
+        self.ring.push(frame)
+        if self.on_frame:
+            self.on_frame(frame)
+        return frame
+
+    def _run(self) -> None:
+        period = 1.0 / max(self.fps, 0.1)
+        set_paused = getattr(self.backend, "set_paused", None)
+        while not self._stop.is_set():
+            if not self._should_stay_awake() and self.ring.newest() is not None:
+                if callable(set_paused):
+                    with suppress(Exception):
+                        set_paused(True)
+                self._wake_event.clear()
+                if not self._should_stay_awake():
+                    self._wake_event.wait(timeout=0.50)
+                continue
+
+            if callable(set_paused):
+                with suppress(Exception):
+                    set_paused(False)
+            start = time.monotonic()
+            try:
+                self.capture_once()
+            except RuntimeError as exc:
+                self.stats["errors"] += 1
+                self.last_error = str(exc)
+                if "mask_error" in str(exc):
+                    self._bridge._capture_hold_reason = "mask_error"
+            except Exception as exc:
+                self.stats["errors"] += 1
+                self.last_error = str(exc)
+                self._bridge._capture_hold_reason = "capture_unavailable"
+            elapsed = time.monotonic() - start
+            self._stop.wait(max(0.0, period - elapsed))
+
+
+# --------------------------------------------------- SpacediveUia.exe JSON IPC
+class SpacediveUiaClient:
+    """Lock-safe persistent async JSON-lines IPC client for `bin\\SpacediveUia.exe`.
+
+    Never releases `_req_lock` while an unanswered request remains in-flight on stdin,
+    and automatically restarts `SpacediveUia.exe` after 2 consecutive timeouts.
+    """
 
     def __init__(self, exe_path: Path = UIA_EXE) -> None:
         self.exe_path = exe_path
@@ -1110,6 +1810,7 @@ class FreediveUiaClient:
         self._stderr_task: asyncio.Task[None] | None = None
         self._seq = 0
         self._mtime_ns: int | None = None
+        self._consecutive_timeouts = 0
 
     async def ensure_started(self) -> bool:
         if not self.exe_path.is_file():
@@ -1134,12 +1835,14 @@ class FreediveUiaClient:
                     creationflags=creationflags,
                     limit=4 << 20,
                 )
+                _assign_pid_to_bridge_job(self.proc.pid)
                 self._mtime_ns = cur_mtime
+                self._consecutive_timeouts = 0
                 self._reader_task = asyncio.create_task(self._read_stdout(self.proc))
                 self._stderr_task = asyncio.create_task(self._drain_stderr(self.proc))
                 return True
             except Exception as exc:
-                log_err(f"Failed to start FreediveUia.exe: {exc}")
+                log_err(f"Failed to start SpacediveUia.exe: {exc}")
                 self.proc = None
                 return False
 
@@ -1162,7 +1865,7 @@ class FreediveUiaClient:
                 if fut is not None and not fut.done():
                     fut.set_result(msg)
         except Exception as exc:
-            log_err(f"FreediveUia stdout reader ended: {exc}")
+            log_err(f"SpacediveUia stdout reader ended: {exc}")
         finally:
             for fut in list(self._pending.values()):
                 if not fut.done():
@@ -1178,14 +1881,20 @@ class FreediveUiaClient:
                     break
                 text = raw.decode("utf-8", errors="replace").strip()
                 if text:
-                    log_err(f"[FreediveUia] {text}")
+                    log_err(f"[SpacediveUia] {text}")
         except Exception:
             pass
+
+    async def _force_restart_unlocked(self, reason: str) -> None:
+        log_err(f"Restarting SpacediveUia.exe ({reason}) to prevent stdin pipe desync")
+        async with self._start_lock:
+            await self._stop_unlocked()
+        self._consecutive_timeouts = 0
 
     async def request(
         self,
         op: str,
-        timeout: float = 3.2,
+        timeout: float = 2.8,
         *,
         lock_timeout: float | None = None,
         **params: Any,
@@ -1194,11 +1903,13 @@ class FreediveUiaClient:
             return None
         if lock_timeout is not None:
             try:
-                await asyncio.wait_for(self._req_lock.acquire(), lock_timeout)
+                async with asyncio.timeout(lock_timeout):
+                    await self._req_lock.acquire()
             except TimeoutError:
                 return None
         else:
             await self._req_lock.acquire()
+
         try:
             proc = self.proc
             if proc is None or proc.stdin is None or proc.returncode is not None:
@@ -1207,18 +1918,53 @@ class FreediveUiaClient:
                 proc = self.proc
                 if proc is None or proc.stdin is None or proc.returncode is not None:
                     return None
+
             self._seq += 1
             req_id = f"uia_{self._seq}"
             payload = {"id": req_id, "op": op, **params}
             fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
             self._pending[req_id] = fut
+            wrote_stdin = False
             try:
                 data = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
                 proc.stdin.write(data)
+                wrote_stdin = True
                 await proc.stdin.drain()
-                return await asyncio.wait_for(fut, timeout)
+                async with asyncio.timeout(timeout):
+                    reply = await asyncio.shield(fut)
+                self._consecutive_timeouts = 0
+                return reply
+            except TimeoutError:
+                self._consecutive_timeouts += 1
+                log_err(
+                    f"SpacediveUia op={op!r} timed out after {timeout:.2f}s "
+                    f"(consecutive={self._consecutive_timeouts})"
+                )
+                if wrote_stdin and not fut.done():
+                    if self._consecutive_timeouts >= 2:
+                        await self._force_restart_unlocked(f"{self._consecutive_timeouts} consecutive timeouts")
+                    else:
+                        # Hold `_req_lock` briefly to let single-threaded C# finish draining its current line;
+                        # if still wedged, restart SpacediveUia.exe BEFORE releasing `_req_lock`!
+                        try:
+                            async with asyncio.timeout(0.45):
+                                await asyncio.shield(fut)
+                            self._consecutive_timeouts = 0
+                        except (TimeoutError, asyncio.CancelledError, Exception):
+                            await self._force_restart_unlocked(f"wedged stdin on op={op!r}")
+                return None
+            except asyncio.CancelledError:
+                if wrote_stdin and not fut.done():
+                    try:
+                        async with asyncio.timeout(0.35):
+                            await asyncio.shield(fut)
+                    except (TimeoutError, asyncio.CancelledError, Exception):
+                        await self._force_restart_unlocked(f"cancelled mid-flight op={op!r}")
+                raise
             except Exception as exc:
-                log_err(f"FreediveUia op={op!r} failed: {type(exc).__name__}: {exc}")
+                log_err(f"SpacediveUia op={op!r} failed: {type(exc).__name__}: {exc}")
+                if wrote_stdin and not fut.done():
+                    await self._force_restart_unlocked(f"pipe error on op={op!r}")
                 return None
             finally:
                 self._pending.pop(req_id, None)
@@ -1233,17 +1979,14 @@ class FreediveUiaClient:
         self._reader_task = None
         self._stderr_task = None
         if proc is not None:
-            try:
+            with suppress(Exception):
                 if proc.stdin is not None:
                     proc.stdin.close()
                 if proc.returncode is None:
-                    proc.terminate()
-                    try:
-                        await asyncio.wait_for(proc.wait(), 1.0)
-                    except TimeoutError:
-                        proc.kill()
-            except Exception:
-                pass
+                    proc.kill()
+                    with suppress(TimeoutError):
+                        async with asyncio.timeout(0.8):
+                            await proc.wait()
 
     async def close(self) -> None:
         async with self._start_lock:
@@ -1251,7 +1994,7 @@ class FreediveUiaClient:
 
 
 # --------------------------------------------------------- Session Bridge
-class SkydiveSessionBridge:
+class SpacediveSessionBridge:
     def __init__(self, port: int = DEFAULT_PORT, mode: str = "background") -> None:
         self.port = port
         self.ws_url = f"ws://127.0.0.1:{self.port}/v1/session"
@@ -1263,38 +2006,92 @@ class SkydiveSessionBridge:
         self.dry_backend = make_input_backend(False)
         self.live_executor = Executor(self.live_backend, self.clock, self.killswitch, live=True)
         self.dry_executor = Executor(self.dry_backend, self.clock, self.killswitch, live=False)
-        self.uia = FreediveUiaClient()
+        self.uia = SpacediveUiaClient()
         self.ws: Any = None
         self.mode = mode if mode in VALID_MODES else "background"
+        self.user_consented_drive: bool = self.mode == "drive"
         self.running = True
-        self.last_tip: tuple[float, float] = cursor_position()
+        self.last_tip: tuple[float, float] = _safe_cursor_position() or (400.0, 300.0)
         self.last_cmd_id: str = ""
         self.last_bg_target: tuple[int, int] | None = None
+        self.bg_target_hwnd: int = 0
+        self.bg_target_title: str = ""
         self.active_cmd_ids: list[str] = []
+        self._cmd_lock = asyncio.Lock()
         self.secure_rects: list[tuple[int, int, int, int]] = []
         self.last_ax_elements: list[dict[str, Any]] = []
         self._ax_table_seq: int = 0
         self.element_tables: dict[str, _BridgeElementTable] = {}
         self.latest_table_id: str = ""
         self.mouse_takeover_yield: bool = True
+        self.speed_level: int = 3
+        self.speed_scale: float = 1.0
         self._actively_driving_cursor: bool = False
         self._last_synthetic_xy: tuple[float, float] | None = None
+        self._last_uipi_error: bool = False
+        self._uipi_paused_active: bool = False
+        self._capture_hold_reason: str | None = None
         self._human_move_window_t: float = 0.0
         self._human_move_accum_px: float = 0.0
         self._last_human_sample_xy: tuple[float, float] | None = None
         self._takeover_in_flight: bool = False
+        self.task_active: bool = False
+        self.live_active: bool = False
+        self.session_memory_text: str = DEFAULT_SESSION_MEMORY
         self.owner_token: str | None = None
         self.saved_routines: list[dict[str, Any]] = []
         self.preferred_port: int = port
-        self.capturer: Capturer | None = None
+        self.smart_backend: Any = None
+        self.capturer: DemandDrivenCapturer | None = None
         self.monitor: UserInputMonitor | None = None
         self.brain_proc: subprocess.Popen | None = None
         self._stdin_queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        self._frame_send_lock = asyncio.Lock()
+        self._last_sent_seq: int = 0
+        self._prev_sent_thumb: Image.Image | None = None
+        self._speech_onset_pointer: tuple[float, float, float] | None = None
+        self._last_voice_prewarm_t: float = 0.0
+        self._speculative_ax_cache: tuple[float, int, dict[str, Any]] | None = None
+        self._speculative_window_cache: tuple[float, str, dict[str, Any]] | None = None
+
+    def wake_capture(self, duration_s: float = 12.0) -> None:
+        if self.capturer is not None:
+            self.capturer.wake(duration_s)
+
+    def set_bg_target_hwnd(self, hwnd: int, title: str = "") -> None:
+        clean_hwnd = int(hwnd or 0)
+        clean_title = str(title or "").strip()[:160]
+        if clean_hwnd <= 0:
+            self.clear_bg_target_hwnd()
+            return
+        changed = (self.bg_target_hwnd != clean_hwnd) or (self.bg_target_title != clean_title)
+        self.bg_target_hwnd = clean_hwnd
+        self.bg_target_title = clean_title
+        if changed:
+            emit_ui("pip_target", hwnd=self.bg_target_hwnd, title=self.bg_target_title, active=True)
+        self.wake_capture(15.0)
+
+    def clear_bg_target_hwnd(self) -> None:
+        was_active = self.bg_target_hwnd != 0
+        self.bg_target_hwnd = 0
+        self.bg_target_title = ""
+        if was_active:
+            emit_ui("pip_target", hwnd=0, title="", active=False)
+
+    def _flight_dur(self, x1: float, y1: float, x2: float, y2: float) -> float:
+        return flight_duration(x1, y1, x2, y2, speed_scale=self.speed_scale)
 
     def start_capture_and_hooks(self, loop: asyncio.AbstractEventLoop) -> None:
         display = pick_display(self.cfg.display)
-        cap_backend = make_backend("auto", self.cfg.exclude_bundle_ids)
-        self.capturer = Capturer(
+        if _SpacediveSmartBackend is not None:
+            self.smart_backend = _SpacediveSmartBackend(lambda: list(self.secure_rects))
+            cap_backend = self.smart_backend
+        else:
+            self.smart_backend = None
+            cap_backend = make_backend("auto", self.cfg.exclude_bundle_ids)
+
+        self.capturer = DemandDrivenCapturer(
+            self,
             cap_backend,
             display,
             self.clock,
@@ -1303,7 +2100,8 @@ class SkydiveSessionBridge:
             max_edge=self.cfg.max_edge,
             jpeg_quality=self.cfg.jpeg_quality,
             gate=ChangeGate(self.cfg.change_threshold, self.cfg.heartbeat_s),
-        ).start()
+        )
+        self.capturer.start()
 
         def on_kill() -> None:
             loop.call_soon_threadsafe(asyncio.create_task, self.handle_escape_killswitch())
@@ -1332,7 +2130,10 @@ class SkydiveSessionBridge:
             return
 
         if kind in ("mouse_move", "mouse_drag"):
-            cx, cy = cursor_position()
+            cur = _safe_cursor_position()
+            if cur is None:
+                return
+            cx, cy = cur
             if (at - self._human_move_window_t) > MOUSE_TAKEOVER_WINDOW_S or self._last_human_sample_xy is None:
                 self._human_move_window_t = at
                 self._human_move_accum_px = 0.0
@@ -1360,18 +2161,17 @@ class SkydiveSessionBridge:
             if self.live_executor.held.button:
                 released.append(f"mouse_{self.live_executor.held.button}")
             nack_cmd_ids = list(self.active_cmd_ids)
-            self.live_executor.release_all()
+            with suppress(OSError):
+                self.live_executor.release_all()
             emit_ui("escape", message="Paused (Mouse Takeover)")
             if self.ws is not None:
-                try:
+                with suppress(Exception):
                     await self.send_ws(
                         "computer.input.nack",
-                        scope="takeover",
+                        scope="user-input",
                         cmd_ids=nack_cmd_ids,
                         released=released,
                     )
-                except Exception:
-                    pass
             await asyncio.sleep(0.035)
             self.killswitch = KillSwitch()
             self.live_executor.killswitch = self.killswitch
@@ -1386,20 +2186,17 @@ class SkydiveSessionBridge:
         if self.live_executor.held.button:
             released.append(f"mouse_{self.live_executor.held.button}")
         nack_cmd_ids = list(self.active_cmd_ids)
-        self.live_executor.release_all()
+        with suppress(OSError):
+            self.live_executor.release_all()
         emit_ui("escape", message="Paused (Esc x2)")
         if self.ws is not None:
-            try:
+            with suppress(Exception):
                 await self.send_ws(
                     "computer.input.nack",
                     scope="escape",
                     cmd_ids=nack_cmd_ids,
                     released=released,
                 )
-            except Exception:
-                pass
-        # Keep the old killswitch tripped long enough for any active flight loop (<16ms) to see it,
-        # then swap in a fresh KillSwitch and rebind UserInputMonitor + Executor!
         await asyncio.sleep(0.03)
         self.killswitch = KillSwitch()
         self.live_executor.killswitch = self.killswitch
@@ -1408,7 +2205,7 @@ class SkydiveSessionBridge:
             self.monitor.killswitch = self.killswitch
 
     async def _interruptible_sleep(self, duration_s: float) -> bool:
-        """Sleep up to `duration_s`, returning `False` within <16ms if `Esc x2` tripped."""
+        """Sleep up to `duration_s`, returning `False` within <14ms if `Esc x2` tripped."""
         deadline = time.perf_counter() + max(0.0, duration_s)
         while True:
             if self.killswitch.stopped:
@@ -1418,26 +2215,56 @@ class SkydiveSessionBridge:
                 return True
             await asyncio.sleep(min(rem, 0.014))
 
+    def _check_uipi_cursor_takeover(self) -> tuple[float, float] | None:
+        """UIPI-immune `GetCursorPos()` check before every Bezier step:
+        - Returns `None` if UAC Secure Desktop blocked `GetCursorPos` or human nudged mouse `>= 110px`.
+        """
+        cur = _safe_cursor_position()
+        if cur is None:
+            self._last_uipi_error = True
+            self.killswitch.trigger("secure desktop")
+            emit_ui("uipi_paused", message="Paused: Admin Window Active", active=True)
+            return None
+        if self.mouse_takeover_yield and self._last_synthetic_xy is not None and not self._takeover_in_flight:
+            drift = math.hypot(cur[0] - self._last_synthetic_xy[0], cur[1] - self._last_synthetic_xy[1])
+            if drift >= MOUSE_TAKEOVER_DISTANCE_PX:
+                self._takeover_in_flight = True
+                self.killswitch.trigger("mouse takeover")
+                asyncio.create_task(self.handle_mouse_takeover())
+                return None
+        return cur
+
     async def _glide_physical_cursor(self, sx: float, sy: float, dur: float) -> bool:
-        """Smoothly glide the real Windows OS cursor (`OUR_TAG`) along the Pelagic Manta Bezier arc."""
+        """Smoothly glide the real Windows OS cursor (`OUR_TAG`) with UIPI-immune `GetCursorPos` takeover & `OSError` guard."""
         self._actively_driving_cursor = True
+        self._last_uipi_error = False
         try:
-            x0, y0 = cursor_position()
+            start_cur = _safe_cursor_position()
+            if start_cur is None:
+                self._last_uipi_error = True
+                emit_ui("uipi_paused", message="Paused: Admin Window Active", active=True)
+                return False
+            x0, y0 = start_cur
             self._last_synthetic_xy = (x0, y0)
             dist = math.hypot(sx - x0, sy - y0)
             if dist < 1.5:
                 if self.killswitch.stopped:
                     return False
-                self.live_backend._dispatch(self.live_backend._move_inputs(sx, sy))
+                try:
+                    self.live_backend._dispatch(self.live_backend._move_inputs(sx, sy))
+                except OSError as exc:
+                    raise _UipiBlockedError(str(exc)) from exc
                 self.live_executor.pointer = (sx, sy)
                 self._last_synthetic_xy = (sx, sy)
                 return True
 
-            steps = max(16, min(30, int(round(dur * 120))))
+            steps = max(12, min(30, int(round(dur * 120))))
             cx, cy = bezier_control_point(x0, y0, sx, sy)
             t0 = time.perf_counter()
             for step in range(1, steps + 1):
                 if self.killswitch.stopped:
+                    return False
+                if self._check_uipi_cursor_takeover() is None:
                     return False
                 target_t = t0 + (dur * step / steps)
                 rem = target_t - time.perf_counter()
@@ -1445,9 +2272,14 @@ class SkydiveSessionBridge:
                     await asyncio.sleep(min(rem, 0.014))
                     if self.killswitch.stopped:
                         return False
+                    if self._check_uipi_cursor_takeover() is None:
+                        return False
                 u = 1.0 if step == steps else min(1.0, (time.perf_counter() - t0) / max(dur, 1e-3))
                 px, py = bezier_point(x0, y0, cx, cy, sx, sy, u)
-                self.live_backend._dispatch(self.live_backend._move_inputs(px, py))
+                try:
+                    self.live_backend._dispatch(self.live_backend._move_inputs(px, py))
+                except OSError as exc:
+                    raise _UipiBlockedError(str(exc)) from exc
                 self.live_executor.pointer = (px, py)
                 self._last_synthetic_xy = (px, py)
             return not self.killswitch.stopped
@@ -1465,35 +2297,74 @@ class SkydiveSessionBridge:
         }
         await self.ws.send(json.dumps(msg, allow_nan=False))
 
-    async def frame_pump(self) -> None:
-        last_sent_seq = 0
-        while self.running and self.ws is not None:
-            frame = self.ring.newest()
-            if frame is not None and frame.seq > last_sent_seq:
-                last_sent_seq = frame.seq
-                ts = self.clock.now()
-                captured_ts = min(ts, float(getattr(frame, "t", ts)))
-                disp_id = frame.display.display_id if frame.display else 1
-                scale = frame.display.scale if frame.display else 1.0
-                jpeg_payload = frame.jpeg
-                if self.secure_rects:
+    async def _send_frame_if_new(self, frame: Frame | None) -> bool:
+        if frame is None or self.ws is None:
+            return False
+        async with self._frame_send_lock:
+            if frame.seq <= self._last_sent_seq or self.ws is None:
+                return False
+            jpeg_payload = frame.jpeg
+            # `SpacediveSmartBackend` and `capture_window_jpeg` already mask pre-encode;
+            # run fail-closed outgoing check only if `secure_rects` arrived after frame capture.
+            backend_name = str((frame.meta or {}).get("backend") or "")
+            if self.secure_rects and backend_name not in ("wgc_window", "wgc_smart", "spacedive-smart"):
+                try:
                     jpeg_payload = mask_jpeg_secure_rects(
                         jpeg_payload,
                         list(self.secure_rects),
                         Mapping.for_frame(frame),
-                        jpeg_quality=int(getattr(self.cfg, "jpeg_quality", 80)),
+                        jpeg_quality=int(getattr(self.cfg, "jpeg_quality", 82)),
                     )
-                await self.ws.send(HEADER.pack(1, ts, frame.seq) + jpeg_payload)
-                await self.send_ws(
-                    "media.frame.meta",
-                    seq=frame.seq,
-                    width=int(frame.width),
-                    height=int(frame.height),
-                    display=int(disp_id),
-                    scale=float(scale),
-                    captured=float(captured_ts),
-                )
-            await asyncio.sleep(0.12)
+                except Exception:
+                    self._capture_hold_reason = "mask_error"
+                    return False
+
+            self._last_sent_seq = frame.seq
+            ts = self.clock.now()
+            captured_ts = min(ts, float(getattr(frame, "t", ts)))
+            disp_id = frame.display.display_id if frame.display else 1
+            scale = frame.display.scale if frame.display else 1.0
+            self._prev_sent_thumb, changed_rect = _compute_changed_rect_thumb(
+                self._prev_sent_thumb,
+                jpeg_payload if frame.changed else frame.jpeg,
+                int(frame.width),
+                int(frame.height),
+            )
+            if not frame.changed:
+                changed_rect = []
+            win_count = _count_visible_top_windows()
+            meta_extra: dict[str, Any] = {}
+            region = (frame.meta or {}).get("region")
+            if isinstance(region, list) and len(region) == 4:
+                meta_extra["region"] = [int(v) for v in region]
+
+            await self.ws.send(HEADER.pack(1, ts, frame.seq) + jpeg_payload)
+            await self.send_ws(
+                "media.frame.meta",
+                seq=frame.seq,
+                width=int(frame.width),
+                height=int(frame.height),
+                display=int(disp_id),
+                scale=float(scale),
+                captured=float(captured_ts),
+                changed_rect=changed_rect,
+                windows=int(win_count),
+                **meta_extra,
+            )
+            return True
+
+    async def frame_pump(self) -> None:
+        self._last_sent_seq = 0
+        self._prev_sent_thumb = None
+        while self.running and self.ws is not None:
+            frame = self.ring.newest()
+            if frame is not None and frame.seq > self._last_sent_seq:
+                await self._send_frame_if_new(frame)
+                await asyncio.sleep(0.08)
+            else:
+                # Longer sleep while idle so `spacedive_bridge.py` burns ~0.0% CPU at rest
+                is_active = self.task_active or self.live_active or bool(self.active_cmd_ids)
+                await asyncio.sleep(0.10 if is_active else 0.45)
 
     async def _query_element_focus_at(self, ix: int, iy: int, after_cmd: str) -> dict[str, Any] | None:
         """Resolve `ax_focus` for the UIA/Win32 control at `(ix, iy)` (essential for background clicks)."""
@@ -1509,7 +2380,7 @@ class SkydiveSessionBridge:
             "tab",
             "listitem",
         }
-        resp = await self.uia.request("element_at", timeout=1.5, lock_timeout=0.5, x=ix, y=iy, depth=3)
+        resp = await self.uia.request("element_at", timeout=1.2, lock_timeout=0.35, x=ix, y=iy, depth=3)
         if isinstance(resp, dict) and resp.get("ok") is True:
             chain = [c for c in (resp.get("chain") or []) if isinstance(c, dict)]
             if chain:
@@ -1519,7 +2390,7 @@ class SkydiveSessionBridge:
                 )
                 win_ctx = next(
                     (
-                        str(c.get("title") or "").strip()
+                        spacedive_win_patch.sanitize_untrusted_uia_text(c.get("title"), max_len=160)
                         for c in reversed(chain)
                         if str(c.get("title") or "").strip()
                     ),
@@ -1527,50 +2398,65 @@ class SkydiveSessionBridge:
                 )
                 if chosen is not None:
                     role = str(chosen.get("role") or "").strip().lower()[:64]
-                    title = str(chosen.get("title") or "").strip()[:200]
-                    focus: dict[str, Any] = {"role": role}
-                    if title:
-                        focus["title"] = title
+                    title = spacedive_win_patch.sanitize_untrusted_uia_text(chosen.get("title"), max_len=160)
+                    focus: dict[str, Any] = {"role": role, "title": title}
                     if win_ctx and win_ctx != title:
-                        focus["context"] = win_ctx[:200]
+                        focus["context"] = win_ctx
                     if after_cmd:
                         focus["after_cmd"] = after_cmd
                     return focus
         return await asyncio.to_thread(_fallback_focus_at_point, ix, iy, after_cmd)
 
-    def _update_secure_rects_from_uia(self, raw_rects: Any) -> None:
+    def _update_secure_rects_from_uia(self, raw_rects: Any, *, from_full_scan: bool = False) -> None:
+        if not isinstance(raw_rects, list):
+            return
         parsed_rects: list[tuple[int, int, int, int]] = []
-        if isinstance(raw_rects, list):
-            for r in raw_rects:
-                if isinstance(r, (list, tuple)) and len(r) >= 4:
-                    try:
-                        rx, ry, rw, rh = int(r[0]), int(r[1]), int(r[2]), int(r[3])
-                        if rw > 0 and rh > 0:
-                            parsed_rects.append((rx, ry, rw, rh))
-                    except (TypeError, ValueError):
-                        continue
-        self.secure_rects = parsed_rects
+        for r in raw_rects:
+            if isinstance(r, (list, tuple)) and len(r) >= 4:
+                try:
+                    rx, ry, rw, rh = int(r[0]), int(r[1]), int(r[2]), int(r[3])
+                    if rw > 0 and rh > 0:
+                        parsed_rects.append((rx, ry, rw, rh))
+                except (TypeError, ValueError):
+                    continue
+        if from_full_scan or not self.secure_rects or len(parsed_rects) >= len(self.secure_rects) or len(parsed_rects) == 0:
+            self.secure_rects = parsed_rects
+
+    def _apply_high_il_guard(self, is_high_il: bool) -> str | None:
+        if is_high_il:
+            if not self._uipi_paused_active:
+                self._uipi_paused_active = True
+                emit_ui("uipi_paused", message="Paused: Admin Window Active", active=True)
+            return "elevated_foreground_uipi"
+        if self._uipi_paused_active:
+            self._uipi_paused_active = False
+            emit_ui("uipi_paused", message="", active=False)
+        return self._capture_hold_reason
 
     async def _query_live_state(self, target_xy: tuple[int, int] | None = None) -> dict[str, Any]:
         after_cmd = self.last_cmd_id
         params: dict[str, Any] = {"after_cmd": after_cmd} if after_cmd else {}
         out: dict[str, Any] = {}
-        resp = await self.uia.request("state", timeout=0.65, lock_timeout=0.25, **params)
+        high_il = _is_foreground_high_il_or_secure_desktop()
+
+        resp = await self.uia.request("state", timeout=0.95, lock_timeout=0.30, **params)
         if isinstance(resp, dict) and resp.get("ok") is True:
+            if resp.get("high_il") is True:
+                high_il = True
             if "secure_rects" in resp:
-                self._update_secure_rects_from_uia(resp.get("secure_rects"))
+                self._update_secure_rects_from_uia(resp.get("secure_rects"), from_full_scan=True)
             front = resp.get("frontmost_app")
             if isinstance(front, str) and front.strip():
-                out["frontmost_app"] = front.strip()[:120]
+                out["frontmost_app"] = spacedive_win_patch.sanitize_untrusted_uia_text(front, max_len=120)
             focus = resp.get("ax_focus")
             if isinstance(focus, dict) and isinstance(focus.get("role"), str) and focus["role"].strip():
                 clean_focus: dict[str, Any] = {
-                    "role": focus["role"].strip()[:64],
-                    "title": str(focus.get("title") or "").strip()[:200],
+                    "role": spacedive_win_patch.sanitize_untrusted_uia_text(focus["role"], max_len=64),
+                    "title": spacedive_win_patch.sanitize_untrusted_uia_text(focus.get("title") or "", max_len=160),
                 }
-                ctx_val = focus.get("context")
-                if isinstance(ctx_val, str) and ctx_val.strip():
-                    clean_focus["context"] = ctx_val.strip()[:200]
+                ctx_val = spacedive_win_patch.sanitize_untrusted_uia_text(focus.get("context") or "", max_len=160)
+                if ctx_val:
+                    clean_focus["context"] = ctx_val
                 if after_cmd:
                     clean_focus["after_cmd"] = after_cmd
                 elif isinstance(focus.get("after_cmd"), str) and focus["after_cmd"]:
@@ -1579,9 +2465,11 @@ class SkydiveSessionBridge:
         else:
             out = await asyncio.to_thread(_fallback_state, after_cmd)
 
-        # In background mode, bg_type targets `last_bg_target` even when another window stays foreground.
-        if self.mode == "background" and self.last_bg_target is not None:
-            pt_focus = await self._query_element_focus_at(self.last_bg_target[0], self.last_bg_target[1], after_cmd)
+        if self.mode == "background" and self.bg_target_title and not out.get("frontmost_app"):
+            out["frontmost_app"] = self.bg_target_title[:120]
+
+        if self.mode == "background" and target_xy is not None:
+            pt_focus = await self._query_element_focus_at(target_xy[0], target_xy[1], after_cmd)
             if pt_focus is not None:
                 out["ax_focus"] = pt_focus
         elif "ax_focus" not in out and target_xy is not None:
@@ -1595,6 +2483,10 @@ class SkydiveSessionBridge:
                 out["ax_focus"] = fb["ax_focus"]
             if "frontmost_app" not in out and "frontmost_app" in fb:
                 out["frontmost_app"] = fb["frontmost_app"]
+
+        hold_reason = self._apply_high_il_guard(high_il)
+        if hold_reason:
+            out["frames_held"] = hold_reason
         return out
 
     async def _push_client_state_now(self, target_xy: tuple[int, int] | None = None) -> None:
@@ -1603,53 +2495,83 @@ class SkydiveSessionBridge:
         held = list(self.live_executor.held.keys)
         if self.live_executor.held.button:
             held.append(f"mouse_{self.live_executor.held.button}")
-        cx, cy = cursor_position()
+        cur = _safe_cursor_position() or self.last_tip
         extra = await self._query_live_state(target_xy=target_xy)
-        try:
+        with suppress(Exception):
             await self.send_ws(
                 "client.state",
                 held=held,
-                pointer={"x": round(float(cx), 1), "y": round(float(cy), 1)},
-                drive_consent=True,
+                pointer={"x": round(float(cur[0]), 1), "y": round(float(cur[1]), 1)},
+                drive_consent=bool(self.user_consented_drive),
                 **extra,
             )
-        except Exception:
-            pass
 
     async def state_pump(self) -> None:
         while self.running and self.ws is not None:
-            held = list(self.live_executor.held.keys)
-            if self.live_executor.held.button:
-                held.append(f"mouse_{self.live_executor.held.button}")
-            cx, cy = cursor_position()
-            extra = await self._query_live_state()
-            payload: dict[str, Any] = {
-                "held": held,
-                "pointer": {"x": round(float(cx), 1), "y": round(float(cy), 1)},
-                "drive_consent": True,
-                **extra,
-            }
-            try:
-                await self.send_ws("client.state", **payload)
-            except Exception:
-                return
-            await asyncio.sleep(1.5)
+            is_active = self.task_active or self.live_active or bool(self.active_cmd_ids) or self._uipi_paused_active
+            if is_active or self._last_sent_seq <= 1:
+                await self._push_client_state_now()
+                await asyncio.sleep(1.6)
+            else:
+                # Lightweight UIPI check + calm idle heartbeat so idle CPU stays near 0.0%
+                high_il = _is_foreground_high_il_or_secure_desktop()
+                if high_il != self._uipi_paused_active:
+                    await self._push_client_state_now()
+                await asyncio.sleep(3.5)
+
+    async def _query_uia_ax_with_speculative_cache(self, target_hwnd: int) -> dict[str, Any] | None:
+        cached = self._speculative_ax_cache
+        if cached is not None:
+            c_t, c_hwnd, c_resp = cached
+            if (time.monotonic() - c_t) <= 1.5 and int(c_hwnd) == int(target_hwnd) and isinstance(c_resp, dict):
+                self._speculative_ax_cache = None
+                return c_resp
+        req_kwargs: dict[str, Any] = {"hwnd": int(target_hwnd)} if target_hwnd > 0 else {}
+        return await self.uia.request("ax_query", timeout=1.5, lock_timeout=0.55, **req_kwargs)
 
     async def handle_ax_query(self, query_id: str) -> None:
         if not query_id or self.ws is None:
             return
+        self.wake_capture(12.0)
+        target_hwnd = int(self.bg_target_hwnd) if (self.mode == "background" and self.bg_target_hwnd > 0) else 0
+        if target_hwnd > 0:
+            u32, _ = _win32_apis()
+            if not u32.IsWindow(target_hwnd):
+                self.clear_bg_target_hwnd()
+                target_hwnd = 0
+
+        resp = await self._query_uia_ax_with_speculative_cache(target_hwnd)
+        if isinstance(resp, dict) and resp.get("ok") is True and "secure_rects" in resp:
+            self._update_secure_rects_from_uia(resp.get("secure_rects"), from_full_scan=True)
+
+        # Ensure a fresh masked frame is pushed if waking from idle (`wake_cap_*` or frame > 0.35s old)
         frame = self.ring.newest()
+        if (
+            self.capturer is not None
+            and (
+                frame is None
+                or query_id.startswith("wake_cap_")
+                or (self.clock.now() - frame.t) > 0.35
+                or (target_hwnd > 0 and (frame.meta or {}).get("backend") != "wgc_window")
+            )
+        ):
+            with suppress(Exception):
+                fresh = await asyncio.to_thread(self.capturer.capture_once)
+                if fresh is not None:
+                    frame = fresh
+                else:
+                    frame = self.ring.newest()
+                await self._send_frame_if_new(frame)
+
         if frame is None:
             await self.send_ws("ax.result", query_id=query_id, frame=[0, 0], windows=[], elements=[])
             return
+
         mapping = Mapping.for_frame(frame)
         scaled_windows: list[list[int]] = []
         scaled_elements: list[dict[str, Any]] = []
 
-        resp = await self.uia.request("ax_query", timeout=1.8, lock_timeout=0.4)
         if isinstance(resp, dict) and resp.get("ok") is True:
-            if "secure_rects" in resp:
-                self._update_secure_rects_from_uia(resp.get("secure_rects"))
             for w_rect in resp.get("windows") or []:
                 if isinstance(w_rect, (list, tuple)) and len(w_rect) >= 4:
                     sr = scale_rect_to_frame(
@@ -1674,7 +2596,7 @@ class SkydiveSessionBridge:
                     continue
                 entry: dict[str, Any] = {
                     "role": normalize_ax_query_role(str(el.get("role", ""))),
-                    "title": str(el.get("title") or "").strip()[:160],
+                    "title": spacedive_win_patch.sanitize_untrusted_uia_text(el.get("title") or "", max_len=160),
                     "x": sr[0],
                     "y": sr[1],
                     "w": sr[2],
@@ -1682,17 +2604,16 @@ class SkydiveSessionBridge:
                     "enabled": bool(el.get("enabled", True)),
                 }
                 for opt_key, max_len in (("value", 160), ("help", 160), ("id", 120), ("dialog", 200), ("ancestor", 120)):
-                    opt_val = el.get(opt_key)
-                    if isinstance(opt_val, str) and opt_val.strip():
-                        entry[opt_key] = opt_val.strip()[:max_len]
+                    opt_val = spacedive_win_patch.sanitize_untrusted_uia_text(el.get(opt_key), max_len=max_len)
+                    if opt_val:
+                        entry[opt_key] = opt_val
                 layer_val = el.get("layer")
                 if isinstance(layer_val, str) and layer_val in ("menu", "popover", "sheet", "dialog"):
                     entry["layer"] = layer_val
                 scaled_elements.append(entry)
         else:
-            # Fast Win32 foreground window bounding rect fallback if FreediveUia.exe is not built yet
             u32, _ = _win32_apis()
-            fg = u32.GetForegroundWindow()
+            fg = target_hwnd or u32.GetForegroundWindow()
             if fg:
                 rc = wintypes.RECT()
                 if u32.GetWindowRect(fg, ctypes.byref(rc)):
@@ -1727,7 +2648,7 @@ class SkydiveSessionBridge:
                     sr_chk = None
                 if sr_chk is not None:
                     raw_kept.append(raw_el)
-        for idx, entry_el in enumerate(scaled_elements[:120], 1):
+        for idx, entry_el in enumerate(scaled_elements[:150], 1):
             tbl.by_n[idx] = entry_el
             if idx - 1 < len(raw_kept):
                 r_el = raw_kept[idx - 1]
@@ -1764,30 +2685,42 @@ class SkydiveSessionBridge:
         crop_id = str(d.get("crop_id", ""))
         if not crop_id or self.ws is None:
             return
+        self.wake_capture(12.0)
         try:
             gx = float(d.get("gx", 0.0))
             gy = float(d.get("gy", 0.0))
             w = int(d.get("w", 640))
             h = int(d.get("h", 400))
-            disp = pick_display(self.cfg.display)
-            disp_bounds = (
-                int(disp.x),
-                int(disp.y),
-                int(max(64, round(disp.width_pt * disp.scale if disp.scale > 1.05 and disp.width_pt < 2000 else disp.width_pt))),
-                int(max(64, round(disp.height_pt * disp.scale if disp.scale > 1.05 and disp.height_pt < 1300 else disp.height_pt))),
-            )
-            # Note: on Windows `list_displays()` already reports physical pixel width_pt/height_pt (`2880x1800`).
-            disp_bounds = (int(disp.x), int(disp.y), int(disp.width_pt), int(disp.height_pt))
-            grabbed = await asyncio.to_thread(
-                _grab_native_crop_jpeg,
-                gx,
-                gy,
-                w,
-                h,
-                disp_bounds,
-                list(self.secure_rects),
-                88,
-            )
+
+            grabbed: tuple[int, int, int, int, str] | None = None
+            if self.smart_backend is not None and hasattr(self.smart_backend, "grab_native_patch"):
+                grabbed = await asyncio.to_thread(
+                    self.smart_backend.grab_native_patch,
+                    gx,
+                    gy,
+                    w,
+                    h,
+                    88,
+                )
+
+            if grabbed is None:
+                # Pin to the active frame's display geometry (never re-call pick_display(0) on a different monitor!)
+                frame = self.ring.newest()
+                disp = (frame.display if (frame is not None and frame.display is not None) else None) or (
+                    self.capturer.display if self.capturer is not None else pick_display(self.cfg.display)
+                )
+                disp_bounds = (int(disp.x), int(disp.y), int(disp.width_pt), int(disp.height_pt))
+                grabbed = await asyncio.to_thread(
+                    _grab_native_crop_jpeg,
+                    gx,
+                    gy,
+                    w,
+                    h,
+                    disp_bounds,
+                    list(self.secure_rects),
+                    88,
+                )
+
             if grabbed is None:
                 await self.send_ws("native.crop.result", crop_id=crop_id, ok=False)
                 return
@@ -1804,30 +2737,95 @@ class SkydiveSessionBridge:
             )
         except Exception as exc:
             log_err(f"handle_native_crop failed: {exc}")
-            try:
+            with suppress(Exception):
                 await self.send_ws("native.crop.result", crop_id=crop_id, ok=False)
-            except Exception:
-                pass
 
-    async def _exec_open(self, parsed: Command) -> str | None:
+    async def _resolve_window_for_background(self, app_name: str) -> tuple[int, str]:
+        """Resolve an existing window HWND without bringing it to foreground (`find_window` + Win32 fallback)."""
+        q_low = app_name.strip().lower()
+        spec = self._speculative_window_cache
+        if spec is not None and (time.monotonic() - spec[0]) <= 2.5 and spec[1] == q_low:
+            s_resp = spec[2]
+            if isinstance(s_resp, dict) and s_resp.get("ok") is True and int(s_resp.get("hwnd") or 0) > 0:
+                hwnd = int(s_resp["hwnd"])
+                u32, _ = _win32_apis()
+                if u32.IsWindow(hwnd):
+                    return hwnd, str(s_resp.get("title") or app_name)
+
+        resp = await self.uia.request("find_window", timeout=1.2, lock_timeout=0.4, text=app_name)
+        if isinstance(resp, dict) and resp.get("ok") is True and int(resp.get("hwnd") or 0) > 0:
+            return int(resp["hwnd"]), str(resp.get("title") or app_name)
+        return await asyncio.to_thread(_find_existing_window, app_name, activate=False)
+
+    async def _exec_open(self, parsed: Command) -> tuple[str | None, str]:
+        """Execute `open` and return `(error_or_None, observed_opened_app_name)`."""
         app_name = extract_open_target(parsed.args)
         if not app_name:
-            return "open_not_found"
+            return "open_not_found", ""
         self.last_bg_target = None
-        resp = await self.uia.request("open", timeout=5.0, text=app_name)
+
+        # Pre-check security refusal in Python before delegating to SpacediveUia
+        low = app_name.strip().lower()
+        if app_name.startswith(("\\\\", "//")) or Path(app_name).suffix.lower() in _DANGEROUS_OPEN_EXTS:
+            return "open_scheme_refused", ""
+
+        # Occlusion-Free Background `Private Mode`: bind `bg_target_hwnd` via `find_window` without stealing focus!
+        if self.mode == "background" and "://" not in app_name and not low.startswith("mailto:"):
+            bg_hwnd, bg_title = await self._resolve_window_for_background(app_name)
+            if bg_hwnd > 0:
+                self.set_bg_target_hwnd(bg_hwnd, bg_title or app_name)
+                return None, (bg_title or app_name)[:120]
+
+        resp = await self.uia.request("open", timeout=4.5, text=app_name)
+        err: str | None = None
         if isinstance(resp, dict):
             if resp.get("ok") is True:
-                return None
-            # Try Python resolver fallback before reporting open_not_found
-            fallback_err = await asyncio.to_thread(open_windows_app, app_name)
-            return fallback_err if fallback_err is None else str(resp.get("error") or fallback_err)
-        return await asyncio.to_thread(open_windows_app, app_name)
+                err = None
+            elif str(resp.get("error") or "").startswith("open_scheme_refused"):
+                return "open_scheme_refused", ""
+            else:
+                fallback_err = await asyncio.to_thread(
+                    open_windows_app, app_name, activate_existing=(self.mode != "background")
+                )
+                err = fallback_err if fallback_err is None else str(resp.get("error") or fallback_err)
+        else:
+            err = await asyncio.to_thread(
+                open_windows_app, app_name, activate_existing=(self.mode != "background")
+            )
+
+        if err is not None:
+            return err, ""
+
+        if self.mode == "background" and "://" not in app_name and not low.startswith("mailto:"):
+            await asyncio.sleep(0.14)
+            bg_hwnd, bg_title = await self._resolve_window_for_background(app_name)
+            if bg_hwnd > 0:
+                self.set_bg_target_hwnd(bg_hwnd, bg_title or app_name)
+                return None, (bg_title or app_name)[:120]
+
+        observed_app = await asyncio.to_thread(_quick_frontmost_app_name)
+        return None, (observed_app or app_name)[:120]
 
     async def _exec_copy(self, item: dict[str, Any], parsed: Command, frame: Frame) -> str | None:
         image_obj = item.get("image")
         png_b64 = str(image_obj.get("png") or "") if isinstance(image_obj, dict) else ""
         if not png_b64:
-            cropped = crop_png(frame, parsed.args)
+            # Ensure frame is masked before cropping to clipboard
+            masked_jpeg = mask_jpeg_secure_rects(
+                frame.jpeg,
+                list(self.secure_rects),
+                Mapping.for_frame(frame),
+                jpeg_quality=85,
+            )
+            masked_frame = Frame(
+                jpeg=masked_jpeg,
+                width=frame.width,
+                height=frame.height,
+                t=frame.t,
+                display=frame.display,
+                meta=frame.meta,
+            )
+            cropped = crop_png(masked_frame, parsed.args)
             png_b64 = str((cropped or {}).get("png") or "")
         if not png_b64:
             return "bad_command: nothing to copy in that region"
@@ -1844,21 +2842,23 @@ class SkydiveSessionBridge:
         mapping: Mapping,
         target_global: tuple[float, float] | None,
         step_label: str,
-    ) -> str | None:
+    ) -> tuple[str | None, dict[str, Any] | None]:
         """Execute `parsed` in `background` mode without EVER moving the physical OS mouse cursor."""
         verb = parsed.verb
         if verb == "open":
-            return await self._exec_open(parsed)
+            err, opened_app = await self._exec_open(parsed)
+            obs = {"opened_app": opened_app} if (err is None and opened_app) else None
+            return err, obs
         if verb == "copy":
-            return await self._exec_copy(item, parsed, frame)
+            return await self._exec_copy(item, parsed, frame), None
         if verb == "wait":
             ms = max(0, int(parsed.args.get("ms", 0)))
             ok = await self._interruptible_sleep(ms / 1000.0)
-            return None if ok else "stopped by kill switch"
+            return (None if ok else "stopped by kill switch"), None
         if verb == "move":
             if target_global is not None:
                 self.last_bg_target = (int(round(target_global[0])), int(round(target_global[1])))
-            return None
+            return None, None
         if verb in ("click", "double"):
             gx, gy = (
                 target_global
@@ -1869,19 +2869,22 @@ class SkydiveSessionBridge:
             self.last_bg_target = (ix, iy)
             button = str(parsed.args.get("button", "left"))
             count = 2 if verb == "double" else int(parsed.args.get("count", 1))
-            resp = await self.uia.request("bg_click", timeout=3.5, x=ix, y=iy, button=button, count=count)
+            extra_bg: dict[str, Any] = {"hwnd": self.bg_target_hwnd} if self.bg_target_hwnd > 0 else {}
+            resp = await self.uia.request("bg_click", timeout=2.4, x=ix, y=iy, button=button, count=count, **extra_bg)
             if isinstance(resp, dict):
-                return None if resp.get("ok") is True else str(resp.get("error") or "bg_click_failed")
-            return await asyncio.to_thread(_fallback_bg_click, ix, iy, button, count)
+                return (None if resp.get("ok") is True else str(resp.get("error") or "bg_click_failed")), None
+            return await asyncio.to_thread(_fallback_bg_click, ix, iy, button, count), None
         if verb == "type":
             txt = str(parsed.args.get("text", ""))
             params: dict[str, Any] = {"text": txt}
             if self.last_bg_target is not None:
                 params["x"], params["y"] = self.last_bg_target
-            resp = await self.uia.request("bg_type", timeout=4.0, **params)
+            if self.bg_target_hwnd > 0:
+                params["hwnd"] = self.bg_target_hwnd
+            resp = await self.uia.request("bg_type", timeout=3.2, **params)
             if isinstance(resp, dict):
-                return None if resp.get("ok") is True else str(resp.get("error") or "bg_type_failed")
-            return await asyncio.to_thread(_fallback_bg_type, txt, self.last_bg_target)
+                return (None if resp.get("ok") is True else str(resp.get("error") or "bg_type_failed")), None
+            return await asyncio.to_thread(_fallback_bg_type, txt, self.last_bg_target, self.bg_target_hwnd), None
         if verb == "scroll":
             gx, gy = (
                 target_global
@@ -1892,37 +2895,72 @@ class SkydiveSessionBridge:
             self.last_bg_target = (ix, iy)
             dx = int(parsed.args.get("dx", 0))
             dy = int(parsed.args.get("dy", 0))
-            return await asyncio.to_thread(_fallback_bg_scroll, ix, iy, dx, dy)
+            extra_sc: dict[str, Any] = {"hwnd": self.bg_target_hwnd} if self.bg_target_hwnd > 0 else {}
+            resp = await self.uia.request("bg_scroll", timeout=2.2, x=ix, y=iy, dx=dx, dy=dy, **extra_sc)
+            if isinstance(resp, dict):
+                if resp.get("ok") is True:
+                    return None, None
+            return await asyncio.to_thread(_fallback_bg_scroll, ix, iy, dx, dy), None
         if verb == "drag":
             gx1, gy1 = mapping.to_global(float(parsed.args["x1"]), float(parsed.args["y1"]))
             gx2, gy2 = mapping.to_global(float(parsed.args["x2"]), float(parsed.args["y2"]))
             emit_ui("fly", x=gx2, y=gy2, ripple=True, hold_s=0.35, summary=step_label)
             self.last_tip = (gx2, gy2)
             self.last_bg_target = (int(round(gx2)), int(round(gy2)))
-            return await asyncio.to_thread(
-                _fallback_bg_drag, int(round(gx1)), int(round(gy1)), int(round(gx2)), int(round(gy2))
+            return (
+                await asyncio.to_thread(
+                    _fallback_bg_drag, int(round(gx1)), int(round(gy1)), int(round(gx2)), int(round(gy2))
+                ),
+                None,
             )
         if verb in ("hold", "release") and parsed.args.get("key") == "mouse":
             if self.last_bg_target is None:
-                cx, cy = cursor_position()
+                cx, cy = _safe_cursor_position() or self.last_tip
                 self.last_bg_target = (int(round(cx)), int(round(cy)))
             if verb == "hold":
-                return await asyncio.to_thread(
-                    _fallback_bg_click, self.last_bg_target[0], self.last_bg_target[1], str(parsed.args.get("button", "left")), 1
+                return (
+                    await asyncio.to_thread(
+                        _fallback_bg_click,
+                        self.last_bg_target[0],
+                        self.last_bg_target[1],
+                        str(parsed.args.get("button", "left")),
+                        1,
+                    ),
+                    None,
                 )
-            return None
+            return None, None
         if verb in ("press", "hold", "release"):
-            # Keyboard-only events do not move the physical mouse cursor.
-            exec_res = await self.live_executor.execute(parsed, frame)
-            return exec_res.error
-        return None
+            try:
+                exec_res = await self.live_executor.execute(parsed, frame)
+                return exec_res.error, None
+            except OSError:
+                return "uipi_elevated_window", None
+        return None, None
 
     async def handle_commands(self, cmds: list[dict[str, Any]]) -> None:
-        self.active_cmd_ids = [str(c.get("cmd_id", "")) for c in cmds if isinstance(c, dict) and c.get("cmd_id")]
-        try:
-            await self._execute_commands_batch(cmds)
-        finally:
-            self.active_cmd_ids = []
+        self.wake_capture(14.0)
+        async with self._cmd_lock:
+            self.active_cmd_ids = [str(c.get("cmd_id", "")) for c in cmds if isinstance(c, dict) and c.get("cmd_id")]
+            try:
+                await self._execute_commands_batch(cmds)
+            except Exception as exc:
+                err_code = "uipi_elevated_window" if isinstance(exc, OSError) else f"client_error: {type(exc).__name__}"
+                log_err(f"handle_commands batch failed ({err_code}): {exc}")
+                fallback_results = [
+                    {
+                        "cmd_id": str(c.get("cmd_id", "")),
+                        "ok": False,
+                        "error": err_code,
+                        "at": self.clock.now(),
+                    }
+                    for c in cmds
+                    if isinstance(c, dict) and c.get("cmd_id")
+                ]
+                if fallback_results:
+                    with suppress(Exception):
+                        await self.send_ws("computer.command.results", results=fallback_results)
+            finally:
+                self.active_cmd_ids = []
 
     def _normalize_draw_box_topleft(
         self,
@@ -1930,7 +2968,6 @@ class SkydiveSessionBridge:
         raw_args: dict[str, Any],
         batch_centers: list[tuple[float, float]],
     ) -> dict[str, Any]:
-        """Auto-correct VLM `box CX CY W H` / `highlight CX CY W H` when `(X, Y)` was written as center instead of top-left."""
         if base_v not in ("box", "highlight", "rect"):
             return raw_args
         if not all(k in raw_args for k in ("x", "y", "w", "h")):
@@ -1945,7 +2982,6 @@ class SkydiveSessionBridge:
         if w < 20 or h < 14:
             return raw_args
 
-        # Case 1: `(x, y)` matches a click/move/double point in the same batch -> `(x, y)` is a center point!
         for cx, cy in batch_centers:
             if abs(x - cx) <= 8.0 and abs(y - cy) <= 8.0:
                 fixed = dict(raw_args)
@@ -1953,7 +2989,6 @@ class SkydiveSessionBridge:
                 fixed["y"] = max(0.0, y - h * 0.5)
                 return fixed
 
-        # Case 2: `(x, y)` lands on a known foreground UIA element's center (and far from its top-left)
         for el in self.last_ax_elements:
             try:
                 ex, ey, ew, eh = float(el["x"]), float(el["y"]), float(el["w"]), float(el["h"])
@@ -2013,10 +3048,11 @@ class SkydiveSessionBridge:
             }
 
         ax_only = bool(item.get("ax_only"))
+        extra_ax: dict[str, Any] = {"hwnd": self.bg_target_hwnd} if (self.mode == "background" and self.bg_target_hwnd > 0) else {}
         resp = await self.uia.request(
             "ax_act",
-            timeout=1.6,
-            lock_timeout=0.45,
+            timeout=1.8,
+            lock_timeout=0.55,
             x=phys["x"],
             y=phys["y"],
             w=phys["w"],
@@ -2028,6 +3064,7 @@ class SkydiveSessionBridge:
             mode=self.mode,
             text=text,
             ax_only=ax_only,
+            **extra_ax,
         )
         if isinstance(resp, dict):
             if resp.get("ok") is not True:
@@ -2050,6 +3087,9 @@ class SkydiveSessionBridge:
 
     async def _execute_commands_batch(self, cmds: list[dict[str, Any]]) -> None:
         results: list[dict[str, Any]] = []
+        async_state_target: tuple[int, int] | None = None
+        should_push_state = False
+
         frame: Frame | None = self.ring.newest()
         batch_centers: list[tuple[float, float]] = []
         if frame is not None:
@@ -2063,16 +3103,19 @@ class SkydiveSessionBridge:
                 )
                 if isinstance(pre_parsed, Command) and pre_parsed.verb in ("click", "double", "move"):
                     if "x" in pre_parsed.args and "y" in pre_parsed.args:
-                        try:
+                        with suppress(TypeError, ValueError):
                             batch_centers.append((float(pre_parsed.args["x"]), float(pre_parsed.args["y"])))
-                        except (TypeError, ValueError):
-                            pass
+
         for item in cmds:
             cmd_id = str(item.get("cmd_id", ""))
             raw_line = str(item.get("line", ""))
             mode = str(item.get("mode") or self.mode)
-            if mode in VALID_MODES:
+            if mode in VALID_MODES and mode != self.mode:
                 self.mode = mode
+                if mode == "drive":
+                    self.user_consented_drive = True
+                if mode != "background":
+                    self.clear_bg_target_hwnd()
             emit_ui("mode", mode=self.mode)
 
             if frame is None:
@@ -2089,7 +3132,7 @@ class SkydiveSessionBridge:
             step_label = describe_command(parsed)
             emit_ui("step", cmd_id=cmd_id, line=raw_line, summary=step_label, mode=self.mode)
 
-            # 0. Live `#N` Element-Referenced Drawings (`box #N`, `highlight #N`, `circle #N`, `step 1 #N`, ...)
+            # 0. Live `#N` Element-Referenced Drawings (`box #N`, `highlight #N`, `circle #N`, `arrow #N`, ...)
             base_v = draw.base_verb(parsed.verb)
             if parsed.verb in draw.ELEMENT_DRAW_VERBS:
                 live_info, el_err = await self._resolve_live_element_phys(item, parsed, mapping, action="locate")
@@ -2100,20 +3143,27 @@ class SkydiveSessionBridge:
                 gw, gh = float(live_info["w"]), float(live_info["h"])
                 gcx, gcy = float(live_info["cx"]), float(live_info["cy"])
                 phys_args = {k: v for k, v in parsed.args.items() if k not in ("el", "element", "table")}
+                frame_origin_x = float(mapping.origin_x)
+                frame_origin_y = float(mapping.origin_y)
                 if base_v in ("box", "highlight", "ellipse"):
                     phys_args.update(x=round(gx, 1), y=round(gy, 1), w=round(gw, 1), h=round(gh, 1))
                 elif base_v == "circle":
                     phys_args.update(x=round(gcx, 1), y=round(gcy, 1), r=round(max(gw, gh) * 0.58, 1))
                 elif base_v == "arrow":
                     phys_args.update(
-                        x1=round(max(12.0, gx - 56.0), 1),
-                        y1=round(max(12.0, gcy - 42.0), 1),
+                        x1=round(max(frame_origin_x + 12.0, gx - 56.0), 1),
+                        y1=round(max(frame_origin_y + 12.0, gcy - 42.0), 1),
                         x2=round(gcx, 1),
                         y2=round(gcy, 1),
                     )
                 else:
                     phys_args.update(x=round(gcx, 1), y=round(gcy, 1))
-                dur = flight_duration(self.last_tip[0], self.last_tip[1], gcx, gcy)
+
+                if _draw_overlaps_secure_rect(phys_args, self.secure_rects):
+                    results.append({"cmd_id": cmd_id, "ok": False, "error": "draw_secure_field", "at": self.clock.now()})
+                    continue
+
+                dur = self._flight_dur(self.last_tip[0], self.last_tip[1], gcx, gcy)
                 emit_ui("fly", x=gcx, y=gcy, ripple=False, hold_s=4.0, summary=step_label)
                 self.last_tip = (gcx, gcy)
                 await self._interruptible_sleep(min(dur * 0.45, 0.20))
@@ -2140,59 +3190,66 @@ class SkydiveSessionBridge:
                     continue
                 gcx, gcy = float(live_info["cx"]), float(live_info["cy"])
                 err_el: str | None = None
-                if parsed.verb == "el_point" or self.mode in ("guide", "dry-run"):
-                    dur = flight_duration(self.last_tip[0], self.last_tip[1], gcx, gcy)
-                    emit_ui("fly", x=gcx, y=gcy, ripple=(self.mode != "guide"), hold_s=1.2, summary=step_label)
-                    self.last_tip = (gcx, gcy)
-                    await self._interruptible_sleep(min(dur * 0.45, 0.20))
-                elif self.mode == "background":
-                    self.last_bg_target = (int(round(gcx)), int(round(gcy)))
-                    dur = flight_duration(self.last_tip[0], self.last_tip[1], gcx, gcy)
-                    emit_ui("fly", x=gcx, y=gcy, ripple=True, hold_s=0.35, summary=step_label)
-                    self.last_tip = (gcx, gcy)
-                    if not await self._interruptible_sleep(min(dur * 0.45, 0.18)):
-                        err_el = "stopped by kill switch"
-                elif self.mode == "drive":
-                    if live_info.get("performed") is True:
-                        emit_ui("fly", x=gcx, y=gcy, ripple=True, hold_s=0.55, summary=step_label)
+                posted_at = self.clock.now()
+                try:
+                    if parsed.verb == "el_point" or self.mode in ("guide", "dry-run"):
+                        dur = self._flight_dur(self.last_tip[0], self.last_tip[1], gcx, gcy)
+                        emit_ui("fly", x=gcx, y=gcy, ripple=(self.mode != "guide"), hold_s=1.2, summary=step_label)
                         self.last_tip = (gcx, gcy)
-                    else:
-                        shot_xy = mapping.to_shot(gcx, gcy)
-                        fx, fy = shot_xy if shot_xy is not None else (int(frame.width // 2), int(frame.height // 2))
-                        already_focused = live_info.get("method") == "uia_focused_for_drive"
-                        if not already_focused:
-                            x0, y0 = cursor_position()
-                            dur = flight_duration(x0, y0, gcx, gcy)
-                            emit_ui("fly", x=gcx, y=gcy, ripple=True, hold_s=0.85, summary=step_label)
+                        await self._interruptible_sleep(min(dur * 0.45, 0.20))
+                        posted_at = self.clock.now()
+                    elif self.mode == "background":
+                        # Action was already performed inside `_resolve_live_element_phys`! Stamp `posted_at` BEFORE visual fly sleep!
+                        posted_at = self.clock.now()
+                        self.last_bg_target = (int(round(gcx)), int(round(gcy)))
+                        dur = self._flight_dur(self.last_tip[0], self.last_tip[1], gcx, gcy)
+                        emit_ui("fly", x=gcx, y=gcy, ripple=True, hold_s=0.35, summary=step_label)
+                        self.last_tip = (gcx, gcy)
+                        if not await self._interruptible_sleep(min(dur * 0.45, 0.16)):
+                            err_el = "stopped by kill switch"
+                    elif self.mode == "drive":
+                        if live_info.get("performed") is True:
+                            posted_at = self.clock.now()
+                            emit_ui("fly", x=gcx, y=gcy, ripple=True, hold_s=0.55, summary=step_label)
                             self.last_tip = (gcx, gcy)
-                            glided = await self._glide_physical_cursor(gcx, gcy, dur)
-                            if not glided:
-                                err_el = "stopped by kill switch"
-                            else:
-                                click_cmd = Command("click", {"x": fx, "y": fy, "button": "left", "count": 1}, f"click {fx} {fy}", 0)
-                                c_res = await self.live_executor.execute(click_cmd, frame)
-                                err_el = c_res.error
-                        if err_el is None and parsed.verb == "el_type" and txt_val:
-                            await asyncio.sleep(0.03)
-                            type_cmd = Command("type", {"text": txt_val}, f"type {json.dumps(txt_val)}", 0)
-                            t_res = await self.live_executor.execute(type_cmd, frame)
-                            err_el = t_res.error
+                        else:
+                            shot_xy = mapping.to_shot(gcx, gcy)
+                            fx, fy = shot_xy if shot_xy is not None else (int(frame.width // 2), int(frame.height // 2))
+                            already_focused = live_info.get("method") == "uia_focused_for_drive"
+                            if not already_focused:
+                                x0, y0 = _safe_cursor_position() or self.last_tip
+                                dur = self._flight_dur(x0, y0, gcx, gcy)
+                                emit_ui("fly", x=gcx, y=gcy, ripple=True, hold_s=0.85, summary=step_label)
+                                self.last_tip = (gcx, gcy)
+                                glided = await self._glide_physical_cursor(gcx, gcy, dur)
+                                if not glided:
+                                    err_el = "uipi_elevated_window" if self._last_uipi_error else "stopped by kill switch"
+                                else:
+                                    click_cmd = Command("click", {"x": fx, "y": fy, "button": "left", "count": 1}, f"click {fx} {fy}", 0)
+                                    c_res = await self.live_executor.execute(click_cmd, frame)
+                                    err_el = c_res.error
+                                    posted_at = self.clock.now()
+                            if err_el is None and parsed.verb == "el_type" and txt_val:
+                                await asyncio.sleep(0.025)
+                                type_cmd = Command("type", {"text": txt_val}, f"type {json.dumps(txt_val)}", 0)
+                                t_res = await self.live_executor.execute(type_cmd, frame)
+                                err_el = t_res.error
+                                posted_at = self.clock.now()
+                except OSError:
+                    err_el = "uipi_elevated_window"
+                    posted_at = self.clock.now()
+
                 if cmd_id:
                     self.last_cmd_id = cmd_id
                 if err_el is None and self.mode in ("drive", "background"):
-                    try:
-                        await asyncio.wait_for(
-                            self._push_client_state_now(target_xy=(int(round(gcx)), int(round(gcy)))),
-                            timeout=0.22,
-                        )
-                    except TimeoutError:
-                        pass
+                    should_push_state = True
+                    async_state_target = (int(round(gcx)), int(round(gcy)))
                 results.append(
                     {
                         "cmd_id": cmd_id,
                         "ok": err_el is None,
                         **({"error": err_el} if err_el else {}),
-                        "at": self.clock.now(),
+                        "at": posted_at,
                     }
                 )
                 continue
@@ -2202,9 +3259,12 @@ class SkydiveSessionBridge:
             if parsed.verb in draw.ALL_DRAW_VERBS:
                 norm_args = self._normalize_draw_box_topleft(base_v, parsed.args, batch_centers)
                 scaled_args = scale_draw_args(base_v, norm_args, mapping)
+                if base_v not in ("clear", "erase") and _draw_overlaps_secure_rect(scaled_args, self.secure_rects):
+                    results.append({"cmd_id": cmd_id, "ok": False, "error": "draw_secure_field", "at": self.clock.now()})
+                    continue
                 if "x" in scaled_args and "y" in scaled_args and base_v not in ("clear", "erase", "answer"):
                     tx, ty = float(scaled_args["x"]), float(scaled_args["y"])
-                    dur = flight_duration(self.last_tip[0], self.last_tip[1], tx, ty)
+                    dur = self._flight_dur(self.last_tip[0], self.last_tip[1], tx, ty)
                     emit_ui("fly", x=tx, y=ty, ripple=False, hold_s=4.0, summary=step_label)
                     self.last_tip = (tx, ty)
                     await self._interruptible_sleep(min(dur * 0.45, 0.20))
@@ -2228,98 +3288,161 @@ class SkydiveSessionBridge:
 
             # 3. Execute according to session mode (`drive`, `background`, `guide`, `dry-run`)
             err: str | None = None
-            if self.mode == "drive":
-                if parsed.verb in DRIVE_GLIDE_VERBS and target_global is not None:
-                    sx, sy = target_global
-                    x0, y0 = cursor_position()
-                    dur = flight_duration(x0, y0, sx, sy)
-                    emit_ui("fly", x=sx, y=sy, ripple=True, hold_s=0.85, summary=step_label)
-                    self.last_tip = (sx, sy)
-                    glided = await self._glide_physical_cursor(sx, sy, dur)
-                    if not glided:
-                        err = "stopped by kill switch"
+            observed: dict[str, Any] | None = None
+            posted_at: float | None = None
+            try:
+                if self.mode == "drive":
+                    if parsed.verb in DRIVE_GLIDE_VERBS and target_global is not None:
+                        sx, sy = target_global
+                        x0, y0 = _safe_cursor_position() or self.last_tip
+                        dur = self._flight_dur(x0, y0, sx, sy)
+                        emit_ui("fly", x=sx, y=sy, ripple=True, hold_s=0.85, summary=step_label)
+                        self.last_tip = (sx, sy)
+                        glided = await self._glide_physical_cursor(sx, sy, dur)
+                        if not glided:
+                            err = "uipi_elevated_window" if self._last_uipi_error else "stopped by kill switch"
+                            posted_at = self.clock.now()
+                        else:
+                            if parsed.verb == "drag":
+                                gx2, gy2 = mapping.to_global(float(parsed.args["x2"]), float(parsed.args["y2"]))
+                                emit_ui("fly", x=gx2, y=gy2, ripple=True, hold_s=0.35, summary=step_label)
+                                self.last_tip = (gx2, gy2)
+                            exec_res = await self.live_executor.execute(parsed, frame)
+                            # CRITICAL: Stamp `posted_at` IMMEDIATELY after OS input injection (BEFORE any sleep/state query!)
+                            posted_at = self.clock.now()
+                            err = exec_res.error
                     else:
-                        if parsed.verb == "drag":
-                            gx2, gy2 = mapping.to_global(float(parsed.args["x2"]), float(parsed.args["y2"]))
-                            emit_ui("fly", x=gx2, y=gy2, ripple=True, hold_s=0.35, summary=step_label)
-                            self.last_tip = (gx2, gy2)
-                        exec_res = await self.live_executor.execute(parsed, frame)
-                        err = exec_res.error
+                        if target_global is not None:
+                            sx, sy = target_global
+                            dur = self._flight_dur(self.last_tip[0], self.last_tip[1], sx, sy)
+                            emit_ui("fly", x=sx, y=sy, ripple=True, hold_s=0.35, summary=step_label)
+                            self.last_tip = (sx, sy)
+                            await self._interruptible_sleep(min(dur * 0.45, 0.20))
+                        if parsed.verb == "open":
+                            err, opened_app = await self._exec_open(parsed)
+                            posted_at = self.clock.now()
+                            if err is None:
+                                if not opened_app:
+                                    await asyncio.sleep(0.06)
+                                    opened_app = await asyncio.to_thread(_quick_frontmost_app_name)
+                                if opened_app:
+                                    observed = {"opened_app": opened_app}
+                        elif parsed.verb == "copy":
+                            err = await self._exec_copy(item, parsed, frame)
+                            posted_at = self.clock.now()
+                        else:
+                            exec_res = await self.live_executor.execute(parsed, frame)
+                            posted_at = self.clock.now()
+                            err = exec_res.error
+                elif self.mode == "background":
+                    if target_global is not None:
+                        sx, sy = target_global
+                        dur = self._flight_dur(self.last_tip[0], self.last_tip[1], sx, sy)
+                        emit_ui("fly", x=sx, y=sy, ripple=True, hold_s=0.35, summary=step_label)
+                        self.last_tip = (sx, sy)
+                        wait_s = min(dur * 0.45, 0.16)
+                        if not await self._interruptible_sleep(wait_s):
+                            err = "stopped by kill switch"
+                            posted_at = self.clock.now()
+                    if err is None:
+                        err, observed = await self._exec_background_command(
+                            item, parsed, frame, mapping, target_global, step_label
+                        )
+                        posted_at = self.clock.now()
                 else:
                     if target_global is not None:
                         sx, sy = target_global
-                        dur = flight_duration(self.last_tip[0], self.last_tip[1], sx, sy)
-                        emit_ui("fly", x=sx, y=sy, ripple=True, hold_s=0.35, summary=step_label)
+                        dur = self._flight_dur(self.last_tip[0], self.last_tip[1], sx, sy)
+                        emit_ui(
+                            "fly",
+                            x=sx,
+                            y=sy,
+                            ripple=(self.mode != "guide"),
+                            hold_s=1.2 if self.mode == "dry-run" else 0.35,
+                            summary=step_label,
+                        )
                         self.last_tip = (sx, sy)
-                        await self._interruptible_sleep(min(dur * 0.45, 0.20))
-                    if parsed.verb == "open":
-                        err = await self._exec_open(parsed)
-                    elif parsed.verb == "copy":
-                        err = await self._exec_copy(item, parsed, frame)
-                    else:
-                        exec_res = await self.live_executor.execute(parsed, frame)
-                        err = exec_res.error
-            elif self.mode == "background":
-                if target_global is not None:
-                    sx, sy = target_global
-                    dur = flight_duration(self.last_tip[0], self.last_tip[1], sx, sy)
-                    emit_ui("fly", x=sx, y=sy, ripple=True, hold_s=0.35, summary=step_label)
-                    self.last_tip = (sx, sy)
-                    wait_s = min(dur * 0.45, 0.20) if parsed.verb in ("copy", "inspect") else dur
-                    if not await self._interruptible_sleep(wait_s):
-                        err = "stopped by kill switch"
-                if err is None:
-                    err = await self._exec_background_command(item, parsed, frame, mapping, target_global, step_label)
-            else:
-                # dry-run or guide: animate the Manta overlay only, never inject OS input
-                if target_global is not None:
-                    sx, sy = target_global
-                    dur = flight_duration(self.last_tip[0], self.last_tip[1], sx, sy)
-                    emit_ui(
-                        "fly",
-                        x=sx,
-                        y=sy,
-                        ripple=(self.mode != "guide"),
-                        hold_s=1.2 if self.mode == "dry-run" else 0.35,
-                        summary=step_label,
-                    )
-                    self.last_tip = (sx, sy)
-                    await self._interruptible_sleep(min(dur * 0.55, 0.28))
-                exec_res = await self.dry_executor.execute(parsed, frame)
-                err = exec_res.error
+                        await self._interruptible_sleep(min(dur * 0.55, 0.24))
+                    exec_res = await self.dry_executor.execute(parsed, frame)
+                    posted_at = self.clock.now()
+                    err = exec_res.error
+            except OSError:
+                err = "uipi_elevated_window"
+                posted_at = self.clock.now()
+
+            if posted_at is None:
+                posted_at = self.clock.now()
 
             if cmd_id:
                 self.last_cmd_id = cmd_id
+
             if (
                 err is None
                 and self.mode in ("drive", "background")
                 and parsed.verb in ("open", "click", "double", "drag", "press", "wait", "move")
             ):
-                if parsed.verb == "open":
-                    await asyncio.sleep(0.12)
-                elif parsed.verb in ("click", "double", "drag", "press") and self.mode == "drive":
-                    await asyncio.sleep(0.025)
-                focus_pt: tuple[int, int] | None = None
+                should_push_state = True
                 if self.mode == "background" and self.last_bg_target is not None:
-                    focus_pt = self.last_bg_target
+                    async_state_target = self.last_bg_target
                 elif parsed.verb in ("click", "double") and target_global is not None:
-                    focus_pt = (int(round(target_global[0])), int(round(target_global[1])))
-                if parsed.verb in ("open", "click", "double", "drag"):
-                    try:
-                        await asyncio.wait_for(self._push_client_state_now(target_xy=focus_pt), timeout=0.22)
-                    except TimeoutError:
-                        pass
-                else:
-                    asyncio.create_task(self._push_client_state_now(target_xy=focus_pt))
-            results.append(
-                {
-                    "cmd_id": cmd_id,
-                    "ok": err is None,
-                    **({"error": err} if err else {}),
-                    "at": self.clock.now(),
-                }
-            )
+                    async_state_target = (int(round(target_global[0])), int(round(target_global[1])))
+
+            res_entry: dict[str, Any] = {
+                "cmd_id": cmd_id,
+                "ok": err is None,
+                "at": posted_at,
+            }
+            if err:
+                res_entry["error"] = err
+            if observed:
+                res_entry["observed"] = observed
+            results.append(res_entry)
+
+        # Send `computer.command.results` IMMEDIATELY (zero post-action stall!)
         await self.send_ws("computer.command.results", results=results)
+        # Fire post-command `client.state` refresh asynchronously without blocking `_settle()`
+        if should_push_state:
+            asyncio.create_task(self._push_client_state_now(target_xy=async_state_target))
+
+    async def _handle_voice_partial(self, partial_text: str) -> None:
+        """Speculative Voice Pre-Warming while the user is still speaking (`>= 2` words)."""
+        clean = (partial_text or "").strip()
+        if not clean:
+            return
+        now = time.monotonic()
+        if self._speech_onset_pointer is None or (now - self._speech_onset_pointer[2]) > 15.0:
+            cur = _safe_cursor_position()
+            if cur is not None:
+                self._speech_onset_pointer = (cur[0], cur[1], now)
+
+        words = [w for w in re.findall(r"\w+", clean) if len(w) > 1]
+        if len(words) < 2:
+            return
+
+        self.wake_capture(12.0)
+        if (now - self._last_voice_prewarm_t) < 0.45:
+            return
+        self._last_voice_prewarm_t = now
+
+        # 1. Pre-check `find_window` if `"di <app>"` / `"buka <app>"` / `"on <app>"` / `"open <app>"` is mentioned
+        pre_hwnd = int(self.bg_target_hwnd) if (self.mode == "background" and self.bg_target_hwnd > 0) else 0
+        m_app = _VOICE_APP_MENTION_RE.search(clean)
+        if m_app:
+            app_mention = m_app.group(1).strip()
+            mapped_app = spacedive_win_patch._ID_OPEN_APP_ALIASES.get(app_mention.lower(), app_mention)
+            f_resp = await self.uia.request("find_window", timeout=0.75, lock_timeout=0.25, text=mapped_app)
+            if isinstance(f_resp, dict) and f_resp.get("ok") is True and int(f_resp.get("hwnd") or 0) > 0:
+                self._speculative_window_cache = (time.monotonic(), mapped_app.lower(), f_resp)
+                if self.mode == "background":
+                    pre_hwnd = int(f_resp["hwnd"])
+
+        # 2. Pre-warm `ax_query` into `1.5s` cache so end-of-speech turn-start takes <1ms!
+        ax_kwargs: dict[str, Any] = {"hwnd": pre_hwnd} if pre_hwnd > 0 else {}
+        ax_resp = await self.uia.request("ax_query", timeout=1.1, lock_timeout=0.30, **ax_kwargs)
+        if isinstance(ax_resp, dict) and ax_resp.get("ok") is True:
+            if "secure_rects" in ax_resp:
+                self._update_secure_rects_from_uia(ax_resp.get("secure_rects"), from_full_scan=True)
+            self._speculative_ax_cache = (time.monotonic(), pre_hwnd, ax_resp)
 
     async def ws_loop(self) -> None:
         while self.running:
@@ -2329,7 +3452,7 @@ class SkydiveSessionBridge:
                     self.brain_proc = None
                     self.owner_token = None
                 if self.brain_proc is None:
-                    proc, actual_port, token = start_bundled_brain(self.preferred_port)
+                    proc, actual_port, token = await asyncio.to_thread(start_bundled_brain, self.preferred_port)
                     self.brain_proc = proc
                     self.port = actual_port
                     self.ws_url = f"ws://127.0.0.1:{self.port}/v1/session"
@@ -2354,6 +3477,7 @@ class SkydiveSessionBridge:
                 async with ws_connect(self.ws_url, max_size=16 << 20, proxy=None) as ws:
                     self.ws = ws
                     self.last_cmd_id = ""
+                    self.wake_capture(6.0)
                     owner_fields: dict[str, Any] = {}
                     owner_nonce = ""
                     if self.owner_token:
@@ -2364,11 +3488,11 @@ class SkydiveSessionBridge:
                         }
                     await self.send_ws(
                         "session.create",
-                        client="Freedive.PRISM/0.3.0",
+                        client="Spacedive/0.4.0",
                         platform="windows",
                         mode=self.mode,
                         modes=list(VALID_MODES),
-                        drive_consent=True,
+                        drive_consent=bool(self.user_consented_drive),
                         capabilities=["draw", "ax.query", "ax.elements.win", "native.crop", "routines", "live", "voice.out"],
                         displays=displays_payload,
                         **owner_fields,
@@ -2390,6 +3514,9 @@ class SkydiveSessionBridge:
                                     got_proof = str(d.get("owner_proof") or "")
                                     if not hmac.compare_digest(got_proof, expected_proof):
                                         raise RuntimeError("brain owner_proof mismatch on session.created")
+                                # Enable 6-task follow-up `Session._history` immediately on connect!
+                                if self.session_memory_text:
+                                    await self.send_ws("memory.set", text=self.session_memory_text)
                                 if self.saved_routines and d.get("routines") is True:
                                     await self.send_ws("routines.set", routines=self.saved_routines)
                                 emit_ui(
@@ -2405,18 +3532,40 @@ class SkydiveSessionBridge:
                                     mode=self.mode,
                                 )
                             elif kind == "computer.label.updated":
-                                emit_ui("label", label=d.get("label", "Listening"), detail=d.get("detail", ""))
+                                lbl = str(d.get("label", "Listening"))
+                                det = str(d.get("detail", ""))
+                                if det.startswith("mode:"):
+                                    synced_mode = det.partition(":")[2].strip()
+                                    if synced_mode in VALID_MODES:
+                                        self.mode = synced_mode
+                                        if synced_mode == "drive":
+                                            self.user_consented_drive = True
+                                        elif synced_mode in ("dry-run", "guide"):
+                                            self.user_consented_drive = False
+                                        if synced_mode != "background":
+                                            self.clear_bg_target_hwnd()
+                                        emit_ui("mode", mode=self.mode)
+                                    det = ""
+                                self.task_active = lbl in ("Thinking", "Working", "Waiting for you")
+                                if self.task_active:
+                                    self.wake_capture(14.0)
+                                emit_ui("label", label=lbl, detail=det)
                             elif kind == "task.updated":
+                                st = str(d.get("state", ""))
+                                self.task_active = st in ("active", "running", "queued")
+                                if self.task_active:
+                                    self.wake_capture(14.0)
                                 emit_ui(
                                     "task",
                                     task_id=d.get("task_id"),
                                     title=d.get("title", ""),
-                                    state=d.get("state", ""),
+                                    state=st,
                                     notes=d.get("notes") or [],
                                     origin=d.get("origin", "user"),
                                     **({"routine": d["routine"]} if isinstance(d.get("routine"), dict) else {}),
                                 )
                             elif kind == "computer.safety.started":
+                                self.wake_capture(12.0)
                                 tgt = d.get("target")
                                 frame_now = self.ring.newest()
                                 if isinstance(tgt, dict) and "x" in tgt and "y" in tgt and frame_now is not None:
@@ -2424,7 +3573,7 @@ class SkydiveSessionBridge:
                                     emit_ui("fly", x=gx, y=gy, ripple=False, hold_s=0.45, summary="Safety check...")
                             elif kind == "computer.safety.finished":
                                 if d.get("withdrawn") is True:
-                                    cx, cy = cursor_position()
+                                    cx, cy = _safe_cursor_position() or self.last_tip
                                     emit_ui("fly", x=cx + 24.0, y=cy + 20.0, ripple=False, hold_s=0.2, summary="")
                             elif kind == "say":
                                 emit_ui("say", text=d.get("text", ""))
@@ -2436,9 +3585,12 @@ class SkydiveSessionBridge:
                                     speech_fallback=bool(d.get("speech_fallback")),
                                 )
                             elif kind == "live.state":
+                                self.live_active = bool(d.get("on"))
+                                if self.live_active:
+                                    self.wake_capture(30.0)
                                 emit_ui(
                                     "live_state",
-                                    on=bool(d.get("on")),
+                                    on=self.live_active,
                                     provider=d.get("provider"),
                                     fps=d.get("fps"),
                                     error=d.get("error", ""),
@@ -2464,12 +3616,13 @@ class SkydiveSessionBridge:
                                     params = scale_draw_args(
                                         str(d.get("shape", "rect")), params, Mapping.for_frame(frame)
                                     )
-                                emit_ui(
-                                    "draw",
-                                    verb=d.get("shape", "rect"),
-                                    args={**params, "color": d.get("color", "#7EAFFF")},
-                                    ttl_ms=d.get("ttl_ms", 1800),
-                                )
+                                if not _draw_overlaps_secure_rect(params, self.secure_rects):
+                                    emit_ui(
+                                        "draw",
+                                        verb=d.get("shape", "rect"),
+                                        args={**params, "color": d.get("color", "#7EAFFF")},
+                                        ttl_ms=d.get("ttl_ms", 1800),
+                                    )
                             elif kind == "confirm.request":
                                 emit_ui(
                                     "confirm",
@@ -2523,21 +3676,65 @@ class SkydiveSessionBridge:
                 if op == "quit":
                     self.running = False
                     break
+                elif op == "voice_partial":
+                    partial_txt = str(cmd.get("text", "")).strip()
+                    if partial_txt:
+                        asyncio.create_task(self._handle_voice_partial(partial_txt))
                 elif op == "ask":
                     text = str(cmd.get("text", "")).strip()
                     if text and self.ws is not None:
-                        cx, cy = cursor_position()
+                        self.wake_capture(14.0)
+                        is_spoken = cmd.get("spoken") is True
+                        now_m = time.monotonic()
+                        onset = self._speech_onset_pointer
+                        self._speech_onset_pointer = None
+                        if is_spoken and onset is not None and (now_m - onset[2]) <= 15.0:
+                            cx, cy = onset[0], onset[1]
+                        else:
+                            cx, cy = _safe_cursor_position() or self.last_tip
                         self.last_tip = (cx + 24.0, cy + 20.0)
                         extra_ask: dict[str, Any] = {}
                         if cmd.get("routine_only") is True:
                             extra_ask["routine_only"] = True
                         elif cmd.get("replay") is True:
                             extra_ask["replay"] = True
-                        elif cmd.get("spoken") is True:
-                            extra_ask["spoken"] = True
                         else:
-                            extra_ask["pointer"] = {"x": cx, "y": cy}
+                            if is_spoken:
+                                extra_ask["spoken"] = True
+                            extra_ask["pointer"] = {"x": round(float(cx), 1), "y": round(float(cy), 1)}
+                            if is_spoken or _DEICTIC_ASK_RE.search(text):
+                                sel_resp = await self.uia.request("selected_text", timeout=0.30, lock_timeout=0.15)
+                                if isinstance(sel_resp, dict) and sel_resp.get("ok") is True:
+                                    sel_val = str(sel_resp.get("text") or "").strip()
+                                    if sel_val:
+                                        extra_ask["selected_text"] = sel_val[:240]
                         await self.send_ws("input.text.append", text=text, **extra_ask)
+                elif op == "set_speed":
+                    raw_lvl = cmd.get("level", cmd.get("speedLevel", cmd.get("speed", 3)))
+                    try:
+                        lvl = max(1, min(5, int(raw_lvl)))
+                    except (TypeError, ValueError):
+                        lvl = 3
+                    self.speed_level = lvl
+                    self.speed_scale = SPEED_LEVEL_MULTIPLIERS.get(lvl, 1.0)
+                elif op == "set_target_app":
+                    raw_hwnd = cmd.get("hwnd")
+                    raw_name = str(cmd.get("app") or cmd.get("name") or cmd.get("text") or "").strip()
+                    if isinstance(raw_hwnd, int) and raw_hwnd > 0:
+                        u32, _ = _win32_apis()
+                        title = _hwnd_title(u32, raw_hwnd) if u32.IsWindow(raw_hwnd) else ""
+                        if title or u32.IsWindow(raw_hwnd):
+                            self.set_bg_target_hwnd(raw_hwnd, title or raw_name)
+                        else:
+                            self.clear_bg_target_hwnd()
+                    elif raw_name:
+                        found_hwnd, found_title = await self._resolve_window_for_background(raw_name)
+                        if found_hwnd > 0:
+                            self.set_bg_target_hwnd(found_hwnd, found_title or raw_name)
+                        else:
+                            self.clear_bg_target_hwnd()
+                    else:
+                        self.clear_bg_target_hwnd()
                 elif op == "routines_set":
                     routines_list = cmd.get("routines")
                     if isinstance(routines_list, list):
@@ -2547,49 +3744,69 @@ class SkydiveSessionBridge:
                 elif op == "run_routine":
                     rname = str(cmd.get("name", "")).strip()
                     if rname and self.ws is not None:
+                        self.wake_capture(12.0)
                         await self.send_ws("input.text.append", text=rname, routine_only=True)
                 elif op == "live_start":
                     if self.ws is not None:
+                        self.wake_capture(30.0)
                         prov = cmd.get("provider")
                         payload_live: dict[str, Any] = {"speak": bool(cmd.get("speak", False))}
                         if isinstance(prov, str) and prov.strip():
                             payload_live["provider"] = prov.strip()
                         await self.send_ws("live.start", **payload_live)
                 elif op == "live_stop":
+                    self.live_active = False
                     if self.ws is not None:
                         await self.send_ws("live.stop")
                 elif op == "memory_set":
+                    mem_txt = str(cmd.get("text", ""))[:2000]
+                    self.session_memory_text = mem_txt
                     if self.ws is not None:
-                        await self.send_ws("memory.set", text=str(cmd.get("text", ""))[:2000])
+                        await self.send_ws("memory.set", text=mem_txt)
                 elif op == "answer_insert":
                     ins_txt = str(cmd.get("text", "")).strip()
                     if ins_txt and self.ws is not None:
+                        self.wake_capture(10.0)
                         await self.send_ws("answer.insert", text=ins_txt[:2000])
                 elif op == "set_mode":
                     new_mode = str(cmd.get("mode", "dry-run")).strip().lower()
                     if new_mode not in VALID_MODES:
                         raise ValueError(f"Unsupported mode: {new_mode!r}")
-                    res = await control_call(self.port, "set_mode", mode=new_mode)
-                    self.mode = str((res or {}).get("mode", new_mode))
-                    emit_ui("mode", mode=self.mode)
+                    self.user_consented_drive = new_mode == "drive"
+                    if new_mode != "background":
+                        self.clear_bg_target_hwnd()
+                    # Push updated `drive_consent` first so `Session.validate_mode("drive")` sees UI consent immediately!
+                    if self.ws is not None:
+                        await self._push_client_state_now()
+                    if new_mode == self.mode:
+                        emit_ui("mode", mode=self.mode)
+                    else:
+                        res = await control_call(self.port, "set_mode", mode=new_mode)
+                        self.mode = str((res or {}).get("mode", new_mode))
+                        emit_ui("mode", mode=self.mode)
                 elif op == "stop":
-                    self.live_executor.release_all()
+                    self.task_active = False
+                    with suppress(OSError):
+                        self.live_executor.release_all()
                     await control_call(self.port, "stop")
                     emit_ui("stopped")
                 elif op == "confirm":
                     cid = str(cmd.get("confirm_id", ""))
                     approved = bool(cmd.get("approved", False))
+                    self.wake_capture(12.0)
                     await self.send_ws("confirm.reply", confirm_id=cid, approved=approved)
                 elif op == "set_takeover":
                     self.mouse_takeover_yield = bool(cmd.get("enabled", True))
                 elif op == "clear_draw":
-                    await self.send_ws("draw.event", kind="cleared", ids=[], by="user")
+                    if self.ws is not None:
+                        await self.send_ws("draw.event", kind="cleared", ids=[], by="user")
             except Exception as exc:
                 log_err(f"UI command op={op!r} failed: {exc}")
                 emit_ui("error", code="bridge", message=str(exc)[:160])
 
     async def run(self) -> int:
         loop = asyncio.get_running_loop()
+        _ensure_child_job_object()
         await self.uia.ensure_started()
         self.start_capture_and_hooks(loop)
         self.start_stdin_reader(loop)
@@ -2601,7 +3818,8 @@ class SkydiveSessionBridge:
             self.running = False
             ws_task.cancel()
             await asyncio.gather(ws_task, return_exceptions=True)
-            self.live_executor.release_all()
+            with suppress(OSError):
+                self.live_executor.release_all()
             await self.uia.close()
             if self.capturer:
                 self.capturer.stop()
@@ -2609,18 +3827,25 @@ class SkydiveSessionBridge:
                 self.monitor.stop()
             if self.brain_proc is not None:
                 try:
+                    # Closing stdin triggers `_win32_exit_with_app`'s graceful `KeyboardInterrupt`,
+                    # unwinding `_WindowsControl.__aexit__` so `control-<port>.json` unlinks cleanly!
                     if self.brain_proc.stdin:
                         self.brain_proc.stdin.close()
-                    self.brain_proc.terminate()
+                    try:
+                        self.brain_proc.wait(timeout=1.8)
+                    except subprocess.TimeoutExpired:
+                        self.brain_proc.terminate()
                 except Exception:
                     pass
+                with suppress(OSError):
+                    Path(socket_path(self.port)).unlink(missing_ok=True)
         return 0
 
 
 def parse_cli_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Freedive PRISM Windows Session Bridge")
+    parser = argparse.ArgumentParser(description="Spacedive Windows Session Bridge")
     parser.add_argument("--mode", default=None, help="Initial session mode (drive, background, guide, dry-run)")
-    parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="Freefall brain WebSocket port")
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="Spacedive brain WebSocket port")
     args, _ = parser.parse_known_args(argv)
     return args
 
@@ -2628,7 +3853,7 @@ def parse_cli_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = parse_cli_args(argv)
     initial_mode = resolve_initial_mode(args.mode)
-    bridge = SkydiveSessionBridge(port=int(args.port), mode=initial_mode)
+    bridge = SpacediveSessionBridge(port=int(args.port), mode=initial_mode)
     return asyncio.run(bridge.run())
 
 

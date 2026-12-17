@@ -11,7 +11,7 @@ using System.Threading;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
-namespace FreedivePrism
+namespace Spacedive
 {
     internal static class Win32
     {
@@ -141,7 +141,7 @@ namespace FreedivePrism
     }
 
     /// <summary>
-    /// Freedive PRISM (Desain 1 — Pelagic Manta) Bioluminescent Cyan, Deep Sapphire & Abyss Violet tokens.
+    /// Spacedive Bioluminescent Cyan, Deep Sapphire & Abyss Violet tokens.
     /// Zero legacy orange accents.
     /// </summary>
     public static class Theme
@@ -226,7 +226,7 @@ namespace FreedivePrism
             switch (s)
             {
                 case "red": return Cutaway;
-                case "orange": return BioCyan; // remap legacy orange ink requests to Freedive BioCyan
+                case "orange": return BioCyan; // remap legacy orange ink requests to Spacedive BioCyan
                 case "yellow": return Hold;
                 case "green": case "mint": return SurfacedAqua;
                 case "blue": case "sky": return Sapphire;
@@ -567,7 +567,7 @@ namespace FreedivePrism
     }
 
     /// <summary>
-    /// 60 Hz Freedive Pelagic Manta companion state machine with critically-damped translation,
+    /// 60 Hz Spacedive companion state machine with critically-damped translation,
     /// continuous shortest-arc heading steering, fluid wing load, and subtle anisotropic altitude shadow.
     /// </summary>
     public sealed class BuddyModel
@@ -1080,7 +1080,7 @@ namespace FreedivePrism
     }
 
     /// <summary>
-    /// Persistent session bridge client driving freedive_bridge.py on Freefall's bundled Python.
+    /// Persistent session bridge client driving spacedive_bridge.py on Spacedive's Python runtime.
     /// </summary>
     public sealed class BridgeClient : IDisposable
     {
@@ -1099,14 +1099,16 @@ namespace FreedivePrism
 
         public void Start()
         {
-            string pyExe = @"C:\Program Files\Freefall\brain\python\python.exe";
+            string pyExe = Environment.GetEnvironmentVariable("SPACEDIVE_PYTHON");
+            if (string.IsNullOrEmpty(pyExe) || !File.Exists(pyExe))
+                pyExe = @"C:\Program Files\Freefall\brain\python\python.exe";
             string baseDir = AppDomain.CurrentDomain.BaseDirectory;
-            string scriptPath = Path.GetFullPath(Path.Combine(baseDir, @"..\src\freedive_bridge.py"));
+            string scriptPath = Path.GetFullPath(Path.Combine(baseDir, @"..\src\spacedive_bridge.py"));
             if (!File.Exists(scriptPath))
-                scriptPath = Path.Combine(baseDir, "freedive_bridge.py");
+                scriptPath = Path.Combine(baseDir, "spacedive_bridge.py");
             if (!File.Exists(pyExe) || !File.Exists(scriptPath))
             {
-                _model.ShowError("Freedive Python bridge missing");
+                _model.ShowError("Spacedive Python bridge missing");
                 return;
             }
 
@@ -1127,7 +1129,7 @@ namespace FreedivePrism
 
             Thread readerThread = new Thread(ReadLoop);
             readerThread.IsBackground = true;
-            readerThread.Name = "FreediveBridgeReader";
+            readerThread.Name = "SpacediveBridgeReader";
             readerThread.Start();
         }
 

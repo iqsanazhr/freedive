@@ -1,11 +1,12 @@
 "use strict";
 
 /**
- * Freedive PRISM — Desain 1 Pelagic Manta 120Hz GPU Physics & SVG Engine.
+ * Spacedive — Desain 1 Pelagic Manta 120Hz GPU Physics, Zero-Filter Canvas2D & SVG Engine.
  * - Outward fluid-loaded convex wing camber (ChestOut >= 2.0, never collapses inward)
  * - 3-stage travelling wave (root -> mid -> tip -> tail) + differential turn banking
  * - Exact symmetric tail centerline & exact 2D affine local-to-world tail/nose matrix (0.00px wake alignment!)
- * - Whisper-soft anisotropic Gaussian shadow (~26% wide near -> ~9% narrow far)
+ * - Whisper-soft anisotropic shadow via one-time pre-baked offscreen sprite (0 per-frame blur shaders!)
+ * - Analytical Canvas2D Pelagic Liquid Sphere (0 per-frame SVG <clipPath> or <feGaussianBlur> Skia FBO churn!)
  * - Exact analytical dt-invariant critically-damped springs (120Hz / 60Hz VSync safe, zero overshoot)
  */
 
@@ -24,6 +25,17 @@ function wrap01(v) {
 
 function shortestAngle(fromDeg, toDeg) {
   return ((((toDeg - fromDeg) % 360) + 540) % 360) - 180;
+}
+
+function hexToRgba(hex, alpha) {
+  const clean = String(hex || "#00E5FF").replace("#", "");
+  if (clean.length === 6) {
+    const r = parseInt(clean.slice(0, 2), 16) || 0;
+    const g = parseInt(clean.slice(2, 4), 16) || 0;
+    const b = parseInt(clean.slice(4, 6), 16) || 0;
+    return `rgba(${r}, ${g}, ${b}, ${Math.max(0, Math.min(1, alpha)).toFixed(3)})`;
+  }
+  return `rgba(0, 229, 255, ${Math.max(0, Math.min(1, alpha)).toFixed(3)})`;
 }
 
 function stepCriticallyDamped(pos, vel, target, stiffness, dt) {
@@ -103,7 +115,6 @@ function computeMantaState(opts) {
   const lTrailCX = 36 - S45 * (spanFlareL * 0.30) + S45 * (aftSweep * 0.8);
   const lTrailCY = 63 + S45 * (spanFlareL * 0.55) + S45 * (aftSweep * 0.8);
 
-  // Symmetric centerline tail vertex along x=y diagonal + transverse tailWave oscillation
   const tailBase = 61.5 + S45 * (aftSweep * 0.36);
   const tailX = tailBase + tailWave * 0.65;
   const tailY = tailBase - tailWave * 0.65;
@@ -119,7 +130,6 @@ function computeMantaState(opts) {
     `C 55 34, 48 39, 44 44 C 39 48, 34 55, ${f2(lTipX + 2)} ${f2(lTipY - 4)} ` +
     `C ${f2(lLeadC2X + 4)} ${f2(lLeadC2Y - 2)}, ${f2(lLeadC1X + 3)} ${f2(lLeadC1Y + 2)}, 13.5 13.5 Z`;
 
-  // Neural spine flows dynamically along the body centerline into the moving tail
   const spineEndX = 13.5 + (tailX - 13.5) * 0.78;
   const spineEndY = 13.5 + (tailY - 13.5) * 0.78;
   const spinePath = `M 13.5 13.5 Q 37.5 37.5 ${f2(spineEndX)} ${f2(spineEndY)}`;
@@ -166,11 +176,6 @@ function computeMantaState(opts) {
   };
 }
 
-/**
- * Exact 2D affine transform mapping any local point (lx, ly) inside liftGroup
- * through liftGroup -> rotGroup(headingDeg around PIVOT) -> root(translate(x,y) scale(unitScale) translate(-PIVOT)).
- * Guarantees 0.00000px error between the SVG-rendered tail vertex and the slipstream wake origin!
- */
 function localToWorldPoint(lx, ly, liftX, liftY, x, y, unitScale, headingDeg) {
   const px = lx + liftX - PIVOT_X;
   const py = ly + liftY - PIVOT_Y;
@@ -358,7 +363,7 @@ function getMantaPalette(colorId) {
   return MANTA_PALETTES[colorId] || MANTA_PALETTES.cyan;
 }
 
-function getPelagicSvgDefsMarkup(colorId, idPrefix) {
+function getPelagicGradientDefsOnlyMarkup(colorId, idPrefix) {
   const pal = getMantaPalette(colorId);
   const p = idPrefix || "";
   return `
@@ -420,6 +425,16 @@ function getPelagicSvgDefsMarkup(colorId, idPrefix) {
       <stop offset="48%" stop-color="${pal.wake[1]}" stop-opacity="0.48"/>
       <stop offset="100%" stop-color="${pal.wake[2]}" stop-opacity="0.94"/>
     </linearGradient>
+  `;
+}
+
+function getPelagicSvgDefsMarkup(colorId, idPrefix, includeFilters = true) {
+  const p = idPrefix || "";
+  const grads = getPelagicGradientDefsOnlyMarkup(colorId, p);
+  if (!includeFilters) return grads;
+  return (
+    grads +
+    `
     <filter id="${p}softShadowNear" x="-80%" y="-80%" width="260%" height="260%">
       <feGaussianBlur stdDeviation="5.4"/>
     </filter>
@@ -433,7 +448,8 @@ function getPelagicSvgDefsMarkup(colorId, idPrefix) {
       <feGaussianBlur stdDeviation="1.6" result="b"/>
       <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
     </filter>
-  `;
+  `
+  );
 }
 
 function applyMantaPalette(scopeRoot, colorId, idPrefix) {
@@ -478,14 +494,17 @@ function applyMantaPalette(scopeRoot, colorId, idPrefix) {
   return pal;
 }
 
-function createPelagicMantaRig(parentSvgGroup, showFloorShadow, colorId, idPrefix) {
+function createPelagicMantaRig(parentSvgGroup, showFloorShadow, colorId, idPrefix, useFilters) {
   const pal = getMantaPalette(colorId);
   const p = idPrefix || "";
+  const allowFilters = useFilters !== undefined ? Boolean(useFilters) : showFloorShadow !== false;
   const NS = "http://www.w3.org/2000/svg";
   const el = (tag, attrs) => {
     const node = document.createElementNS(NS, tag);
     if (attrs) {
-      for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+      for (const [k, v] of Object.entries(attrs)) {
+        if (v !== null && v !== undefined) node.setAttribute(k, v);
+      }
     }
     return node;
   };
@@ -500,11 +519,11 @@ function createPelagicMantaRig(parentSvgGroup, showFloorShadow, colorId, idPrefi
   let shadowCausticPath = null;
 
   if (showFloorShadow !== false) {
-    shadowUmbraG = el("g", { filter: `url(#${p}softShadowNear)` });
+    shadowUmbraG = el("g", allowFilters ? { filter: `url(#${p}softShadowNear)` } : {});
     shadowUmbraPath = el("path", { fill: "#00030A" });
     shadowUmbraG.appendChild(shadowUmbraPath);
 
-    shadowCausticG = el("g", { filter: `url(#${p}softShadowMid)`, style: "mix-blend-mode:screen;" });
+    shadowCausticG = el("g", allowFilters ? { filter: `url(#${p}softShadowMid)`, style: "mix-blend-mode:screen;" } : {});
     shadowCausticPath = el("path", {
       d: "M 16 16 L 52 52",
       fill: "none",
@@ -545,6 +564,7 @@ function createPelagicMantaRig(parentSvgGroup, showFloorShadow, colorId, idPrefi
     "stroke-width": "1.65",
     "stroke-linejoin": "round",
   });
+  const spineGlowAttr = allowFilters ? `url(#${p}spineGlow)` : null;
   const spineEl = el("path", {
     d: "M 13.5 13.5 L 50 50",
     fill: "none",
@@ -552,10 +572,10 @@ function createPelagicMantaRig(parentSvgGroup, showFloorShadow, colorId, idPrefi
     "stroke-width": "2.0",
     "stroke-linecap": "round",
     "stroke-opacity": "0.90",
-    filter: `url(#${p}spineGlow)`,
+    filter: spineGlowAttr,
     "data-manta-role": `${p}spine`,
   });
-  const pulseEl = el("circle", { r: "2.5", fill: "#FFFFFF", filter: `url(#${p}spineGlow)` });
+  const pulseEl = el("circle", { r: "2.5", fill: "#FFFFFF", filter: spineGlowAttr });
 
   const gillR1 = el("path", { fill: "none", stroke: "#FFFFFF", "stroke-width": "1.45", "stroke-linecap": "round" });
   const gillR2 = el("path", { fill: "none", stroke: pal.gill2, "stroke-width": "1.15", "stroke-linecap": "round", "data-manta-role": `${p}gill2` });
@@ -578,13 +598,13 @@ function createPelagicMantaRig(parentSvgGroup, showFloorShadow, colorId, idPrefi
 
   const sonarOverG = el("g", { style: "display:none;" });
   const sonarArcs = [
-    el("path", { fill: "none", stroke: pal.sonarArcs[0], "stroke-linecap": "round", filter: `url(#${p}spineGlow)`, "data-manta-role": `${p}sonar-arc-0` }),
-    el("path", { fill: "none", stroke: pal.sonarArcs[1], "stroke-linecap": "round", filter: `url(#${p}spineGlow)`, "data-manta-role": `${p}sonar-arc-1` }),
-    el("path", { fill: "none", stroke: pal.sonarArcs[2], "stroke-linecap": "round", filter: `url(#${p}spineGlow)`, "data-manta-role": `${p}sonar-arc-2` }),
+    el("path", { fill: "none", stroke: pal.sonarArcs[0], "stroke-linecap": "round", filter: spineGlowAttr, "data-manta-role": `${p}sonar-arc-0` }),
+    el("path", { fill: "none", stroke: pal.sonarArcs[1], "stroke-linecap": "round", filter: spineGlowAttr, "data-manta-role": `${p}sonar-arc-1` }),
+    el("path", { fill: "none", stroke: pal.sonarArcs[2], "stroke-linecap": "round", filter: spineGlowAttr, "data-manta-role": `${p}sonar-arc-2` }),
   ];
   sonarArcs.forEach((arc) => sonarOverG.appendChild(arc));
-  sonarOverG.appendChild(el("circle", { cx: "17.5", cy: "11.5", r: "1.7", fill: pal.sonarDot, filter: `url(#${p}spineGlow)`, "data-manta-role": `${p}sonar-dot` }));
-  sonarOverG.appendChild(el("circle", { cx: "11.5", cy: "17.5", r: "1.7", fill: pal.sonarDot, filter: `url(#${p}spineGlow)`, "data-manta-role": `${p}sonar-dot` }));
+  sonarOverG.appendChild(el("circle", { cx: "17.5", cy: "11.5", r: "1.7", fill: pal.sonarDot, filter: spineGlowAttr, "data-manta-role": `${p}sonar-dot` }));
+  sonarOverG.appendChild(el("circle", { cx: "11.5", cy: "17.5", r: "1.7", fill: pal.sonarDot, filter: spineGlowAttr, "data-manta-role": `${p}sonar-dot` }));
 
   const surfacedOverG = el("g", { style: "display:none;" });
   const pearlSpecs = [
@@ -601,7 +621,7 @@ function createPelagicMantaRig(parentSvgGroup, showFloorShadow, colorId, idPrefi
   });
 
   const centerBubbleG = el("g");
-  centerBubbleG.appendChild(el("circle", { cx: "1.5", cy: "2.8", r: "13.8", fill: "#010514", "fill-opacity": "0.45", filter: `url(#${p}softShadowNear)` }));
+  centerBubbleG.appendChild(el("circle", { cx: "1.5", cy: "2.8", r: "13.8", fill: "#010514", "fill-opacity": "0.45", filter: allowFilters ? `url(#${p}softShadowNear)` : null }));
   centerBubbleG.appendChild(el("circle", { cx: "0", cy: "0", r: "13.0", fill: `url(#${p}prismSealFill)`, stroke: `url(#${p}prismSealRim)`, "stroke-width": "1.4" }));
   centerBubbleG.appendChild(el("circle", { cx: "0", cy: "0", r: "10.4", fill: "none", stroke: pal.sealInner, "stroke-opacity": "0.36", "stroke-width": "0.85", "data-manta-role": `${p}seal-inner` }));
   centerBubbleG.appendChild(el("ellipse", { cx: "-4.2", cy: "-5.2", rx: "5.5", ry: "2.4", transform: "rotate(-36 -4.2 -5.2)", fill: "#FFFFFF", "fill-opacity": "0.74" }));
@@ -612,7 +632,7 @@ function createPelagicMantaRig(parentSvgGroup, showFloorShadow, colorId, idPrefi
     "stroke-width": "2.4",
     "stroke-linecap": "round",
     "stroke-linejoin": "round",
-    filter: `url(#${p}spineGlow)`,
+    filter: spineGlowAttr,
   }));
   surfacedOverG.appendChild(centerBubbleG);
 
@@ -623,6 +643,7 @@ function createPelagicMantaRig(parentSvgGroup, showFloorShadow, colorId, idPrefi
 
   return {
     idPrefix: p,
+    allowFilters,
     root,
     rotGroup,
     shadowUmbraG,
@@ -659,8 +680,6 @@ function updatePelagicMantaRig(rig, opts) {
   const headingDeg = opts.headingDeg ?? 0;
   const mode = opts.mode || "idle";
 
-  // Pivot cleanly around body center-of-mass (PIVOT_X=28, PIVOT_Y=28) so turning is fluid & natural,
-  // and return exact forward-transformed worldPose (nose, tail, center) with 0.00px error!
   rig.root.setAttribute("transform", `translate(${f2(x)}, ${f2(y)}) scale(${f2(unitScale)}) translate(${-PIVOT_X}, ${-PIVOT_Y})`);
   rig.rotGroup.setAttribute("transform", `rotate(${f2(headingDeg)} ${PIVOT_X} ${PIVOT_Y})`);
 
@@ -669,8 +688,10 @@ function updatePelagicMantaRig(rig, opts) {
     const umbraXf = `translate(${f2(34 + st.shDx)}, ${f2(34 + st.shDy)}) rotate(45) scale(${f2(st.lenScale)}, ${f2(st.widthScale)}) rotate(-45) translate(-34, -34)`;
     rig.shadowUmbraG.setAttribute("transform", umbraXf);
     rig.shadowUmbraG.setAttribute("opacity", f2(st.umbraOp));
-    const shFilterName = st.tFar < 0.36 ? "softShadowNear" : (st.tFar < 0.72 ? "softShadowMid" : "softShadowFar");
-    rig.shadowUmbraG.setAttribute("filter", `url(#${p}${shFilterName})`);
+    if (rig.allowFilters) {
+      const shFilterName = st.tFar < 0.36 ? "softShadowNear" : (st.tFar < 0.72 ? "softShadowMid" : "softShadowFar");
+      rig.shadowUmbraG.setAttribute("filter", `url(#${p}${shFilterName})`);
+    }
     rig.shadowUmbraPath.setAttribute("d", st.mantaPath);
 
     rig.shadowCausticG.setAttribute("transform", umbraXf);
@@ -692,7 +713,6 @@ function updatePelagicMantaRig(rig, opts) {
   }
 
   const pulsePos = (st.phase * 1.45) % 1.0;
-  // Evaluate quadratic Bezier along spinePath so the glowing neural pulse tracks the curved spine into the tail
   const tB = pulsePos;
   const omB = 1 - tB;
   const spineEndX = 13.5 + (st.tailX - 13.5) * 0.78;
@@ -966,6 +986,611 @@ function updatePelagicLiquidSphereRig(rig, opts) {
   rig.outerTintRimEl.setAttribute("d", outerD);
 }
 
+/* ============================================================================
+ * ZERO-FILTER 120Hz CANVAS 2D RENDERERS (Eliminates 685 MB Skia SVG Filter FBOs)
+ * ============================================================================ */
+
+const _blobBufX = new Float64Array(96);
+const _blobBufY = new Float64Array(96);
+
+function traceLiquidBlobOnCanvas(ctx, cx, cy, baseR, h0, h1, h2, steps) {
+  const N = Math.min(96, steps || 64);
+  for (let i = 0; i < N; i++) {
+    const th = (i / N) * TAU;
+    let r = baseR;
+    if (h0) r += h0.amp * Math.sin(h0.freq * th + h0.phase);
+    if (h1) r += h1.amp * Math.sin(h1.freq * th + h1.phase);
+    if (h2) r += h2.amp * Math.sin(h2.freq * th + h2.phase);
+    _blobBufX[i] = cx + r * Math.cos(th);
+    _blobBufY[i] = cy + r * Math.sin(th);
+  }
+  ctx.beginPath();
+  ctx.moveTo(_blobBufX[0], _blobBufY[0]);
+  for (let i = 0; i < N; i++) {
+    const i0 = (i - 1 + N) % N;
+    const i1 = i;
+    const i2 = (i + 1) % N;
+    const i3 = (i + 2) % N;
+    const c1x = _blobBufX[i1] + (_blobBufX[i2] - _blobBufX[i0]) / 6;
+    const c1y = _blobBufY[i1] + (_blobBufY[i2] - _blobBufY[i0]) / 6;
+    const c2x = _blobBufX[i2] - (_blobBufX[i3] - _blobBufX[i1]) / 6;
+    const c2y = _blobBufY[i2] - (_blobBufY[i3] - _blobBufY[i1]) / 6;
+    ctx.bezierCurveTo(c1x, c1y, c2x, c2y, _blobBufX[i2], _blobBufY[i2]);
+  }
+  ctx.closePath();
+}
+
+function drawPelagicLiquidSphereCanvas(ctx, widthDip, heightDip, dpr, opts, colorId) {
+  if (!ctx) return;
+  const pal = getMantaPalette(colorId);
+  const cx = opts.cx ?? 122;
+  const cy = opts.cy ?? 54;
+  const baseR = opts.baseR ?? 29;
+  const energy = Math.max(0.05, Math.min(1.15, opts.energy ?? 0.28));
+  const bLow = opts.bandLow ?? energy;
+  const bMid = opts.bandMid ?? energy;
+  const bHigh = opts.bandHigh ?? energy * 0.7;
+  const t = opts.time ?? 0;
+
+  ctx.save();
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, widthDip, heightDip);
+
+  // 1. Analytical soft caustic floor glow (replaces #lqBlurSoft without Skia FBO blur)
+  ctx.save();
+  ctx.translate(cx, cy + baseR * 0.90);
+  ctx.scale(baseR * (1.25 + 0.20 * energy), baseR * 0.54);
+  const causticGrad = ctx.createRadialGradient(0, 0, 0, 0, 0, 1);
+  causticGrad.addColorStop(0, hexToRgba(pal.caustic, 0.20 + 0.22 * energy));
+  causticGrad.addColorStop(0.55, hexToRgba(pal.caustic, 0.08 + 0.08 * energy));
+  causticGrad.addColorStop(1, hexToRgba(pal.caustic, 0));
+  ctx.fillStyle = causticGrad;
+  ctx.beginPath();
+  ctx.arc(0, 0, 1, 0, TAU);
+  ctx.fill();
+  ctx.restore();
+
+  // 2. Analytical soft drop shadow (replaces #lqDropShadow)
+  ctx.save();
+  ctx.translate(cx, cy + 6);
+  ctx.scale(baseR * 1.24, baseR * 1.20);
+  const dropGrad = ctx.createRadialGradient(0, 0, 0.42, 0, 0, 1);
+  dropGrad.addColorStop(0, "rgba(15, 23, 42, 0.15)");
+  dropGrad.addColorStop(0.55, "rgba(15, 23, 42, 0.06)");
+  dropGrad.addColorStop(1, "rgba(15, 23, 42, 0)");
+  ctx.fillStyle = dropGrad;
+  ctx.beginPath();
+  ctx.arc(0, 0, 1, 0, TAU);
+  ctx.fill();
+  ctx.restore();
+
+  // 3. Outer liquid shell + native Canvas2D clip (replaces <clipPath id="lqClipPath"> DOM churn!)
+  const hOut0 = { freq: 3, amp: (1.2 + bLow * 2.3) * energy, phase: 0.45 + t * 4.1 };
+  const hOut1 = { freq: 4, amp: (0.8 + bMid * 1.4) * energy, phase: 1.85 - t * 3.2 };
+  const hOut2 = { freq: 5, amp: (0.4 + bHigh * 0.9) * energy, phase: 0.90 + t * 5.5 };
+  traceLiquidBlobOnCanvas(ctx, cx, cy, baseR, hOut0, hOut1, hOut2, 64);
+
+  const shellGrad = ctx.createRadialGradient(
+    cx - baseR * 0.32,
+    cy - baseR * 0.44,
+    baseR * 0.05,
+    cx,
+    cy,
+    baseR * 1.38
+  );
+  shellGrad.addColorStop(0, "rgba(255, 255, 255, 0.97)");
+  shellGrad.addColorStop(0.44, hexToRgba(pal.core[0], 0.78));
+  shellGrad.addColorStop(0.82, hexToRgba(pal.core[1], 0.48));
+  shellGrad.addColorStop(1, hexToRgba(pal.core[2], 0.74));
+  ctx.fillStyle = shellGrad;
+  ctx.fill();
+
+  ctx.save();
+  ctx.clip();
+
+  // Lobe B (feathered radial stops replicate soft stdDeviation=3.2 lobe diffusion)
+  const l2x = cx + Math.sin(t * 3.0) * 4.6 * energy;
+  const l2y = cy - Math.cos(t * 2.5) * 3.3 * energy;
+  const l2r = baseR * 0.76;
+  traceLiquidBlobOnCanvas(
+    ctx,
+    l2x,
+    l2y,
+    l2r,
+    { freq: 3, amp: (2.0 + bMid * 2.6) * energy, phase: 3.5 + t * 4.8 },
+    { freq: 5, amp: (1.1 + bHigh * 1.6) * energy, phase: 1.1 - t * 3.5 },
+    null,
+    48
+  );
+  const lobeBGrad = ctx.createRadialGradient(l2x + l2r * 0.18, l2y + l2r * 0.1, l2r * 0.05, l2x, l2y, l2r * 1.24);
+  lobeBGrad.addColorStop(0, hexToRgba(pal.rim[2], 0.82));
+  lobeBGrad.addColorStop(0.72, hexToRgba(pal.ventral[1], 0.22));
+  lobeBGrad.addColorStop(1, hexToRgba(pal.ventral[1], 0.02));
+  ctx.fillStyle = lobeBGrad;
+  ctx.fill();
+
+  // Lobe A
+  const l1x = cx - Math.cos(t * 2.7) * 4.2 * energy;
+  const l1y = cy + Math.sin(t * 2.3) * 3.2 * energy;
+  const l1r = baseR * 0.84;
+  traceLiquidBlobOnCanvas(
+    ctx,
+    l1x,
+    l1y,
+    l1r,
+    { freq: 2, amp: (2.2 + bLow * 3.2) * energy, phase: 0.8 + t * 3.7 },
+    { freq: 3, amp: (1.6 + bMid * 2.2) * energy, phase: 2.2 - t * 4.4 },
+    null,
+    48
+  );
+  const lobeAGrad = ctx.createRadialGradient(l1x - l1r * 0.2, l1y - l1r * 0.2, l1r * 0.05, l1x, l1y, l1r * 1.24);
+  lobeAGrad.addColorStop(0, hexToRgba(pal.core[1], 0.92));
+  lobeAGrad.addColorStop(0.75, hexToRgba(pal.core[2], 0.24));
+  lobeAGrad.addColorStop(1, hexToRgba(pal.core[2], 0.04));
+  ctx.fillStyle = lobeAGrad;
+  ctx.fill();
+
+  // Feathered Specular Orb Highlight
+  const spX = cx - baseR * 0.28;
+  const spY = cy - baseR * 0.30;
+  const spR = baseR * 0.52;
+  const specGrad = ctx.createRadialGradient(spX, spY, 0, spX, spY, spR);
+  specGrad.addColorStop(0, "rgba(255, 255, 255, 0.84)");
+  specGrad.addColorStop(0.55, "rgba(255, 255, 255, 0.36)");
+  specGrad.addColorStop(1, "rgba(255, 255, 255, 0)");
+  ctx.fillStyle = specGrad;
+  ctx.beginPath();
+  ctx.arc(spX, spY, spR, 0, TAU);
+  ctx.fill();
+
+  ctx.restore();
+
+  // 4. Inner Meniscus & Outer Specular / Tinted Rims
+  traceLiquidBlobOnCanvas(
+    ctx,
+    cx,
+    cy,
+    baseR * 0.88,
+    { freq: 3, amp: (0.9 + bLow * 1.6) * energy, phase: 0.45 + t * 4.1 },
+    { freq: 4, amp: (0.5 + bMid * 1.0) * energy, phase: 1.85 - t * 3.2 },
+    null,
+    48
+  );
+  ctx.strokeStyle = "rgba(255, 255, 255, 0.52)";
+  ctx.lineWidth = 0.8;
+  ctx.stroke();
+
+  traceLiquidBlobOnCanvas(ctx, cx, cy, baseR, hOut0, hOut1, hOut2, 64);
+  ctx.strokeStyle = "rgba(255, 255, 255, 0.96)";
+  ctx.lineWidth = 1.35;
+  ctx.stroke();
+  ctx.strokeStyle = hexToRgba(pal.rim[1], 0.62);
+  ctx.lineWidth = 0.7;
+  ctx.stroke();
+
+  ctx.restore();
+}
+
+let _cachedShadowSprite = null;
+let _sonarConePath2D = null;
+
+function ensureShadowSprite() {
+  if (_cachedShadowSprite || typeof document === "undefined") return _cachedShadowSprite;
+  try {
+    const cv = document.createElement("canvas");
+    cv.width = 160;
+    cv.height = 160;
+    const c = cv.getContext("2d");
+    const st = computeMantaState({ phase: 0.2, flapAmp: 0.9, fluidLoad: 0.15, turnBias: 0 });
+    c.save();
+    c.translate(42, 42);
+    // One-time startup bake of soft Gaussian umbra silhouette (never executed per frame!)
+    c.filter = "blur(7.5px)";
+    c.fillStyle = "#00030A";
+    c.fill(new Path2D(st.mantaPath));
+    c.restore();
+    _cachedShadowSprite = cv;
+  } catch {}
+  return _cachedShadowSprite;
+}
+
+function drawWakeAndRipplesCanvas(ctx, livePts, ripple, now, colorId) {
+  if (!ctx) return;
+  const pal = getMantaPalette(colorId);
+
+  if (Array.isArray(livePts) && livePts.length >= 2) {
+    const oldest = livePts[0];
+    const newest = livePts[livePts.length - 1];
+    if (Math.hypot(newest.x - oldest.x, newest.y - oldest.y) > 0.5) {
+      ctx.save();
+      const wg = ctx.createLinearGradient(oldest.x, oldest.y, newest.x, newest.y);
+      wg.addColorStop(0, hexToRgba(pal.wake[0], 0));
+      wg.addColorStop(0.48, hexToRgba(pal.wake[1], 0.48));
+      wg.addColorStop(1, hexToRgba(pal.wake[2], 0.94));
+
+      ctx.beginPath();
+      ctx.moveTo(livePts[0].x, livePts[0].y);
+      if (livePts.length === 2) {
+        ctx.lineTo(livePts[1].x, livePts[1].y);
+      } else {
+        for (let i = 1; i < livePts.length - 1; i++) {
+          const mx = (livePts[i].x + livePts[i + 1].x) * 0.5;
+          const my = (livePts[i].y + livePts[i + 1].y) * 0.5;
+          ctx.quadraticCurveTo(livePts[i].x, livePts[i].y, mx, my);
+        }
+        ctx.lineTo(newest.x, newest.y);
+      }
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      ctx.strokeStyle = wg;
+
+      // Multi-pass analytical bioluminescent wake glow (replaces #wakeGlow SVG blur filter)
+      ctx.globalAlpha = 0.16;
+      ctx.lineWidth = 8.4;
+      ctx.stroke();
+
+      ctx.globalAlpha = 0.30;
+      ctx.lineWidth = 5.2;
+      ctx.stroke();
+
+      ctx.globalAlpha = 0.96;
+      ctx.lineWidth = 2.7;
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  if (ripple) {
+    const k = (now - ripple.start) / 0.56;
+    if (k >= 0 && k < 1) {
+      const rad = 8 + k * 28;
+      const op = (1 - k) * 0.86;
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(ripple.x, ripple.y, rad, 0, TAU);
+      ctx.strokeStyle = hexToRgba(pal.ripple[0], op);
+      ctx.lineWidth = Math.max(0.5, 2.2 - k * 1.4);
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(ripple.x, ripple.y, rad * 0.66, 0, TAU);
+      ctx.strokeStyle = hexToRgba(pal.ripple[1], op * 0.7);
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+}
+
+const PEARL_SPECS = [
+  { bx: 53, by: 20, br: 3.0, off: 0.0 },
+  { bx: 18, by: 52, br: 2.6, off: 0.33 },
+  { bx: 52, by: 49, br: 2.2, off: 0.66 },
+];
+
+function drawPelagicMantaCanvas(ctx, opts, colorId) {
+  const st = computeMantaState(opts);
+  const x = opts.x ?? 0;
+  const y = opts.y ?? 0;
+  const unitScale = opts.unitScale ?? 0.60;
+  const headingDeg = opts.headingDeg ?? 0;
+  const mode = opts.mode || "idle";
+  const pose = computeWorldPose(st, x, y, unitScale, headingDeg);
+  if (!ctx || typeof Path2D === "undefined") {
+    return { state: st, pose };
+  }
+
+  const pal = getMantaPalette(colorId);
+  const shadowSprite = opts.showFloorShadow === false ? null : ensureShadowSprite();
+  if (!_sonarConePath2D) {
+    _sonarConePath2D = new Path2D("M 10 10 L -26 -2 C -14 -20, -2 -25, 16 -22 Z");
+  }
+
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(unitScale, unitScale);
+  ctx.translate(-PIVOT_X, -PIVOT_Y);
+
+  // Rotate group around PIVOT (28, 28)
+  ctx.translate(PIVOT_X, PIVOT_Y);
+  ctx.rotate((headingDeg * Math.PI) / 180);
+  ctx.translate(-PIVOT_X, -PIVOT_Y);
+
+  // 1. Whisper-soft anisotropic floor shadow + caustic glow (0 per-frame blur filters!)
+  if (shadowSprite && st.umbraOp > 0.004) {
+    ctx.save();
+    ctx.translate(34 + st.shDx, 34 + st.shDy);
+    ctx.rotate(Math.PI * 0.25);
+    ctx.scale(st.lenScale, st.widthScale);
+    ctx.rotate(-Math.PI * 0.25);
+    ctx.translate(-34, -34);
+
+    ctx.globalAlpha = st.umbraOp;
+    ctx.drawImage(shadowSprite, -42, -42, 160, 160);
+
+    if (st.causticOp > 0.004) {
+      ctx.globalAlpha = 1;
+      const cg = ctx.createRadialGradient(32, 32, 2, 32, 32, 26);
+      cg.addColorStop(0, hexToRgba(pal.caustic, Math.min(0.45, st.causticOp * 1.3)));
+      cg.addColorStop(0.55, hexToRgba(pal.caustic, st.causticOp * 0.45));
+      cg.addColorStop(1, hexToRgba(pal.caustic, 0));
+      ctx.fillStyle = cg;
+      ctx.beginPath();
+      ctx.arc(32, 32, 26, 0, TAU);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  // 2. Lift Group
+  ctx.translate(st.liftX, st.liftY);
+
+  const isSonar = mode === "sonar";
+  const isDone = mode === "done";
+
+  if (isSonar) {
+    ctx.save();
+    ctx.translate(10, 10);
+    ctx.rotate((Math.sin(st.a) * 16 * Math.PI) / 180);
+    ctx.translate(-10, -10);
+    const sbg = ctx.createRadialGradient(10, 10, 1, -4, -10, 36);
+    sbg.addColorStop(0, hexToRgba(pal.sonarBeam[0], 0.38));
+    sbg.addColorStop(0.55, hexToRgba(pal.sonarBeam[1], 0.13));
+    sbg.addColorStop(1, hexToRgba(pal.sonarBeam[2], 0));
+    ctx.fillStyle = sbg;
+    ctx.fill(_sonarConePath2D);
+    ctx.restore();
+  } else if (isDone) {
+    const r1 = 21 + ((st.phase * 25) % 25);
+    const r1Op = (1 - ((st.phase * 25) % 25) / 25) * 0.86;
+    const r2 = 21 + (((st.phase + 0.5) * 25) % 25);
+    const r2Op = (1 - (((st.phase + 0.5) * 25) % 25) / 25) * 0.86;
+    ctx.save();
+    ctx.translate(32, 32);
+    ctx.rotate((-42 * Math.PI) / 180);
+    const mg = ctx.createLinearGradient(-32, -20, 32, 20);
+    mg.addColorStop(0, hexToRgba(pal.meniscus[0], 0.92));
+    mg.addColorStop(0.5, hexToRgba(pal.meniscus[1], 0.68));
+    mg.addColorStop(1, hexToRgba(pal.meniscus[2], 0.38));
+    ctx.strokeStyle = mg;
+
+    ctx.globalAlpha = r1Op;
+    ctx.lineWidth = 1.7;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, r1 * 1.18, r1 * 0.65, 0, 0, TAU);
+    ctx.stroke();
+
+    ctx.globalAlpha = r2Op;
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, r2 * 1.18, r2 * 0.65, 0, 0, TAU);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Ventral wing
+  const ventralPath2D = new Path2D(st.ventralPath);
+  ctx.save();
+  ctx.translate(1.6, 2.8);
+  const vg = ctx.createLinearGradient(13, 13, 62, 62);
+  vg.addColorStop(0, hexToRgba(pal.ventral[0], 0.58));
+  vg.addColorStop(0.55, hexToRgba(pal.ventral[1], 0.46));
+  vg.addColorStop(1, hexToRgba(pal.ventral[2], 0.60));
+  ctx.fillStyle = vg;
+  ctx.fill(ventralPath2D);
+  ctx.restore();
+
+  // Dorsal wing + rim
+  const dorsalPath2D = new Path2D(st.mantaPath);
+  const dg = ctx.createRadialGradient(29, 30, 2, 34, 34, 44);
+  if (mode === "hold") {
+    dg.addColorStop(0, "rgba(255, 251, 235, 0.98)");
+    dg.addColorStop(0.30, "rgba(253, 230, 138, 0.92)");
+    dg.addColorStop(0.70, "rgba(217, 119, 6, 0.88)");
+    dg.addColorStop(1, "rgba(39, 19, 5, 0.95)");
+  } else if (mode === "error") {
+    dg.addColorStop(0, "rgba(255, 241, 242, 0.98)");
+    dg.addColorStop(0.30, "rgba(251, 113, 133, 0.92)");
+    dg.addColorStop(0.70, "rgba(190, 18, 60, 0.88)");
+    dg.addColorStop(1, "rgba(42, 6, 18, 0.95)");
+  } else {
+    dg.addColorStop(0, hexToRgba(pal.core[0], 0.98));
+    dg.addColorStop(0.28, hexToRgba(pal.core[1], 0.92));
+    dg.addColorStop(0.68, hexToRgba(pal.core[2], 0.88));
+    dg.addColorStop(1, hexToRgba(pal.core[3], 0.95));
+  }
+  const rg = ctx.createLinearGradient(10, 10, 68, 68);
+  rg.addColorStop(0, hexToRgba(pal.rim[0], 0.98));
+  rg.addColorStop(0.45, hexToRgba(pal.rim[1], 0.78));
+  rg.addColorStop(1, hexToRgba(pal.rim[2], 0.92));
+
+  ctx.fillStyle = dg;
+  ctx.fill(dorsalPath2D);
+  ctx.strokeStyle = rg;
+  ctx.lineWidth = 1.65;
+  ctx.lineJoin = "round";
+  ctx.stroke(dorsalPath2D);
+
+  // Neural spine + glowing pulse
+  const spinePath2D = new Path2D(st.spinePath);
+  ctx.lineCap = "round";
+  ctx.strokeStyle = hexToRgba(pal.spine, 0.28);
+  ctx.lineWidth = 4.6;
+  ctx.stroke(spinePath2D);
+  ctx.strokeStyle = hexToRgba(pal.spine, 0.90);
+  ctx.lineWidth = 2.0;
+  ctx.stroke(spinePath2D);
+
+  const pulsePos = (st.phase * 1.45) % 1.0;
+  const omB = 1 - pulsePos;
+  const spineEndX = 13.5 + (st.tailX - 13.5) * 0.78;
+  const spineEndY = 13.5 + (st.tailY - 13.5) * 0.78;
+  const px = omB * omB * 13.5 + 2 * omB * pulsePos * 37.5 + pulsePos * pulsePos * spineEndX;
+  const py = omB * omB * 13.5 + 2 * omB * pulsePos * 37.5 + pulsePos * pulsePos * spineEndY;
+  const pAlpha = 1 - pulsePos * 0.52;
+
+  const pg = ctx.createRadialGradient(px, py, 0.4, px, py, 5.4);
+  pg.addColorStop(0, `rgba(255, 255, 255, ${pAlpha.toFixed(3)})`);
+  pg.addColorStop(0.45, hexToRgba(pal.spine, pAlpha * 0.45));
+  pg.addColorStop(1, hexToRgba(pal.spine, 0));
+  ctx.fillStyle = pg;
+  ctx.beginPath();
+  ctx.arc(px, py, 5.4, 0, TAU);
+  ctx.fill();
+
+  // Gills
+  const gillOp1 = Math.min(0.92, 0.48 + 0.40 * st.thrustRoot);
+  const gillOp2 = Math.min(0.88, 0.38 + 0.40 * st.thrustMid);
+  ctx.strokeStyle = `rgba(255, 255, 255, ${gillOp1.toFixed(3)})`;
+  ctx.lineWidth = 1.45;
+  ctx.beginPath();
+  ctx.moveTo(24, 18);
+  ctx.bezierCurveTo(35, 17.5 - st.thrustRoot * 2.2, 46, 21 - st.thrustMid * 2.4, 55 + st.thrustTip * 2.5, 28 + st.thrustTip * 1.5);
+  ctx.moveTo(18, 24);
+  ctx.bezierCurveTo(17.5 - st.thrustRoot * 2.2, 35, 21 - st.thrustMid * 2.4, 46, 28 + st.thrustTip * 1.5, 55 + st.thrustTip * 2.5);
+  ctx.stroke();
+
+  ctx.strokeStyle = hexToRgba(pal.gill2, gillOp2);
+  ctx.lineWidth = 1.15;
+  ctx.beginPath();
+  ctx.moveTo(29, 24);
+  ctx.bezierCurveTo(38, 23.5 - st.thrustRoot * 1.6, 46, 26.5 - st.thrustMid * 1.8, 52 + st.thrustTip * 2.0, 33 + st.thrustTip * 1.2);
+  ctx.moveTo(24, 29);
+  ctx.bezierCurveTo(23.5 - st.thrustRoot * 1.6, 38, 26.5 - st.thrustMid * 1.8, 46, 33 + st.thrustTip * 1.2, 52 + st.thrustTip * 2.0);
+  ctx.stroke();
+
+  // Dorsal specular sheen & rostral nose jewel
+  const sx = 28.5 + st.thrustRoot * 1.4;
+  const sy = 24.0 - st.thrustRoot * 1.0;
+  ctx.save();
+  ctx.translate(sx, sy);
+  ctx.rotate((-42 * Math.PI) / 180);
+  ctx.fillStyle = "rgba(255, 255, 255, 0.56)";
+  ctx.beginPath();
+  ctx.ellipse(0, 0, 9.5 + st.thrustRoot * 0.8, 4.1, 0, 0, TAU);
+  ctx.fill();
+  ctx.restore();
+
+  ctx.fillStyle = "#FFFFFF";
+  ctx.beginPath();
+  ctx.arc(10.6, 10.6, 1.7, 0, TAU);
+  ctx.fill();
+
+  // Sonar over-arcs or Surfaced prism seal
+  if (isSonar) {
+    for (let k = 0; k < 3; k++) {
+      const sp = (st.phase + k / 3) % 1.0;
+      const dist = 5 + sp * 26;
+      const cxA = 10 - dist * 0.60;
+      const cyA = 10 - dist * 0.60;
+      const span = 11 + sp * 24;
+      const fade = Math.sin(sp * Math.PI) * (1 - sp * 0.25);
+      ctx.beginPath();
+      ctx.moveTo(cxA + span * 0.80, cyA - span * 0.44);
+      ctx.quadraticCurveTo(cxA - dist * 0.38, cyA - dist * 0.38, cxA - span * 0.44, cyA + span * 0.80);
+      ctx.strokeStyle = hexToRgba(pal.sonarArcs[k], fade * 0.32);
+      ctx.lineWidth = (2.2 - sp * 1.0) + 2.4;
+      ctx.stroke();
+      ctx.strokeStyle = hexToRgba(pal.sonarArcs[k], fade * 0.94);
+      ctx.lineWidth = Math.max(0.8, 2.2 - sp * 1.0);
+      ctx.stroke();
+    }
+    ctx.fillStyle = pal.sonarDot;
+    ctx.beginPath();
+    ctx.arc(17.5, 11.5, 1.7, 0, TAU);
+    ctx.arc(11.5, 17.5, 1.7, 0, TAU);
+    ctx.fill();
+  } else if (isDone) {
+    for (let i = 0; i < PEARL_SPECS.length; i++) {
+      const sp = PEARL_SPECS[i];
+      const bp = (st.phase + sp.off) % 1.0;
+      const pxb = sp.bx + Math.sin((bp + sp.off) * TAU) * 2.0;
+      const pyb = sp.by - bp * 14.0;
+      const pop = Math.sin(bp * Math.PI) * 0.92;
+      if (pop > 0.02) {
+        ctx.save();
+        ctx.translate(pxb, pyb);
+        ctx.globalAlpha = pop;
+        const pbg = ctx.createRadialGradient(-sp.br * 0.3, -sp.br * 0.3, 0.2, 0, 0, sp.br);
+        pbg.addColorStop(0, hexToRgba(pal.pearl[0], 0.92));
+        pbg.addColorStop(0.45, hexToRgba(pal.pearl[1], 0.56));
+        pbg.addColorStop(1, hexToRgba(pal.pearl[2], 0.35));
+        ctx.fillStyle = pbg;
+        ctx.strokeStyle = pal.pearlStroke;
+        ctx.lineWidth = 0.7;
+        ctx.beginPath();
+        ctx.arc(0, 0, sp.br, 0, TAU);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = "#FFFFFF";
+        ctx.beginPath();
+        ctx.arc(-sp.br * 0.34, -sp.br * 0.34, sp.br * 0.34, 0, TAU);
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+
+    const bubScale = 1.0 + Math.sin(st.a) * 0.045;
+    ctx.save();
+    ctx.translate(31, 31 + Math.sin(st.a) * 1.1);
+    ctx.scale(bubScale, bubScale);
+
+    const sDrop = ctx.createRadialGradient(1.5, 2.8, 6, 1.5, 2.8, 17.5);
+    sDrop.addColorStop(0, "rgba(1, 5, 20, 0.44)");
+    sDrop.addColorStop(1, "rgba(1, 5, 20, 0)");
+    ctx.fillStyle = sDrop;
+    ctx.beginPath();
+    ctx.arc(1.5, 2.8, 17.5, 0, TAU);
+    ctx.fill();
+
+    const sFill = ctx.createLinearGradient(-13, -13, 13, 13);
+    sFill.addColorStop(0, hexToRgba(pal.sealFill[0], 0.89));
+    sFill.addColorStop(0.5, hexToRgba(pal.sealFill[1], 0.78));
+    sFill.addColorStop(1, hexToRgba(pal.sealFill[2], 0.91));
+    const sRim = ctx.createLinearGradient(-13, -13, 13, 13);
+    sRim.addColorStop(0, hexToRgba(pal.sealRim[0], 0.98));
+    sRim.addColorStop(0.5, hexToRgba(pal.sealRim[1], 0.88));
+    sRim.addColorStop(1, hexToRgba(pal.sealRim[2], 0.86));
+
+    ctx.fillStyle = sFill;
+    ctx.strokeStyle = sRim;
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.arc(0, 0, 13.0, 0, TAU);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.strokeStyle = hexToRgba(pal.sealInner, 0.36);
+    ctx.lineWidth = 0.85;
+    ctx.beginPath();
+    ctx.arc(0, 0, 10.4, 0, TAU);
+    ctx.stroke();
+
+    ctx.save();
+    ctx.translate(-4.2, -5.2);
+    ctx.rotate((-36 * Math.PI) / 180);
+    ctx.fillStyle = "rgba(255, 255, 255, 0.74)";
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 5.5, 2.4, 0, 0, TAU);
+    ctx.fill();
+    ctx.restore();
+
+    ctx.strokeStyle = "#FFFFFF";
+    ctx.lineWidth = 2.4;
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    ctx.beginPath();
+    ctx.moveTo(-4.8, 0.5);
+    ctx.lineTo(-1.3, 4.0);
+    ctx.lineTo(5.2, -3.5);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  ctx.restore();
+  return { state: st, pose };
+}
+
 const PelagicEngine = {
   TAU,
   PIVOT_X,
@@ -974,6 +1599,7 @@ const PelagicEngine = {
   MANTA_PALETTES,
   getMantaPalette,
   applyMantaPalette,
+  hexToRgba,
   wrap01,
   shortestAngle,
   stepCriticallyDamped,
@@ -983,6 +1609,7 @@ const PelagicEngine = {
   computeMantaState,
   localToWorldPoint,
   computeWorldPose,
+  getPelagicGradientDefsOnlyMarkup,
   getPelagicSvgDefsMarkup,
   createPelagicMantaRig,
   updatePelagicMantaRig,
@@ -990,6 +1617,9 @@ const PelagicEngine = {
   getLiquidSphereDefsMarkup,
   createPelagicLiquidSphereRig,
   updatePelagicLiquidSphereRig,
+  drawPelagicLiquidSphereCanvas,
+  drawWakeAndRipplesCanvas,
+  drawPelagicMantaCanvas,
 };
 
 if (typeof module !== "undefined" && module.exports) {

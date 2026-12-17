@@ -2,10 +2,10 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <title></title>
+  <title>Spacedive Overlay</title>
   <style>
     @font-face {
-      font-family: "FreediveSF";
+      font-family: "SpacediveSF";
       src: url("../assets/fonts/InterVariable.ttf") format("truetype");
       font-weight: 100 900;
       font-style: normal;
@@ -17,11 +17,8 @@
       --accent-main: #00E5FF;
       --accent-sec: #3B82F6;
       --accent-tri: #A855F7;
-      --rim-cool: rgba(0, 229, 255, 0.44);
-      --rim-warm: rgba(168, 85, 247, 0.36);
-      --thumb-a: rgba(0, 229, 255, 0.42);
-      --thumb-b: rgba(37, 99, 235, 0.38);
-      --thumb-border: rgba(165, 243, 252, 0.76);
+      --aura-outer: rgba(0, 229, 255, 0.24);
+      --aura-inner: rgba(103, 232, 249, 0.42);
     }
 
     * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -30,7 +27,7 @@
       height: 100vh;
       overflow: hidden;
       background: transparent !important;
-      font-family: "FreediveSF", -apple-system, BlinkMacSystemFont, sans-serif;
+      font-family: "SpacediveSF", -apple-system, BlinkMacSystemFont, sans-serif;
       font-optical-sizing: auto;
       font-feature-settings: "cv02", "cv03", "cv04", "cv11";
       color: #1D1D1F;
@@ -46,7 +43,7 @@
       font-feature-settings: "tnum", "cv02", "cv03", "cv04", "cv11";
     }
 
-    /* Subtle Pelagic Screen-Edge Breathing Aura when actively scanning / diving */
+    /* 4 Thin 28px Pelagic Edge-Strip Layers (<1.5 MB total vs 22.2 MB full-screen box-shadow!) */
     #edgeAura {
       position: fixed;
       top: var(--top-bleed, 0px);
@@ -55,10 +52,7 @@
       bottom: 0;
       pointer-events: none;
       opacity: 0;
-      transition: opacity 240ms cubic-bezier(0.22, 1, 0.36, 1);
-      box-shadow:
-        inset 0 0 26px var(--aura-outer, rgba(0, 229, 255, 0.24)),
-        inset 0 0 3px var(--aura-inner, rgba(103, 232, 249, 0.42));
+      transition: opacity 220ms var(--ease-out);
       z-index: 5;
     }
     #edgeAura.active {
@@ -66,16 +60,51 @@
       animation: auraPulse 2.2s ease-in-out infinite;
     }
     #edgeAura.hold {
-      box-shadow:
-        inset 0 0 28px rgba(251, 191, 36, 0.28),
-        inset 0 0 3px rgba(253, 230, 138, 0.50);
+      --aura-outer: rgba(251, 191, 36, 0.28);
+      --aura-inner: rgba(253, 230, 138, 0.50);
+    }
+    .aura-strip {
+      position: absolute;
+      pointer-events: none;
+    }
+    .aura-top {
+      top: 0;
+      left: 0;
+      right: 0;
+      height: 28px;
+      background: linear-gradient(180deg, var(--aura-outer) 0%, rgba(0, 0, 0, 0) 100%);
+      border-top: 1.5px solid var(--aura-inner);
+    }
+    .aura-bottom {
+      bottom: 0;
+      left: 0;
+      right: 0;
+      height: 28px;
+      background: linear-gradient(0deg, var(--aura-outer) 0%, rgba(0, 0, 0, 0) 100%);
+      border-bottom: 1.5px solid var(--aura-inner);
+    }
+    .aura-left {
+      top: 28px;
+      bottom: 28px;
+      left: 0;
+      width: 28px;
+      background: linear-gradient(90deg, var(--aura-outer) 0%, rgba(0, 0, 0, 0) 100%);
+      border-left: 1.5px solid var(--aura-inner);
+    }
+    .aura-right {
+      top: 28px;
+      bottom: 28px;
+      right: 0;
+      width: 28px;
+      background: linear-gradient(270deg, var(--aura-outer) 0%, rgba(0, 0, 0, 0) 100%);
+      border-right: 1.5px solid var(--aura-inner);
     }
     @keyframes auraPulse {
-      0%, 100% { opacity: 0.55; }
-      50% { opacity: 0.98; }
+      0%, 100% { opacity: 0.56; }
+      50% { opacity: 0.96; }
     }
 
-    /* Apple macOS 27 Light Alabaster Capsule Material (Opaque backing prevents Win32 DirectComposition ClearType alpha fringing!) */
+    /* Apple macOS 27 Light Alabaster Capsule Material */
     .prism-capsule {
       background: linear-gradient(180deg, #FDFDFE 0%, #F3F4F8 100%);
       isolation: isolate;
@@ -88,7 +117,7 @@
         inset 0 1px 0.5px rgba(255, 255, 255, 0.98);
     }
     body.dark-theme .prism-capsule {
-      background: linear-gradient(180deg, rgba(28, 30, 36, 0.88) 0%, rgba(20, 22, 28, 0.84) 100%);
+      background: linear-gradient(180deg, rgba(28, 30, 36, 0.92) 0%, rgba(20, 22, 28, 0.88) 100%);
       color: #F5F5F7;
       box-shadow:
         0 0 0 0.5px rgba(255, 255, 255, 0.18),
@@ -105,7 +134,7 @@
       color: #1D1D1F;
       border: none;
       cursor: pointer;
-      transition: transform 130ms var(--ease-out), background-color 130ms ease;
+      transition: transform 130ms var(--ease-out), background-color 130ms ease, opacity 130ms ease;
     }
     body.dark-theme .prism-thumb-btn {
       background: rgba(255, 255, 255, 0.16);
@@ -114,10 +143,16 @@
     }
     @media (hover: hover) and (pointer: fine) {
       .prism-thumb-btn:hover { background: #FFFFFF; }
+      body.dark-theme .prism-thumb-btn:hover { background: rgba(255, 255, 255, 0.24); }
     }
     .prism-thumb-btn:active { transform: scale(0.95); }
+    .prism-thumb-btn.settling {
+      opacity: 0.48;
+      cursor: default;
+      transform: none;
+    }
 
-    /* Prismatic Target Highlight Lenses (draw: highlight / box / rect) */
+    /* Prismatic Target Highlight Lenses */
     #inkDomLayer {
       position: fixed;
       inset: 0;
@@ -133,7 +168,7 @@
         0 0 0 1.5px rgba(0, 0, 0, 0.08),
         0 8px 24px rgba(15, 23, 42, 0.14),
         inset 0 1px 0.5px rgba(255, 255, 255, 0.92);
-      transition: opacity 220ms ease;
+      transition: opacity 200ms var(--ease-out);
     }
     .ink-badge {
       position: absolute;
@@ -150,20 +185,21 @@
       color: #F5F5F7;
     }
 
-    /* Full-Screen 120Hz SVG Stage */
-    #overlaySvg {
+    /* Crisp DPI-Scaled 120Hz Canvas2D Stage (Zero SVG Filter FBOs) */
+    #overlayCanvas {
       position: fixed;
       inset: 0;
       width: 100vw;
       height: 100vh;
       pointer-events: none;
-      overflow: visible;
       z-index: 25;
     }
 
-    /* Companion HUD Pill */
+    /* Companion HUD Pill (Compositor-only transform/opacity, zero per-frame layout reflow!) */
     #hudPill {
       position: fixed;
+      left: 50%;
+      bottom: calc(var(--taskbar-inset, 48px) + 14px);
       height: 38px;
       padding: 0 8px 0 13px;
       border-radius: 999px;
@@ -172,14 +208,14 @@
       gap: 9px;
       z-index: 35;
       opacity: 0;
-      transform: translateY(4px) scale(0.97);
+      transform: translate3d(-50%, 5px, 0) scale(0.96);
       pointer-events: none;
-      transition: opacity 160ms cubic-bezier(0.22, 1, 0.36, 1), transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
-      will-change: left, top, opacity, transform;
+      transition: opacity 160ms var(--ease-out), transform 160ms var(--ease-out);
+      will-change: transform, opacity;
     }
     #hudPill.visible {
       opacity: 1;
-      transform: translateY(0) scale(1);
+      transform: translate3d(-50%, 0, 0) scale(1);
       pointer-events: auto;
     }
     .hud-dot {
@@ -195,7 +231,7 @@
       letter-spacing: -0.01em;
       color: inherit;
       white-space: nowrap;
-      max-width: 310px;
+      max-width: 340px;
       overflow: hidden;
       text-overflow: ellipsis;
     }
@@ -211,6 +247,7 @@
       width: 1px;
       height: 15px;
       background: rgba(0, 0, 0, 0.10);
+      flex-shrink: 0;
     }
     body.dark-theme .hud-sep {
       background: rgba(255, 255, 255, 0.14);
@@ -222,22 +259,64 @@
       font-size: 11.2px;
       font-weight: 600;
       letter-spacing: -0.005em;
+      flex-shrink: 0;
     }
 
-    /* Safety Gate Confirmation Pill */
+    /* Safety Gate Confirmation Pill (Multi-line up to 3 lines + Non-Truncatable Held Modifiers + 500ms Settle) */
     #confirmPill {
       position: fixed;
-      height: 46px;
-      padding: 0 10px 0 11px;
-      border-radius: 999px;
-      display: none;
+      min-height: 46px;
+      padding: 8px 11px 8px 12px;
+      border-radius: 23px;
+      display: flex;
       align-items: center;
       gap: 10px;
       z-index: 38;
-      pointer-events: auto;
+      opacity: 0;
+      transform: translateY(4px) scale(0.96);
+      pointer-events: none;
+      transition: opacity 150ms var(--ease-out), transform 150ms var(--ease-out);
+      will-change: transform, opacity;
     }
     #confirmPill.visible {
-      display: flex;
+      opacity: 1;
+      transform: translateY(0) scale(1);
+      pointer-events: auto;
+    }
+    #confirmSummary {
+      font-size: 12.4px;
+      font-weight: 620;
+      line-height: 1.36;
+      max-width: 440px;
+      white-space: normal;
+      word-break: break-word;
+      overflow: hidden;
+      display: -webkit-box;
+      -webkit-line-clamp: 3;
+      -webkit-box-orient: vertical;
+    }
+    .confirm-held-pill {
+      display: none;
+      align-items: center;
+      height: 22px;
+      padding: 0 8.5px;
+      border-radius: 999px;
+      font-size: 10.9px;
+      font-weight: 650;
+      letter-spacing: 0.005em;
+      white-space: nowrap;
+      flex-shrink: 0;
+      background: rgba(245, 158, 11, 0.16);
+      border: 0.5px solid rgba(217, 119, 6, 0.36);
+      color: #B45309;
+    }
+    body.dark-theme .confirm-held-pill {
+      background: rgba(245, 158, 11, 0.22);
+      border-color: rgba(251, 191, 36, 0.40);
+      color: #FCD34D;
+    }
+    .confirm-held-pill.visible {
+      display: inline-flex;
     }
     .ghost-btn {
       height: 28px;
@@ -249,6 +328,7 @@
       background: rgba(0, 0, 0, 0.055);
       border: 0.5px solid rgba(0, 0, 0, 0.10);
       cursor: pointer;
+      flex-shrink: 0;
       transition: transform 120ms var(--ease-out), background-color 120ms ease;
     }
     body.dark-theme .ghost-btn {
@@ -276,8 +356,8 @@
       z-index: 34;
       pointer-events: none;
       opacity: 0;
-      transform: translateY(4px) scale(0.97);
-      transition: opacity 180ms ease, transform 180ms ease;
+      transform: translateY(4px) scale(0.96);
+      transition: opacity 165ms var(--ease-out), transform 165ms var(--ease-out);
     }
     body.dark-theme #speechBubble {
       color: #F5F5F7;
@@ -287,7 +367,7 @@
       transform: translateY(0) scale(1);
     }
 
-    /* Top-Center 120Hz Pelagic Liquid Sphere + Floating Live Voice Transcript (YOU & ALICE) */
+    /* Top-Center 120Hz Pelagic Liquid Sphere Canvas + Floating Live Voice Transcript (YOU & ALICE) */
     #aliceVoiceStage {
       position: fixed;
       top: calc(var(--top-bleed, 0px) + 12px);
@@ -299,10 +379,9 @@
       pointer-events: none;
       z-index: 33;
     }
-    #liquidSphereSvg {
+    #liquidSphereCanvas {
       width: 244px;
       height: 146px;
-      overflow: visible;
       pointer-events: none;
       flex-shrink: 0;
     }
@@ -316,8 +395,8 @@
       transform: translateY(-8px) scale(0.96);
       pointer-events: none;
       transition:
-        opacity 180ms var(--ease-out),
-        transform 180ms var(--ease-out);
+        opacity 175ms var(--ease-out),
+        transform 175ms var(--ease-out);
     }
     .alice-caption-card.visible {
       opacity: 1;
@@ -409,7 +488,6 @@
     }
     @media (hover: hover) and (pointer: fine) {
       #miniDockPill:hover {
-        opacity: 1;
         transform: translateY(-1px);
       }
     }
@@ -435,24 +513,45 @@
       border-color: rgba(255, 255, 255, 0.16);
       color: rgba(235, 235, 245, 0.70);
     }
+
+    @media (prefers-reduced-motion: reduce) {
+      #edgeAura,
+      #edgeAura.active {
+        animation: none !important;
+      }
+      #edgeAura,
+      .prism-thumb-btn,
+      .target-prism-box,
+      #hudPill,
+      #confirmPill,
+      .ghost-btn,
+      #speechBubble,
+      .alice-caption-card,
+      #miniDockPill {
+        transition-duration: 0ms !important;
+      }
+    }
   </style>
 </head>
 <body>
-  <div id="edgeAura"></div>
+  <svg width="0" height="0" style="position:absolute;pointer-events:none;" aria-hidden="true">
+    <defs id="svgDefs"></defs>
+  </svg>
+
+  <div id="edgeAura">
+    <div class="aura-strip aura-top"></div>
+    <div class="aura-strip aura-bottom"></div>
+    <div class="aura-strip aura-left"></div>
+    <div class="aura-strip aura-right"></div>
+  </div>
   <div id="inkDomLayer"></div>
 
   <div id="aliceVoiceStage">
-    <svg id="liquidSphereSvg" viewBox="0 0 244 146"></svg>
+    <canvas id="liquidSphereCanvas" width="244" height="146"></canvas>
     <div id="aliceCaptionCard" class="prism-capsule alice-caption-card"></div>
   </div>
 
-  <svg id="overlaySvg">
-    <defs id="svgDefs"></defs>
-    <g id="svgInkLayer"></g>
-    <g id="svgWakeLayer"></g>
-    <g id="svgRippleLayer"></g>
-    <g id="svgMantaLayer"></g>
-  </svg>
+  <canvas id="overlayCanvas"></canvas>
 
   <div id="speechBubble" class="prism-capsule"></div>
 
@@ -464,28 +563,32 @@
     <button id="btnSurface" class="prism-thumb-btn surface-btn" type="button">Surface</button>
   </div>
 
-  <div id="confirmPill" class="prism-capsule">
-    <svg width="28" height="28" viewBox="0 0 28 28">
+  <div id="confirmPill" class="prism-capsule" role="alertdialog" aria-labelledby="confirmSummary">
+    <svg width="28" height="28" viewBox="0 0 28 28" style="flex-shrink:0;">
       <circle cx="14" cy="14" r="11.5" fill="none" stroke="rgba(0,0,0,0.12)" stroke-width="2.2" />
       <circle id="confirmArc" cx="14" cy="14" r="11.5" fill="none" stroke="#0071E3" stroke-width="2.3"
         stroke-linecap="round" stroke-dasharray="72.26" stroke-dashoffset="0" transform="rotate(-90 14 14)" />
       <text id="confirmSecText" x="14" y="18" text-anchor="middle" fill="currentColor" font-size="10.5" font-weight="650" class="tnum">30</text>
     </svg>
-    <span id="confirmSummary" style="font-size:12.5px;font-weight:650;max-width:260px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">Confirm action</span>
+    <span id="confirmSummary">Confirm action</span>
+    <span id="confirmHeldPill" class="confirm-held-pill"></span>
     <span class="hud-sep"></span>
     <button id="btnConfirmCancel" class="ghost-btn" type="button">Cancel</button>
     <button id="btnConfirmApprove" class="prism-thumb-btn surface-btn" style="height:28px;padding:0 14px;" type="button">Dive</button>
   </div>
 
-  <button id="miniDockPill" class="prism-capsule" type="button" title="Open Freedive Menu (Alt+Space)">
+  <button id="miniDockPill" class="prism-capsule" type="button" title="Open Spacedive Menu (Alt+Space)">
     <svg viewBox="-6 -6 92 92" style="width:17px;height:17px;overflow:visible;">
       <path d="M 10 10 C 24 8, 49 10, 68 23 C 62 34, 53 39, 46.5 42 L 62 62 C 54.5 58.5, 47.5 53.5, 42 46.5 C 39 53, 34 62, 23 68 C 10 49, 8 24, 10 10 Z" fill="url(#mantaCoreGrad)" stroke="url(#mantaRimGrad)" stroke-width="2"/>
     </svg>
-    <span class="dock-title">Freedive</span>
+    <span class="dock-title">Spacedive</span>
     <span class="dock-kbd tnum">Alt+Space</span>
   </button>
 
   <script src="physics.js"></script>
+  <script src="skins/aero_dart.js"></script>
+  <script src="skins/mach_drop.js"></script>
+  <script src="skins/parawing.js"></script>
   <script src="overlay.js"></script>
 </body>
 </html>

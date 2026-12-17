@@ -1,65 +1,114 @@
-"""Patched Freefall MCP server entrypoint for Freedive PRISM on Windows 11.
+"""Spacedive MCP server entrypoint on Windows 11.
 
-1. Applies `freefall_win_patch.apply()` so all Freefall modules use the Windows
-   bounds-clamped `dispatch.stale`, Win32 `act.ax`, and Windows `open` / `ctrl+v`
-   prompts without touching `C:\\Program Files\\Freefall`.
-2. Auto-attaches to live Freedive (`~/.freefall/control-8765.json`): if missing
-   or stale/refused, removes the stale endpoint file, launches
-   `D:\\hermes\\freedive\\bin\\Freedive.exe --minimized` (without leaking MCP
-   stdio handles), and waits up to 5.0s for a live `/v1/session` attachment.
-3. Exposes all 9 standard `freefall_*` MCP tools with 100% compatible names and
-   schemas, plus an optional `mode` argument on `freefall_act(lines, mode=None)`
-   for single-round-trip Antigravity Voice Mode execution.
+1. Applies `spacedive_win_patch.apply()` so runtime modules use the Spacedive
+   config/state paths (`~/.config/spacedive/config.toml`, `~/.spacedive`),
+   bounds-clamped `dispatch.stale`, hydrated `2880x1800` `Frame.display`, 4-tier
+   `WindowsHybridPointer` (`spacedive-hybrid`), Indonesian `SafetyGate`, and
+   keep-alive `Hub.control`.
+2. Auto-attaches to live Spacedive (`~/.spacedive/control-<port>.json`) over a
+   persistent keep-alive loopback TCP socket (`0` per-call TCP churn, `<0.3ms`
+   round-trip), dynamically re-reading `~/.spacedive/spacedive-active-port.txt`
+   inside the `8.0s` cold-boot wait loop and refusing unmasked local fallback.
+3. Exposes all 9 standard `spacedive_*` MCP tools with 100% flat JSON schemas
+   (`0` `$defs`, `0` `$ref`, `0` `"null"` branches), cached `mode` deduping to
+   skip redundant `set_mode` calls, and `50ms` fast task completion polling.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 import copy
+import hmac
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import time
+from typing import Any
 
 SRC_DIR = Path(__file__).resolve().parent
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-import freefall_win_patch
+import spacedive_win_patch
 
-freefall_win_patch.apply()
+spacedive_win_patch.apply()
 
-from typing import Literal
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.server import Settings
 from mcp.types import ImageContent, TextContent
+from starlette.responses import Response
 
-from freefall.config import load_config
-from freefall.mcp import Bridge, Decision, LocalHTTP, Mode
-from freefall.server import Session, socket_path
+from freefall.mcp import Bridge, Decision, Mode
+from freefall.server import socket_path
 
 ROOT_DIR = SRC_DIR.parent
-FREEDIVE_EXE = ROOT_DIR / "bin" / "Freedive.exe"
-ATTACH_WAIT_TIMEOUT_S = 5.0
+SPACEDIVE_EXE = ROOT_DIR / "bin" / "Spacedive.exe"
+DEFAULT_HTTP_PORT = 8776
+ATTACH_WAIT_TIMEOUT_S = 8.0
 SPAWN_COOLDOWN_S = 6.0
+FAST_TASK_POLL_INTERVAL_S = 0.05
 
 
-class FreediveMcpBridge(Bridge):
-    """MCP control bridge that ensures attachment to live Freedive on port 8765."""
+class SpacediveLocalHTTP(FastMCP):
+    """Streamable HTTP FastMCP server authenticated via `SPACEDIVE_MCP_TOKEN`."""
 
-    def __init__(self, freedive_exe: Path = FREEDIVE_EXE, wait_timeout_s: float = ATTACH_WAIT_TIMEOUT_S) -> None:
+    def streamable_http_app(self):
+        token = os.environ.get("SPACEDIVE_MCP_TOKEN", "")
+        if len(token) < 32 or not token.isascii() or not token.isprintable() or " " in token:
+            raise ValueError("Set SPACEDIVE_MCP_TOKEN to a random token (32+ printable ASCII characters, no spaces)")
+        expected = ("Bearer " + token).encode()
+        app = super().streamable_http_app()
+
+        def authenticate(next_app):
+            async def handle(scope, receive, send):
+                if scope["type"] == "http":
+                    values = [v for k, v in scope["headers"] if k.lower() == b"authorization"]
+                    if len(values) != 1 or not hmac.compare_digest(values[0], expected):
+                        return await Response(status_code=401, headers={"WWW-Authenticate": "Bearer"})(
+                            scope, receive, send
+                        )
+                await next_app(scope, receive, send)
+
+            return handle
+
+        app.add_middleware(authenticate)
+        return app
+
+
+class SpacediveMcpBridge(Bridge):
+    """Persistent keep-alive MCP control bridge attached to live Spacedive."""
+
+    def __init__(self, spacedive_exe: Path = SPACEDIVE_EXE, wait_timeout_s: float = ATTACH_WAIT_TIMEOUT_S) -> None:
         super().__init__()
-        self.freedive_exe = Path(freedive_exe)
+        self.spacedive_exe = Path(spacedive_exe)
         self.wait_timeout_s = float(wait_timeout_s)
         self._last_spawn_mono: float = -999.0
         self._spawn_lock = asyncio.Lock()
+        self._io_lock = asyncio.Lock()
+        self._conn: tuple[asyncio.StreamReader, asyncio.StreamWriter, str, int, Path] | None = None
+        self.cached_mode: str | None = None
+
+    async def _drop_persistent_conn(self) -> None:
+        conn, self._conn = self._conn, None
+        self.cached_mode = None
+        if conn is not None:
+            _, writer, _, _, _ = conn
+            with suppress(Exception):
+                writer.close()
+                await writer.wait_closed()
+
+    async def close(self) -> None:
+        await self._drop_persistent_conn()
+        await super().close()
 
     @staticmethod
-    async def _open_windows_fast(path: str | Path, timeout_s: float = 1.0):
+    async def _open_windows_fast(
+        path: str | Path, timeout_s: float = 1.0
+    ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter, str, int, Path] | None:
         try:
             p = Path(path)
             if not p.is_file():
@@ -74,10 +123,25 @@ class FreediveMcpBridge(Bridge):
             )
         except (OSError, ValueError, KeyError, TypeError, TimeoutError):
             return None
-        return reader, writer, token
+        return reader, writer, token, port, p
 
-    async def _maybe_spawn_freedive(self) -> bool:
-        if sys.platform != "win32" or not self.freedive_exe.is_file():
+    async def _ensure_persistent_conn(
+        self, timeout_s: float = 0.85
+    ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter, str, int, Path] | None:
+        if self._conn is not None:
+            reader, writer, _, _, ctrl_path = self._conn
+            if not writer.is_closing() and not reader.at_eof() and ctrl_path.is_file():
+                return self._conn
+            await self._drop_persistent_conn()
+
+        path = self._resolve_control_path()
+        opened = await self._open_windows_fast(path, timeout_s=timeout_s)
+        if opened is not None:
+            self._conn = opened
+        return opened
+
+    async def _maybe_spawn_spacedive(self) -> bool:
+        if sys.platform != "win32" or not self.spacedive_exe.is_file():
             return False
         async with self._spawn_lock:
             now = time.monotonic()
@@ -90,8 +154,8 @@ class FreediveMcpBridge(Bridge):
             )
             try:
                 subprocess.Popen(
-                    [str(self.freedive_exe), "--minimized"],
-                    cwd=str(self.freedive_exe.parent.parent),
+                    [str(self.spacedive_exe), "--minimized"],
+                    cwd=str(self.spacedive_exe.parent.parent),
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
@@ -100,12 +164,18 @@ class FreediveMcpBridge(Bridge):
                 )
                 return True
             except OSError as exc:
-                sys.stderr.write(f"[freedive-mcp] Failed to auto-spawn Freedive.exe: {exc}\n")
+                sys.stderr.write(f"[spacedive-mcp] Failed to auto-spawn Spacedive.exe: {exc}\n")
                 sys.stderr.flush()
                 return False
 
-    async def _send_control_request(self, conn, op: str, args: dict) -> dict:
-        reader, writer, token = conn
+    async def _send_control_request(
+        self,
+        conn: tuple[asyncio.StreamReader, asyncio.StreamWriter, str, int, Path],
+        op: str,
+        args: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """Send one JSON-line request on the persistent socket. Returns `None` on EOF/socket drop."""
+        reader, writer, token, _, _ = conn
         request = dict(op=op, **args)
         if token is not None:
             request["token"] = token
@@ -114,17 +184,19 @@ class FreediveMcpBridge(Bridge):
             await writer.drain()
             raw = await reader.readline()
             if not raw:
-                return {}
+                await self._drop_persistent_conn()
+                return None
             return json.loads(raw)
-        finally:
-            writer.close()
+        except (OSError, ValueError):
+            await self._drop_persistent_conn()
+            return None
 
     def _resolve_control_path(self) -> Path:
-        env_port = os.getenv("FREEFALL_PORT", "").strip()
+        env_port = os.getenv("SPACEDIVE_PORT", "").strip()
         if env_port.isdigit():
             port = int(env_port)
         else:
-            active_file = Path.home() / ".freefall" / "freedive-active-port.txt"
+            active_file = Path.home() / ".spacedive" / "spacedive-active-port.txt"
             port = 8765
             try:
                 if active_file.is_file():
@@ -135,100 +207,130 @@ class FreediveMcpBridge(Bridge):
                 pass
         return Path(socket_path(port))
 
+    def _note_observed_mode(self, op: str, args: dict[str, Any], value: Any) -> None:
+        if op == "set_mode" and isinstance(value, dict) and isinstance(value.get("mode"), str):
+            self.cached_mode = value["mode"]
+        elif op == "observe" and isinstance(value, dict) and isinstance(value.get("mode"), str):
+            self.cached_mode = value["mode"]
+        elif op == "run_task" and isinstance(args.get("mode"), str) and args["mode"] in VALID_MODES:
+            self.cached_mode = args["mode"]
+
+    async def ensure_mode(self, target_mode: str | None) -> None:
+        """Switch session mode only when `target_mode` differs from `self.cached_mode`."""
+        if target_mode is None:
+            return
+        if self.cached_mode == target_mode:
+            return
+        await self.call("set_mode", mode=target_mode)
+
     async def prewarm(self) -> None:
-        """Non-blocking startup check so Freedive.exe is live without delaying MCP initialize."""
-        if sys.platform != "win32" or not self.freedive_exe.is_file():
+        """Non-blocking startup check so Spacedive.exe is live and persistent TCP socket is warm."""
+        if sys.platform != "win32" or not self.spacedive_exe.is_file():
             return
         try:
-            path = self._resolve_control_path()
-            conn = await self._open_windows_fast(path, timeout_s=0.35)
-            if conn is None:
-                if path.exists():
-                    try:
+            async with self._io_lock:
+                path = self._resolve_control_path()
+                conn = await self._ensure_persistent_conn(timeout_s=0.35)
+                if conn is None:
+                    if path.exists():
+                        with suppress(OSError):
+                            path.unlink(missing_ok=True)
+                    await self._maybe_spawn_spacedive()
+                    return
+                resp = await self._send_control_request(conn, "tasks", {})
+                if resp is None:
+                    return
+                if resp.get("error") == "unauthorized":
+                    await self._drop_persistent_conn()
+                    with suppress(OSError):
                         path.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-                await self._maybe_spawn_freedive()
-                return
-            resp = await self._send_control_request(conn, "tasks", {})
-            if resp.get("error") == "unauthorized":
-                try:
-                    path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                await self._maybe_spawn_freedive()
-            elif resp.get("offline") is True:
-                await self._maybe_spawn_freedive()
+                    await self._maybe_spawn_spacedive()
+                elif resp.get("offline") is True:
+                    await self._maybe_spawn_spacedive()
         except Exception:
             pass
 
-    async def call(self, op: str, **args):
-        path = self._resolve_control_path()
-
+    async def call(self, op: str, **args: Any) -> Any:
         if sys.platform != "win32":
             return await super().call(op, **args)
 
-        deadline = time.monotonic() + self.wait_timeout_s
-        conn = await self._open_windows_fast(path, timeout_s=1.0)
-        if conn is None:
-            # Endpoint missing or TCP port refused connection: delete stale endpoint and launch Freedive.
-            if path.exists():
-                try:
-                    path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-            if self.freedive_exe.is_file():
-                await self._maybe_spawn_freedive()
-                while time.monotonic() < deadline:
-                    await asyncio.sleep(0.15)
-                    conn = await self._open_windows_fast(path, timeout_s=0.75)
-                    if conn is not None:
+        async with self._io_lock:
+            deadline = time.monotonic() + self.wait_timeout_s
+            retried_eof = False
+
+            conn = await self._ensure_persistent_conn(timeout_s=0.90)
+            if conn is None:
+                path = self._resolve_control_path()
+                if path.exists():
+                    with suppress(OSError):
+                        path.unlink(missing_ok=True)
+                if self.spacedive_exe.is_file():
+                    await self._maybe_spawn_spacedive()
+                    while time.monotonic() < deadline:
+                        await asyncio.sleep(0.12)
+                        # Dynamically re-read `spacedive-active-port.txt` on every retry iteration!
+                        conn = await self._ensure_persistent_conn(timeout_s=0.65)
+                        if conn is not None:
+                            break
+
+            while conn is not None:
+                ctrl_path = conn[4]
+                response = await self._send_control_request(conn, op, args)
+                if response is None:
+                    # Persistent keep-alive socket closed by server (or single-shot legacy control): reconnect once immediately
+                    if not retried_eof:
+                        retried_eof = True
+                        conn = await self._ensure_persistent_conn(timeout_s=0.75)
+                        if conn is not None:
+                            continue
+                    if time.monotonic() >= deadline:
                         break
+                    await asyncio.sleep(0.10)
+                    conn = await self._ensure_persistent_conn(timeout_s=0.65)
+                    continue
 
-        while conn is not None:
-            response = await self._send_control_request(conn, op, args)
-            if response.get("error") == "unauthorized":
-                # Stale token from an older run: remove and attempt re-attach within deadline.
-                try:
-                    path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                conn = None
-            elif response.get("offline") is True:
-                # `freedive_serve.py` is listening, waiting for `freedive_bridge.py` /v1/session handshake.
-                if self.freedive_exe.is_file():
-                    await self._maybe_spawn_freedive()
-                if time.monotonic() >= deadline:
+                if response.get("error") == "unauthorized":
+                    await self._drop_persistent_conn()
+                    with suppress(OSError):
+                        ctrl_path.unlink(missing_ok=True)
+                    conn = None
+                elif response.get("offline") is True:
+                    if self.spacedive_exe.is_file():
+                        await self._maybe_spawn_spacedive()
+                    if time.monotonic() >= deadline:
+                        break
+                    await asyncio.sleep(0.12)
+                    conn = await self._ensure_persistent_conn(timeout_s=0.65)
+                    continue
+                elif (
+                    op == "act"
+                    and args.get("lines")
+                    and response.get("error") == "need a frame and at least one command"
+                    and time.monotonic() < deadline
+                ):
+                    await asyncio.sleep(0.12)
+                    conn = await self._ensure_persistent_conn(timeout_s=0.65)
+                    continue
+                elif "error" in response:
+                    self.cached_mode = None
+                    raise ValueError(response["error"])
+                elif "value" in response:
+                    val = response["value"]
+                    self._note_observed_mode(op, args, val)
+                    return val
+
+                if conn is None and self.spacedive_exe.is_file() and time.monotonic() < deadline:
+                    await self._maybe_spawn_spacedive()
+                    await asyncio.sleep(0.12)
+                    conn = await self._ensure_persistent_conn(timeout_s=0.65)
+                else:
                     break
-                await asyncio.sleep(0.15)
-                conn = await self._open_windows_fast(path, timeout_s=0.75)
-                continue
-            elif (
-                op == "act"
-                and args.get("lines")
-                and response.get("error") == "need a frame and at least one command"
-                and time.monotonic() < deadline
-            ):
-                # Session connected moments ago; wait briefly for frame #1 from frame_pump.
-                await asyncio.sleep(0.15)
-                conn = await self._open_windows_fast(path, timeout_s=0.75)
-                continue
-            elif "error" in response:
-                raise ValueError(response["error"])
-            elif "value" in response:
-                await self.close()
-                return response["value"]
 
-            if conn is None and self.freedive_exe.is_file() and time.monotonic() < deadline:
-                await self._maybe_spawn_freedive()
-                await asyncio.sleep(0.15)
-                conn = await self._open_windows_fast(path, timeout_s=0.75)
-            else:
-                break
-
-        if not self.local:
-            self.local = Session(load_config())
-        return await self.local.call(op, **args)
+        # Security P0: NEVER fall back to an unmasked in-process `Session(load_config())` on Windows!
+        raise RuntimeError(
+            "Spacedive desktop session is not connected (timed out after "
+            f"{self.wait_timeout_s:.1f}s); ensure Spacedive.exe is running."
+        )
 
 
 VALID_MODES: tuple[str, ...] = ("dry-run", "background", "drive", "guide")
@@ -320,13 +422,19 @@ def _flatten_json_schema(raw_schema: dict) -> dict:
     return _transform(copy.deepcopy(raw_schema))
 
 
-def build(bridge: Bridge | None = None, host: str = "127.0.0.1", port: int = 8766, *, http: bool = False):
-    bridge = bridge or FreediveMcpBridge()
+def build(
+    bridge: Bridge | None = None,
+    host: str = "127.0.0.1",
+    port: int = DEFAULT_HTTP_PORT,
+    *,
+    http: bool = False,
+):
+    bridge = bridge or SpacediveMcpBridge()
 
     @asynccontextmanager
     async def lifespan(server):
         prewarm_task = None
-        if isinstance(bridge, FreediveMcpBridge):
+        if isinstance(bridge, SpacediveMcpBridge):
             prewarm_task = asyncio.create_task(bridge.prewarm())
         try:
             yield {}
@@ -336,9 +444,9 @@ def build(bridge: Bridge | None = None, host: str = "127.0.0.1", port: int = 876
             await bridge.close()
 
     Settings.model_rebuild()
-    server_cls = LocalHTTP if http else FastMCP
+    server_cls = SpacediveLocalHTTP if http else FastMCP
     m = server_cls(
-        "freefall",
+        "spacedive",
         host=host,
         port=port,
         stateless_http=http,
@@ -346,7 +454,7 @@ def build(bridge: Bridge | None = None, host: str = "127.0.0.1", port: int = 876
     )
 
     @m.tool()
-    async def freefall_observe():
+    async def spacedive_observe():
         """Return the latest JPEG, frame sequence, mode, label and task states."""
         data = await bridge.call("observe")
         jpeg = data.pop("jpeg")
@@ -356,7 +464,7 @@ def build(bridge: Bridge | None = None, host: str = "127.0.0.1", port: int = 876
         ]
 
     @m.tool()
-    async def freefall_run_task(
+    async def spacedive_run_task(
         text: str,
         mode: str | None = None,
         provider: str | None = None,
@@ -365,7 +473,7 @@ def build(bridge: Bridge | None = None, host: str = "127.0.0.1", port: int = 876
     ) -> dict:
         """Start a task in `mode`, or in the app's current mode (Background by default; dry-run
         without the app). Pass `wait_seconds` (e.g. 25) in Voice Mode to wait until completion before
-        announcing success, or poll freefall_task_status with `id` / `task_id`."""
+        announcing success, or poll spacedive_task_status with `id` / `task_id`."""
         clean_mode = _normalize_mode(mode)
         clean_provider = _normalize_opt_str(provider)
         clean_decider = _normalize_opt_str(decider)
@@ -383,7 +491,7 @@ def build(bridge: Bridge | None = None, host: str = "127.0.0.1", port: int = 876
         if wait_cap > 0.0 and isinstance(tid, int) and isinstance(res, dict):
             deadline = time.monotonic() + wait_cap
             while res.get("state") not in ("done", "stopped") and time.monotonic() < deadline:
-                await asyncio.sleep(0.4)
+                await asyncio.sleep(FAST_TASK_POLL_INTERVAL_S)
                 latest = await bridge.call("task_status", id=tid)
                 if isinstance(latest, dict):
                     latest["task_id_str"] = str(latest.get("task_id", tid))
@@ -391,16 +499,16 @@ def build(bridge: Bridge | None = None, host: str = "127.0.0.1", port: int = 876
         return res
 
     @m.tool()
-    async def freefall_task_status(
+    async def spacedive_task_status(
         id: int | str | None = None,
         task_id: int | str | None = None,
     ) -> dict:
-        """Look up one task by the numeric `id` (or `task_id`) freefall_run_task returned: its state,
+        """Look up one task by the numeric `id` (or `task_id`) spacedive_run_task returned: its state,
         notes and outcome ("needs_input" when it ended on a question for the user,
         "completed", "stopped", or null while running)."""
         raw_id = id if id is not None else task_id
         if raw_id is None or str(raw_id).strip() == "":
-            raise ValueError("Provide `id` (or `task_id`) from freefall_run_task")
+            raise ValueError("Provide `id` (or `task_id`) from spacedive_run_task")
         parsed_id = int(str(raw_id).strip())
         try:
             res = await bridge.call("task_status", id=parsed_id)
@@ -410,7 +518,9 @@ def build(bridge: Bridge | None = None, host: str = "127.0.0.1", port: int = 876
                 tasks = await bridge.call("tasks")
                 prefix = parsed_id // 1000
                 matches = [
-                    t for t in (tasks or []) if isinstance(t, dict) and isinstance(t.get("task_id"), int) and t["task_id"] // 1000 == prefix
+                    t
+                    for t in (tasks or [])
+                    if isinstance(t, dict) and isinstance(t.get("task_id"), int) and t["task_id"] // 1000 == prefix
                 ]
                 if matches:
                     res = matches[-1]
@@ -423,34 +533,40 @@ def build(bridge: Bridge | None = None, host: str = "127.0.0.1", port: int = 876
         return res
 
     @m.tool()
-    async def freefall_tasks() -> list[dict]:
+    async def spacedive_tasks() -> list[dict]:
         """List this session's active, queued, done and stopped tasks, including `outcome`
         ("needs_input", "completed", "stopped", or null while active/queued)."""
         return await bridge.call("tasks")
 
     @m.tool()
-    async def freefall_act(lines: list[str] | str, mode: str | None = None) -> list[str]:
+    async def spacedive_act(lines: list[str] | str, mode: str | None = None) -> list[str]:
         """Run validated command lines in order through safety in `mode` (switching mode automatically
         if provided while idle) or in the session's current mode. Coordinates are JPEG pixels."""
         clean_mode = _normalize_mode(mode)
         clean_lines = _normalize_lines(lines)
         if clean_mode is not None:
-            await bridge.call("set_mode", mode=clean_mode)
+            if isinstance(bridge, SpacediveMcpBridge):
+                await bridge.ensure_mode(clean_mode)
+            else:
+                await bridge.call("set_mode", mode=clean_mode)
         return await bridge.call("act", lines=clean_lines)
 
     @m.tool()
-    async def freefall_point(
+    async def spacedive_point(
         instruction: str,
         action: str = "click",
         mode: str | None = None,
     ) -> list[str]:
         """Resolve and act on one named UI target (e.g. 'lagu Everything You Are paling atas',
-        'tombol Play', 'kolom pencarian') via Freedive's 3-Tier Windows Hybrid Pointer
-        (Tier 1: FreediveUia <15ms -> Tier 2: Foreground-cropped gemini-computer-use -> Tier 3: 1:1 HiDPI Zoom).
+        'tombol Play', 'kolom pencarian') via Spacedive's 4-Tier Windows Hybrid Pointer
+        (Tier 1: SpacediveUia <15ms -> Tier 1.5: Text Choice -> Tier 2: Mixed-Omni Set-of-Mark #N -> Tier 3: 1:1 HiDPI Zoom).
         Set `action="double"` for media track rows or file items, and `mode="drive"` for single-call Voice Mode."""
         clean_mode = _normalize_mode(mode)
         if clean_mode is not None:
-            await bridge.call("set_mode", mode=clean_mode)
+            if isinstance(bridge, SpacediveMcpBridge):
+                await bridge.ensure_mode(clean_mode)
+            else:
+                await bridge.call("set_mode", mode=clean_mode)
         act_raw = (action or "click").strip().lower().replace("-", "_")
         act_alias = {
             "click": "click",
@@ -478,17 +594,17 @@ def build(bridge: Bridge | None = None, host: str = "127.0.0.1", port: int = 876
         return await bridge.call("act", lines=[f'point "{quoted}"'])
 
     @m.tool()
-    async def freefall_decide(questions: list[Decision]) -> list[dict]:
+    async def spacedive_decide(questions: list[Decision]) -> list[dict]:
         """Ask predicate, choice (options) or score (levels) questions about the screen without acting."""
         return await bridge.call("decide", questions=[q.model_dump() for q in questions])
 
     @m.tool()
-    async def freefall_stop() -> dict:
+    async def spacedive_stop() -> dict:
         """Cancel the current task and pending commands. A fresh frame is required to resume."""
         return await bridge.call("stop")
 
     @m.tool()
-    async def freefall_set_mode(mode: str) -> dict:
+    async def spacedive_set_mode(mode: str) -> dict:
         """Select a supported input mode while idle. Only the app can grant drive consent."""
         clean_mode = _normalize_mode(mode)
         if clean_mode is None:
@@ -499,7 +615,7 @@ def build(bridge: Bridge | None = None, host: str = "127.0.0.1", port: int = 876
         flat = _flatten_json_schema(tool.parameters)
         props = flat.get("properties")
         if isinstance(props, dict):
-            if tool.name == "freefall_act" and "lines" in props:
+            if tool.name == "spacedive_act" and "lines" in props:
                 props["lines"] = {
                     "items": {"type": "string"},
                     "title": "Lines",
@@ -508,7 +624,7 @@ def build(bridge: Bridge | None = None, host: str = "127.0.0.1", port: int = 876
             if "mode" in props and isinstance(props["mode"], dict):
                 props["mode"]["enum"] = list(VALID_MODES)
                 props["mode"]["type"] = "string"
-            if tool.name == "freefall_point" and "action" in props and isinstance(props["action"], dict):
+            if tool.name == "spacedive_point" and "action" in props and isinstance(props["action"], dict):
                 props["action"]["enum"] = ["click", "double", "right", "move"]
                 props["action"]["type"] = "string"
         tool.parameters = flat
@@ -525,7 +641,7 @@ def run(http: str | None = None) -> None:
         raise ValueError("MCP HTTP requires 127.0.0.1")
 
     async def serve_http() -> None:
-        bridge = FreediveMcpBridge()
+        bridge = SpacediveMcpBridge()
         try:
             await build(bridge, host, int(port), http=True).run_streamable_http_async()
         finally:
@@ -535,8 +651,13 @@ def run(http: str | None = None) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Freedive PRISM MCP Server Entrypoint")
-    parser.add_argument("--http", default=None, metavar="127.0.0.1:8766", help="Serve Streamable HTTP instead of stdio")
+    parser = argparse.ArgumentParser(description="Spacedive MCP Server Entrypoint")
+    parser.add_argument(
+        "--http",
+        default=None,
+        metavar=f"127.0.0.1:{DEFAULT_HTTP_PORT}",
+        help="Serve Streamable HTTP instead of stdio",
+    )
     args, _ = parser.parse_known_args(argv)
     run(args.http)
     return 0

@@ -1,7 +1,7 @@
 "use strict";
 
 /**
- * Freedive PRISM — Isolated 120Hz Physics, Kinematics & Exact Tail-Wake Alignment Verification Suite.
+ * Spacedive — Isolated 120Hz Physics, Kinematics & Exact Tail-Wake Alignment Verification Suite.
  */
 
 const fs = require("fs");
@@ -166,6 +166,42 @@ check(
   "Win32PurePopupStyleHardening",
   popupStyleOk && exStyleOk,
   `style=0x${popupFromCaptioned.toString(16)}, exPass=0x${exPassthrough.toString(16)}, exHit=0x${exInteractive.toString(16)}`
+);
+
+// 11. Spacedive skins registry, IPC preload contract & rebranded asset/settings integrity
+const rootDir = path.resolve(__dirname, "..");
+const aeroDartSkin = require("./skins/aero_dart");
+const machDropSkin = require("./skins/mach_drop");
+const parawingSkin = require("./skins/parawing");
+const preloadSrc = fs.readFileSync(path.join(__dirname, "preload.js"), "utf8");
+const requiredChannels = [
+  "spacedive:state",
+  "spacedive:event",
+  "spacedive:voice",
+  "spacedive:cursor",
+  "spacedive:popover-vis",
+  "spacedive:action",
+  "spacedive:overlay-hit",
+];
+const skinsRegistryOk =
+  Boolean(globalThis.SpacediveSkins) &&
+  aeroDartSkin.id === "aero_dart" &&
+  machDropSkin.id === "mach_drop" &&
+  parawingSkin.id === "parawing" &&
+  typeof machDropSkin.drawCanvas === "function" &&
+  typeof aeroDartSkin.drawCanvas === "function" &&
+  typeof parawingSkin.drawCanvas === "function";
+const preloadContractOk =
+  preloadSrc.includes('exposeInMainWorld("spacediveBridge"') &&
+  requiredChannels.every((ch) => preloadSrc.includes(`"${ch}"`));
+const assetsAndSettingsOk =
+  fs.existsSync(path.join(rootDir, "assets", "spacedive.ico")) &&
+  fs.existsSync(path.join(rootDir, "assets", "spacedive.svg")) &&
+  fs.existsSync(path.join(rootDir, "spacedive_settings.json"));
+check(
+  "SpacediveBrandingAndSkinsContract",
+  skinsRegistryOk && preloadContractOk && assetsAndSettingsOk,
+  `skins=${skinsRegistryOk}, preload=${preloadContractOk}, assets=${assetsAndSettingsOk}`
 );
 
 lines.push(`SUMMARY: ${failures} failure(s)`);

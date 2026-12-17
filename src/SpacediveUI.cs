@@ -11,7 +11,7 @@ using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 
-namespace FreedivePrism
+namespace Spacedive
 {
     public class LayeredGlassForm : Form
     {
@@ -99,10 +99,10 @@ namespace FreedivePrism
     }
 
     /// <summary>
-    /// Full-screen High-DPI 60 FPS Freedive PRISM Overlay (Obsidian Smoked Prism + Desain 1 Pelagic Manta).
+    /// Full-screen High-DPI 60 FPS Spacedive PRISM Overlay (Obsidian Smoked Prism + Desain 1 Pelagic Manta).
     /// All dimensions & GraphicsUnit.Pixel fonts scale uniformly by Theme.DpiScale (1.0x .. 2.0x+).
     /// </summary>
-    public sealed class FreediveOverlayWindow : LayeredGlassForm
+    public sealed class SpacediveOverlayWindow : LayeredGlassForm
     {
         private readonly BuddyModel _model;
         private readonly BridgeClient _bridge;
@@ -121,7 +121,7 @@ namespace FreedivePrism
 
         public Action OnStopRequested;
 
-        public FreediveOverlayWindow(BuddyModel model, BridgeClient bridge)
+        public SpacediveOverlayWindow(BuddyModel model, BridgeClient bridge)
         {
             _model = model;
             _bridge = bridge;
@@ -796,10 +796,10 @@ namespace FreedivePrism
     }
 
     /// <summary>
-    /// Native High-DPI Windows 11 System Tray Flyout ('Freedive PRISM').
+    /// Native High-DPI Windows 11 System Tray Flyout ('Spacedive PRISM').
     /// Every box, radius, padding, and GraphicsUnit.Pixel font scales uniformly by Theme.DpiScale.
     /// </summary>
-    public sealed class FreedivePopoverForm : LayeredGlassForm
+    public sealed class SpacedivePopoverForm : LayeredGlassForm
     {
         private const int HOTKEY_ID = 0x4644;
         private const float BASE_PAD = 20.0f;
@@ -812,7 +812,7 @@ namespace FreedivePrism
         private readonly int _sheetHPx;
 
         private readonly BuddyModel _model;
-        private readonly FreediveOverlayWindow _overlay;
+        private readonly SpacediveOverlayWindow _overlay;
         private readonly BridgeClient _bridge;
         private readonly NotifyIcon _tray;
         private readonly System.Windows.Forms.Timer _frameTimer;
@@ -848,7 +848,7 @@ namespace FreedivePrism
         private readonly Font _fCaption;
         private readonly Font _fMono;
 
-        public FreedivePopoverForm(BuddyModel model, bool startHidden, bool runDemoOnStart)
+        public SpacedivePopoverForm(BuddyModel model, bool startHidden, bool runDemoOnStart)
         {
             _model = model;
             _s = Theme.DpiScale;
@@ -875,18 +875,18 @@ namespace FreedivePrism
             string baseDir = AppDomain.CurrentDomain.BaseDirectory;
             string assetsDir = Path.GetFullPath(Path.Combine(baseDir, @"..\assets"));
             if (!Directory.Exists(assetsDir)) assetsDir = Path.Combine(baseDir, "assets");
-            string icoPath = Path.Combine(assetsDir, "freedive.ico");
+            string icoPath = Path.Combine(assetsDir, "spacedive.ico");
             if (File.Exists(icoPath)) Icon = new Icon(icoPath);
 
             Rectangle wa = Screen.PrimaryScreen.WorkingArea;
             Location = new Point(wa.Right - Width - (int)(12 * _s), wa.Bottom - Height - (int)(10 * _s));
 
             _bridge = new BridgeClient(_model, this);
-            _overlay = new FreediveOverlayWindow(_model, _bridge);
+            _overlay = new SpacediveOverlayWindow(_model, _bridge);
             _gearMenu = BuildSettingsMenu();
 
             _tray = new NotifyIcon();
-            _tray.Text = "Freedive PRISM (Ctrl+Space)";
+            _tray.Text = "Spacedive PRISM (Ctrl+Space)";
             _tray.Icon = Icon ?? SystemIcons.Application;
             _tray.ContextMenuStrip = _gearMenu;
             _tray.Visible = true;
@@ -1027,7 +1027,7 @@ namespace FreedivePrism
             float sx = sheet.X;
             float sy = sheet.Y;
 
-            // 2. Header: Live Animated Mini Pelagic Manta + "Freedive PRISM" + Status Pill + Gear
+            // 2. Header: Live Animated Mini Pelagic Manta + "Spacedive PRISM" + Status Pill + Gear
             LiquidGlass.DrawPelagicManta(
                 g,
                 new PointF(sx + 20 * s, sy + 20 * s),
@@ -1043,9 +1043,9 @@ namespace FreedivePrism
                 false,
                 now);
 
-            FreediveOverlayWindow.DrawGlassText(g, "Freedive", _fTitle, Color.White, sx + 52 * s, sy + 18 * s);
-            SizeF fdSz = g.MeasureString("Freedive", _fTitle);
-            FreediveOverlayWindow.DrawGlassText(g, "PRISM", _fPrismTag, Theme.BioCyan, sx + 54 * s + fdSz.Width, sy + 24 * s);
+            SpacediveOverlayWindow.DrawGlassText(g, "Spacedive", _fTitle, Color.White, sx + 52 * s, sy + 18 * s);
+            SizeF fdSz = g.MeasureString("Spacedive", _fTitle);
+            SpacediveOverlayWindow.DrawGlassText(g, "PRISM", _fPrismTag, Theme.BioCyan, sx + 54 * s + fdSz.Width, sy + 24 * s);
 
             _gearRect = new RectangleF(sheet.Right - 48 * s, sy + 16 * s, 30 * s, 30 * s);
 
@@ -1060,7 +1060,7 @@ namespace FreedivePrism
             LiquidGlass.DrawRoundedGlass(g, backdrop, backdropOrigin, statusPill, 15.0f * s, LiquidGlass.GlassStyle.PrismWell, false);
             using (SolidBrush sb = new SolidBrush(statusCol))
                 g.FillEllipse(sb, statusPill.X + 10 * s, statusPill.Y + 12 * s, 6 * s, 6 * s);
-            FreediveOverlayWindow.DrawGlassText(g, statusTxt, _fCaption, statusCol, statusPill.X + 20 * s, statusPill.Y + (statusPill.Height - stSz.Height) * 0.5f);
+            SpacediveOverlayWindow.DrawGlassText(g, statusTxt, _fCaption, statusCol, statusPill.X + 20 * s, statusPill.Y + (statusPill.Height - stSz.Height) * 0.5f);
 
             RectangleF gearDraw = ScaleRect(_gearRect, _pressedBtnId == 2 ? 0.94f : 1.0f);
             LiquidGlass.DrawRoundedGlass(g, backdrop, backdropOrigin, gearDraw, 15.0f * s, LiquidGlass.GlassStyle.PrismWell, false);
@@ -1091,7 +1091,7 @@ namespace FreedivePrism
             float textY = _askRect.Y + (_askRect.Height - promptSample.Height) * 0.5f;
             if (_promptText.Length == 0)
             {
-                FreediveOverlayWindow.DrawGlassText(g, "Ask Freedive or run via Hermes...", _fPrompt, Color.FromArgb(176, 226, 232, 245), textX, textY);
+                SpacediveOverlayWindow.DrawGlassText(g, "Ask Spacedive or run via Hermes...", _fPrompt, Color.FromArgb(176, 226, 232, 245), textX, textY);
                 if (_promptFocused && ((int)(now * 2.0) % 2 == 0))
                 {
                     using (Pen caret = new Pen(Theme.BioCyan, 1.8f * s))
@@ -1101,7 +1101,7 @@ namespace FreedivePrism
             else
             {
                 string visPrompt = _promptText.Length > 28 ? _promptText.Substring(_promptText.Length - 28) : _promptText;
-                FreediveOverlayWindow.DrawGlassText(g, visPrompt, _fPrompt, Color.White, textX, textY);
+                SpacediveOverlayWindow.DrawGlassText(g, visPrompt, _fPrompt, Color.White, textX, textY);
                 if (_promptFocused && ((int)(now * 2.0) % 2 == 0))
                 {
                     SizeF psz = g.MeasureString(visPrompt, _fPrompt);
@@ -1126,7 +1126,7 @@ namespace FreedivePrism
                 _modeRects[i] = sr;
                 bool active = string.Equals(mode, _modes[i], StringComparison.OrdinalIgnoreCase);
                 RectangleF txtRect = ScaleRect(sr, _pressedBtnId == (10 + i) ? 0.96f : 1.0f);
-                FreediveOverlayWindow.DrawCenteredGlassText(
+                SpacediveOverlayWindow.DrawCenteredGlassText(
                     g, _modeTitles[i], active ? _fLabel : _fBody,
                     active ? Color.White : Color.FromArgb(165, 226, 232, 240), txtRect);
             }
@@ -1138,14 +1138,14 @@ namespace FreedivePrism
                     : (string.Equals(mode, "guide", StringComparison.OrdinalIgnoreCase)
                         ? "Visual glass guidance lenses without OS input injection."
                         : "Dry-run safety preview \u2014 plans actions without injecting input."));
-            FreediveOverlayWindow.DrawGlassText(g, modeHint, _fCaption, Color.FromArgb(168, 203, 213, 225), sx + 21 * s, sy + 170 * s);
+            SpacediveOverlayWindow.DrawGlassText(g, modeHint, _fCaption, Color.FromArgb(168, 203, 213, 225), sx + 21 * s, sy + 170 * s);
 
             // 5. Smoked Prism Live Telemetry Card (concentric R=14*s)
             RectangleF nowCard = new RectangleF(sx + 18 * s, sy + 194 * s, _sheetWPx - 36 * s, 134 * s);
             LiquidGlass.DrawRoundedGlass(g, backdrop, backdropOrigin, nowCard, 14.0f * s, LiquidGlass.GlassStyle.PrismWell, false);
 
-            string cardHead = string.IsNullOrEmpty(taskTitle) ? "Freedive Pelagic Session Ready" : BuddyModel.TruncateWords(taskTitle, 28);
-            FreediveOverlayWindow.DrawGlassText(g, cardHead, _fLabel, Theme.Ink, nowCard.X + 15 * s, nowCard.Y + 13 * s);
+            string cardHead = string.IsNullOrEmpty(taskTitle) ? "Spacedive Pelagic Session Ready" : BuddyModel.TruncateWords(taskTitle, 28);
+            SpacediveOverlayWindow.DrawGlassText(g, cardHead, _fLabel, Theme.Ink, nowCard.X + 15 * s, nowCard.Y + 13 * s);
 
             _stopCardRect = new RectangleF(nowCard.Right - 74 * s, nowCard.Y + 11 * s, 60 * s, 24 * s);
             RectangleF stopDraw = ScaleRect(_stopCardRect, _pressedBtnId == 3 ? 0.95f : 1.0f);
@@ -1185,9 +1185,9 @@ namespace FreedivePrism
             }
 
             // 6. Subtle Footer Strip
-            FreediveOverlayWindow.DrawGlassText(g, "Windows 11 x64 Native \u2022 Subtle Shadow", _fCaption, Color.FromArgb(145, 203, 213, 225), sx + 20 * s, sy + 339 * s);
+            SpacediveOverlayWindow.DrawGlassText(g, "Windows 11 x64 Native \u2022 Subtle Shadow", _fCaption, Color.FromArgb(145, 203, 213, 225), sx + 20 * s, sy + 339 * s);
             SizeF mcpSz = g.MeasureString("Hermes + Antigravity MCP", _fCaption);
-            FreediveOverlayWindow.DrawGlassText(g, "Hermes + Antigravity MCP", _fCaption, Theme.BioCyan, sheet.Right - mcpSz.Width - 18 * s, sy + 339 * s);
+            SpacediveOverlayWindow.DrawGlassText(g, "Hermes + Antigravity MCP", _fCaption, Theme.BioCyan, sheet.Right - mcpSz.Width - 18 * s, sy + 339 * s);
         }
 
         private static void DrawWin11Glyph(Graphics g, RectangleF box, float s)
@@ -1207,19 +1207,19 @@ namespace FreedivePrism
         {
             float rad = danger ? r.Height * 0.5f : 7.0f * s;
             RectangleF bevel = new RectangleF(r.X, r.Y + 1.5f * s, r.Width, r.Height);
-            using (GraphicsPath bp = FreediveOverlayWindow.RoundedRect(bevel, rad))
+            using (GraphicsPath bp = SpacediveOverlayWindow.RoundedRect(bevel, rad))
             using (SolidBrush bb = new SolidBrush(danger ? Color.FromArgb(185, 55, 4, 18) : Color.FromArgb(175, 0, 2, 10)))
             {
                 g.FillPath(bb, bp);
             }
-            using (GraphicsPath kp = FreediveOverlayWindow.RoundedRect(r, rad))
+            using (GraphicsPath kp = SpacediveOverlayWindow.RoundedRect(r, rad))
             {
                 Color fill = danger ? Color.FromArgb(62, 244, 63, 94) : Color.FromArgb(24, 255, 255, 255);
                 Color rim = danger ? Color.FromArgb(145, 251, 113, 133) : Color.FromArgb(56, 255, 255, 255);
                 using (SolidBrush kb = new SolidBrush(fill)) g.FillPath(kb, kp);
                 using (Pen kpen = new Pen(rim, 1.0f * s)) g.DrawPath(kpen, kp);
             }
-            FreediveOverlayWindow.DrawCenteredGlassText(g, label, _fMono, danger ? Color.FromArgb(255, 0xFE, 0xCD, 0xD3) : Theme.Ink2, r);
+            SpacediveOverlayWindow.DrawCenteredGlassText(g, label, _fMono, danger ? Color.FromArgb(255, 0xFE, 0xCD, 0xD3) : Theme.Ink2, r);
         }
 
         private void DrawTelemetryRow(Graphics g, string leftText, string rightMono, Color iconCol, Color textCol, RectangleF card, float y, float s)
@@ -1228,14 +1228,14 @@ namespace FreedivePrism
             {
                 string glyph = leftText.Substring(0, 1);
                 string rest = leftText.Substring(1);
-                FreediveOverlayWindow.DrawGlassText(g, glyph, _fCaption, iconCol, card.X + 15 * s, y);
-                FreediveOverlayWindow.DrawGlassText(g, rest, _fCaption, textCol, card.X + 29 * s, y);
+                SpacediveOverlayWindow.DrawGlassText(g, glyph, _fCaption, iconCol, card.X + 15 * s, y);
+                SpacediveOverlayWindow.DrawGlassText(g, rest, _fCaption, textCol, card.X + 29 * s, y);
             }
             if (!string.IsNullOrEmpty(rightMono))
             {
                 SizeF rsz = g.MeasureString(rightMono, _fMono);
                 Color rCol = textCol == Theme.Hold ? textCol : Color.FromArgb(175, 203, 213, 225);
-                FreediveOverlayWindow.DrawGlassText(g, rightMono, _fMono, rCol, card.Right - rsz.Width - 14 * s, y + 0.5f * s);
+                SpacediveOverlayWindow.DrawGlassText(g, rightMono, _fMono, rCol, card.Right - rsz.Width - 14 * s, y + 0.5f * s);
             }
         }
 
@@ -1258,7 +1258,7 @@ namespace FreedivePrism
         private ContextMenuStrip BuildSettingsMenu()
         {
             ContextMenuStrip menu = new ContextMenuStrip();
-            ToolStripMenuItem miOpen = new ToolStripMenuItem("Toggle Freedive PRISM (Ctrl+Space)");
+            ToolStripMenuItem miOpen = new ToolStripMenuItem("Toggle Spacedive PRISM (Ctrl+Space)");
             miOpen.Click += delegate { TogglePopover(); };
             menu.Items.Add(miOpen);
 
@@ -1292,7 +1292,7 @@ namespace FreedivePrism
             miClear.Click += delegate { _model.ClearInk(); };
             menu.Items.Add(miClear);
 
-            ToolStripMenuItem miQuit = new ToolStripMenuItem("Quit Freedive PRISM");
+            ToolStripMenuItem miQuit = new ToolStripMenuItem("Quit Spacedive PRISM");
             miQuit.Click += delegate { ExitApp(); };
             menu.Items.Add(miQuit);
             return menu;
@@ -1432,7 +1432,7 @@ namespace FreedivePrism
                 float cy = scr.Top + scr.Height * 0.42f;
 
                 _model.ClearInk();
-                _model.UpdateTask("Verify Freedive Windows 11 UIA flow", "active", null);
+                _model.UpdateTask("Verify Spacedive Windows 11 UIA flow", "active", null);
                 _model.SetState(BuddyState.Listening, "3D Sonar");
                 Thread.Sleep(680);
 
@@ -1455,10 +1455,10 @@ namespace FreedivePrism
                 _model.FlyTo(tx2, ty2, true, 1.8, "Diving: Invoke verification");
                 Thread.Sleep(580);
 
-                _model.ShowSay("Freedive PRISM active on Windows 11!");
+                _model.ShowSay("Spacedive PRISM active on Windows 11!");
                 _model.RecordStep("Surfaced \u2713 Verified");
                 Thread.Sleep(480);
-                _model.UpdateTask("Verify Freedive Windows 11 UIA flow", "done", new List<string> { "Surfaced \u2713" });
+                _model.UpdateTask("Verify Spacedive Windows 11 UIA flow", "done", new List<string> { "Surfaced \u2713" });
             });
         }
 
@@ -1513,7 +1513,7 @@ namespace FreedivePrism
             {
                 try
                 {
-                    string logPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "freedive_error.log");
+                    string logPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "spacedive_error.log");
                     File.AppendAllText(logPath, DateTime.Now.ToString("o") + " [UI] " + e.Exception + "\r\n", Encoding.UTF8);
                 }
                 catch { }
@@ -1522,7 +1522,7 @@ namespace FreedivePrism
             {
                 try
                 {
-                    string logPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "freedive_error.log");
+                    string logPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "spacedive_error.log");
                     File.AppendAllText(logPath, DateTime.Now.ToString("o") + " [DOMAIN] " + e.ExceptionObject + "\r\n", Encoding.UTF8);
                 }
                 catch { }
@@ -1555,12 +1555,12 @@ namespace FreedivePrism
             }
 
             bool createdNew;
-            using (Mutex singleInstance = new Mutex(true, "Local\\FreedivePrismWindowsOverlay", out createdNew))
+            using (Mutex singleInstance = new Mutex(true, "Local\\SpacedivePrismWindowsOverlay", out createdNew))
             {
                 if (!createdNew) return 0;
                 BuddyModel model = new BuddyModel();
                 model.Mode = "background";
-                FreedivePopoverForm popover = new FreedivePopoverForm(model, startHidden, runDemo);
+                SpacedivePopoverForm popover = new SpacedivePopoverForm(model, startHidden, runDemo);
                 Application.Run(popover);
             }
             return 0;
@@ -1661,7 +1661,7 @@ namespace FreedivePrism
                     DrawSoftOrb(gb, 980 * s, 680 * s, 330 * s, Color.FromArgb(135, 6, 148, 162));
 
                     RectangleF winRect = new RectangleF(54 * s, 68 * s, 820 * s, 740 * s);
-                    using (GraphicsPath wp = FreediveOverlayWindow.RoundedRect(winRect, 8 * s))
+                    using (GraphicsPath wp = SpacediveOverlayWindow.RoundedRect(winRect, 8 * s))
                     {
                         using (SolidBrush wb = new SolidBrush(Color.FromArgb(240, 11, 17, 31))) gb.FillPath(wb, wp);
                         using (Pen wpen = new Pen(Color.FromArgb(34, 255, 255, 255), 1.0f * s)) gb.DrawPath(wpen, wp);
@@ -1671,17 +1671,17 @@ namespace FreedivePrism
                     using (Font fCap = new Font("Segoe UI", 12.0f * s, FontStyle.Regular, GraphicsUnit.Pixel))
                     using (SolidBrush cb = new SolidBrush(Color.FromArgb(215, 203, 213, 225)))
                     {
-                        gb.DrawString("Antigravity \u2014 D:\\hermes\\freedive \u2014 Native x64 High-DPI Verification Stage", fCap, cb, 74 * s, 79 * s);
+                        gb.DrawString("Antigravity \u2014 D:\\hermes\\spacedive \u2014 Native x64 High-DPI Verification Stage", fCap, cb, 74 * s, 79 * s);
                         gb.DrawString("\u2500      \u25A1      \u2715", fCap, cb, 780 * s, 79 * s);
                     }
 
                     using (Font fCode = new Font("Consolas", 13.5f * s, FontStyle.Bold, GraphicsUnit.Pixel))
                     using (SolidBrush cb = new SolidBrush(Color.FromArgb(228, 219, 228, 245)))
                     {
-                        gb.DrawString("14  async def freedive_run_windows(goal: str, mode: str = \"background\"):", fCode, cb, 82 * s, 140 * s);
-                        gb.DrawString("15      client = await FreedivePrism.connect(\"ws://127.0.0.1:8765/v1/session\")", fCode, cb, 82 * s, 174 * s);
+                        gb.DrawString("14  async def spacedive_run_windows(goal: str, mode: str = \"background\"):", fCode, cb, 82 * s, 140 * s);
+                        gb.DrawString("15      client = await SpacedivePrism.connect(\"ws://127.0.0.1:8765/v1/session\")", fCode, cb, 82 * s, 174 * s);
                         gb.DrawString("16      frame  = await client.observe(wda_exclude_capture=True)", fCode, cb, 82 * s, 208 * s);
-                        gb.DrawString("17      target = frame.locate_uia(\"Run Freedive Verification\")", fCode, cb, 82 * s, 242 * s);
+                        gb.DrawString("17      target = frame.locate_uia(\"Run Spacedive Verification\")", fCode, cb, 82 * s, 242 * s);
                         gb.DrawString("18      return await client.act(target, spring=\"zeta=1.0\", kill=\"Esc x2\")", fCode, cb, 82 * s, 276 * s);
                     }
 
@@ -1708,12 +1708,12 @@ namespace FreedivePrism
                     m.Tip = new PointF(165 * s, 455 * s);
                     m.Connected = true;
                     m.Mode = "background";
-                    m.UpdateTask("Verify Freedive Windows 11 UIA flow", "active", null);
+                    m.UpdateTask("Verify Spacedive Windows 11 UIA flow", "active", null);
                     m.RecordStep("WDA_EXCLUDEFROMCAPTURE (0x11)");
                     m.RecordStep("3D Rostral Sonar UIA match");
                     m.RecordStep("Fast critically-damped glide (zeta=1.0)");
 
-                    m.FlyTo(445 * s, 275 * s, true, 2.0, "Diving: Run Freedive Verification");
+                    m.FlyTo(445 * s, 275 * s, true, 2.0, "Diving: Run Spacedive Verification");
                     m.ActiveFlight.StartTime = BuddyModel.Now - (m.ActiveFlight.Duration * 0.72);
 
                     Dictionary<string, object> hArgs = new Dictionary<string, object>();
@@ -1724,7 +1724,7 @@ namespace FreedivePrism
                     string unused;
                     for (int st = 0; st < 12; st++) m.Advance(new Point((int)(220 * s), (int)(440 * s)), out unused);
 
-                    using (FreediveOverlayWindow ov = new FreediveOverlayWindow(m, null))
+                    using (SpacediveOverlayWindow ov = new SpacediveOverlayWindow(m, null))
                     {
                         ov.RenderScene(g, new Rectangle(0, 0, w, h), backdrop, new Point(0, 0));
                     }
@@ -1732,7 +1732,7 @@ namespace FreedivePrism
                     LiquidGlass.DrawPelagicManta(g, new PointF(195 * s, 622 * s), 74.0f * s, 1.0f, 0.0f, 0.28, 0.75f, 0.0f, 0.0f, 1.15f, BuddyState.Listening, true, 1.2);
                     LiquidGlass.DrawPelagicManta(g, new PointF(505 * s, 622 * s), 74.0f * s, 1.0f, 0.0f, 0.35, 0.60f, 0.0f, 0.0f, 1.36f, BuddyState.Done, true, 1.2);
 
-                    using (FreedivePopoverForm pop = new FreedivePopoverForm(m, true, false))
+                    using (SpacedivePopoverForm pop = new SpacedivePopoverForm(m, true, false))
                     {
                         pop.SyncThumbImmediate("background");
                         GraphicsState gs = g.Save();

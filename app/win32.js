@@ -1,25 +1,15 @@
 "use strict";
 
 /**
- * Freedive — In-Process Native Win32 Interop & Non-Client Caption Shield via Koffi N-API.
- *
- * Eliminates the intermittent 22.5-DIP (45px @ 200% DPI) white Win32 non-client caption bar
- * and cursor/menu flicker on Windows 11 Electron 35+ transparent DirectComposition windows:
- * 1. Converts BrowserWindow GWL_STYLE from Electron's default frameless WS_OVERLAPPED | WS_MINIMIZEBOX
- *    (0x14020000) to pure WS_POPUP (0x80000000) with zero caption/border/frame bits.
- * 2. Keeps DWMWA_NCRENDERING_POLICY at DWMNCRP_USEWINDOWSTYLE (0) — NEVER DWMNCRP_DISABLED (1),
- *    which forces classic win32kfull!xxxDrawCaptionBar GDI white caption blits on focus/Alt+Space —
- *    and keeps SetWindowDisplayAffinity at WDA_NONE (0x0) to avoid Windows 11 udwm.dll swapchain bars.
- * 3. Installs an idempotent native GWLP_WNDPROC (-4) subclass that enforces pure WS_POPUP on
- *    WM_STYLECHANGING and short-circuits WM_NCCALCSIZE, WM_NCPAINT, WM_NCACTIVATE,
- *    WM_NCUAHDRAWCAPTION, WM_NCUAHDRAWFRAME, WM_MOUSEACTIVATE (for noActivate overlay),
- *    and WM_SYSCOMMAND SC_KEYMENU (Alt+Space).
+ * Spacedive — In-Process Native Win32 Interop, Non-Client Caption Shield,
+ * Pill-Scoped SetWindowRgn Lockout Guard, Win32 Job Object & 120Hz DWM Live PiP via Koffi N-API.
  */
 
 let koffiMod = null;
 let user32 = null;
 let dwmapi = null;
 let kernel32 = null;
+let gdi32 = null;
 
 let SetWindowDisplayAffinityFn = null;
 let GetWindowDisplayAffinityFn = null;
@@ -27,19 +17,38 @@ let GetWindowLongPtrWFn = null;
 let SetWindowLongPtrWFn = null;
 let SetLayeredWindowAttributesFn = null;
 let ShowWindowFn = null;
+let IsWindowFn = null;
+let SetWindowRgnFn = null;
 let CallWindowProcWFn = null;
 let SetWindowPosFn = null;
 let GetWindowRectFn = null;
 let GetClientRectFn = null;
 let ClientToScreenFn = null;
+
+let CreateRectRgnFn = null;
+let DeleteObjectFn = null;
+
 let DwmSetWindowAttributeFn = null;
 let DwmGetWindowAttributeFn = null;
 let DwmExtendFrameIntoClientAreaFn = null;
+let DwmRegisterThumbnailFn = null;
+let DwmUnregisterThumbnailFn = null;
+let DwmQueryThumbnailSourceSizeFn = null;
+let DwmUpdateThumbnailPropertiesFn = null;
+
 let RtlMoveMemoryReadFn = null;
 let RtlMoveMemoryWriteFn = null;
+let CreateJobObjectWFn = null;
+let SetInformationJobObjectFn = null;
+let AssignProcessToJobObjectFn = null;
+let OpenProcessFn = null;
+let CloseHandleFn = null;
 let WndProcProto = null;
 
 const subclassRegistry = new Map();
+const activeRegionByHwnd = new Map();
+const pipThumbRegistry = new Map();
+let processJobHandle = 0;
 
 const WDA_NONE = 0x00000000;
 const WDA_EXCLUDEFROMCAPTURE = 0x00000011;
@@ -107,6 +116,17 @@ const DWMWA_COLOR_NONE = 0xFFFFFFFE;
 const DWMWA_SYSTEMBACKDROP_TYPE = 38;
 const DWMSBT_NONE = 1;
 
+const DWM_TNP_RECTDESTINATION = 0x00000001;
+const DWM_TNP_RECTSOURCE = 0x00000002;
+const DWM_TNP_OPACITY = 0x00000004;
+const DWM_TNP_VISIBLE = 0x00000008;
+const DWM_TNP_SOURCECLIENTAREAONLY = 0x00000010;
+
+const JOB_OBJECT_EXTENDED_LIMIT_INFO_CLASS = 9;
+const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
+const PROCESS_TERMINATE = 0x0001;
+const PROCESS_SET_QUOTA = 0x0100;
+
 const STRIP_STYLE_MASK = (
   WS_CAPTION |
   WS_THICKFRAME |
@@ -132,9 +152,9 @@ function computePurePopupStyle(rawStyle) {
 
 function computeOverlayExStyle(rawExStyle, clickThrough = true) {
   let ex = (Number(rawExStyle) >>> 0) & ~STRIP_EXSTYLE_MASK;
-  ex = (ex | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) >>> 0;
+  ex = (ex | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED) >>> 0;
   if (clickThrough) {
-    ex = (ex | WS_EX_LAYERED | WS_EX_TRANSPARENT) >>> 0;
+    ex = (ex | WS_EX_TRANSPARENT) >>> 0;
   } else {
     ex = (ex & ~WS_EX_TRANSPARENT) >>> 0;
   }
@@ -143,7 +163,8 @@ function computeOverlayExStyle(rawExStyle, clickThrough = true) {
 
 function computePopoverExStyle(rawExStyle) {
   let ex = (Number(rawExStyle) >>> 0) & ~STRIP_EXSTYLE_MASK;
-  ex = (ex | WS_EX_TOOLWINDOW) >>> 0;
+  // Include WS_EX_LAYERED so SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE = 0x11) succeeds on popoverWin
+  ex = (ex | WS_EX_TOOLWINDOW | WS_EX_LAYERED) >>> 0;
   ex = (ex & ~(WS_EX_TRANSPARENT | WS_EX_NOACTIVATE)) >>> 0;
   return ex >>> 0;
 }
@@ -162,26 +183,40 @@ function initWin32() {
     user32 = koffiMod.load("user32.dll");
     dwmapi = koffiMod.load("dwmapi.dll");
     kernel32 = koffiMod.load("kernel32.dll");
+    gdi32 = koffiMod.load("gdi32.dll");
 
-    koffiMod.struct("FREEDIVE_RECT", {
+    const RectStruct = koffiMod.struct("SPACEDIVE_RECT", {
       left: "int32_t",
       top: "int32_t",
       right: "int32_t",
       bottom: "int32_t",
     });
-    koffiMod.struct("FREEDIVE_POINT", {
+    koffiMod.struct("SPACEDIVE_POINT", {
       x: "int32_t",
       y: "int32_t",
     });
-    koffiMod.struct("FREEDIVE_MARGINS", {
+    koffiMod.struct("SPACEDIVE_SIZE", {
+      cx: "int32_t",
+      cy: "int32_t",
+    });
+    koffiMod.struct("SPACEDIVE_MARGINS", {
       cxLeftWidth: "int32_t",
       cxRightWidth: "int32_t",
       cyTopHeight: "int32_t",
       cyBottomHeight: "int32_t",
     });
+    // dwmapi.h uses #include <pshpack1.h> (1-byte packing -> 45 bytes!)
+    koffiMod.pack("SPACEDIVE_DWM_THUMBNAIL_PROPERTIES", {
+      dwFlags: "uint32_t",
+      rcDestination: RectStruct,
+      rcSource: RectStruct,
+      opacity: "uint8_t",
+      fVisible: "int32_t",
+      fSourceClientAreaOnly: "int32_t",
+    }, 1);
 
     WndProcProto = koffiMod.proto(
-      "intptr_t __stdcall FreediveWndProc(uint64_t hWnd, uint32_t uMsg, uintptr_t wParam, intptr_t lParam)"
+      "intptr_t __stdcall SpacediveWndProc(uint64_t hWnd, uint32_t uMsg, uintptr_t wParam, intptr_t lParam)"
     );
 
     SetWindowDisplayAffinityFn = user32.func("bool __stdcall SetWindowDisplayAffinity(uint64_t hWnd, uint32_t dwAffinity)");
@@ -190,15 +225,20 @@ function initWin32() {
     SetWindowLongPtrWFn = user32.func("intptr_t __stdcall SetWindowLongPtrW(uint64_t hWnd, int32_t nIndex, intptr_t dwNewLong)");
     SetLayeredWindowAttributesFn = user32.func("bool __stdcall SetLayeredWindowAttributes(uint64_t hWnd, uint32_t crKey, uint8_t bAlpha, uint32_t dwFlags)");
     ShowWindowFn = user32.func("bool __stdcall ShowWindow(uint64_t hWnd, int32_t nCmdShow)");
+    IsWindowFn = user32.func("bool __stdcall IsWindow(uint64_t hWnd)");
+    SetWindowRgnFn = user32.func("int32_t __stdcall SetWindowRgn(uint64_t hWnd, uint64_t hRgn, bool bRedraw)");
     CallWindowProcWFn = user32.func(
       "intptr_t __stdcall CallWindowProcW(intptr_t lpPrevWndFunc, uint64_t hWnd, uint32_t uMsg, uintptr_t wParam, intptr_t lParam)"
     );
     SetWindowPosFn = user32.func(
       "bool __stdcall SetWindowPos(uint64_t hWnd, uint64_t hWndInsertAfter, int32_t X, int32_t Y, int32_t cx, int32_t cy, uint32_t uFlags)"
     );
-    GetWindowRectFn = user32.func("bool __stdcall GetWindowRect(uint64_t hWnd, _Out_ FREEDIVE_RECT *lpRect)");
-    GetClientRectFn = user32.func("bool __stdcall GetClientRect(uint64_t hWnd, _Out_ FREEDIVE_RECT *lpRect)");
-    ClientToScreenFn = user32.func("bool __stdcall ClientToScreen(uint64_t hWnd, _Inout_ FREEDIVE_POINT *lpPoint)");
+    GetWindowRectFn = user32.func("bool __stdcall GetWindowRect(uint64_t hWnd, _Out_ SPACEDIVE_RECT *lpRect)");
+    GetClientRectFn = user32.func("bool __stdcall GetClientRect(uint64_t hWnd, _Out_ SPACEDIVE_RECT *lpRect)");
+    ClientToScreenFn = user32.func("bool __stdcall ClientToScreen(uint64_t hWnd, _Inout_ SPACEDIVE_POINT *lpPoint)");
+
+    CreateRectRgnFn = gdi32.func("uint64_t __stdcall CreateRectRgn(int32_t x1, int32_t y1, int32_t x2, int32_t y2)");
+    DeleteObjectFn = gdi32.func("bool __stdcall DeleteObject(uint64_t ho)");
 
     DwmSetWindowAttributeFn = dwmapi.func(
       "int __stdcall DwmSetWindowAttribute(uint64_t hwnd, uint32_t dwAttribute, const void *pvAttribute, uint32_t cbAttribute)"
@@ -207,7 +247,19 @@ function initWin32() {
       "int __stdcall DwmGetWindowAttribute(uint64_t hwnd, uint32_t dwAttribute, void *pvAttribute, uint32_t cbAttribute)"
     );
     DwmExtendFrameIntoClientAreaFn = dwmapi.func(
-      "int __stdcall DwmExtendFrameIntoClientArea(uint64_t hwnd, const FREEDIVE_MARGINS *pMarInset)"
+      "int __stdcall DwmExtendFrameIntoClientArea(uint64_t hwnd, const SPACEDIVE_MARGINS *pMarInset)"
+    );
+    DwmRegisterThumbnailFn = dwmapi.func(
+      "int __stdcall DwmRegisterThumbnail(uint64_t hwndDestination, uint64_t hwndSource, _Out_ uintptr_t *phThumbnailId)"
+    );
+    DwmUnregisterThumbnailFn = dwmapi.func(
+      "int __stdcall DwmUnregisterThumbnail(uintptr_t hThumbnailId)"
+    );
+    DwmQueryThumbnailSourceSizeFn = dwmapi.func(
+      "int __stdcall DwmQueryThumbnailSourceSize(uintptr_t hThumbnailId, _Out_ SPACEDIVE_SIZE *pSize)"
+    );
+    DwmUpdateThumbnailPropertiesFn = dwmapi.func(
+      "int __stdcall DwmUpdateThumbnailProperties(uintptr_t hThumbnailId, const SPACEDIVE_DWM_THUMBNAIL_PROPERTIES *ptnProperties)"
     );
 
     RtlMoveMemoryReadFn = kernel32.func(
@@ -216,10 +268,25 @@ function initWin32() {
     RtlMoveMemoryWriteFn = kernel32.func(
       "void __stdcall RtlMoveMemory(intptr_t Destination, const void *Source, uintptr_t Length)"
     );
+    CreateJobObjectWFn = kernel32.func(
+      "uint64_t __stdcall CreateJobObjectW(void *lpJobAttributes, const uint16_t *lpName)"
+    );
+    SetInformationJobObjectFn = kernel32.func(
+      "bool __stdcall SetInformationJobObject(uint64_t hJob, int32_t JobObjectInfoClass, const void *lpJobObjectInfo, uint32_t cbJobObjectInfoLength)"
+    );
+    AssignProcessToJobObjectFn = kernel32.func(
+      "bool __stdcall AssignProcessToJobObject(uint64_t hJob, uint64_t hProcess)"
+    );
+    OpenProcessFn = kernel32.func(
+      "uint64_t __stdcall OpenProcess(uint32_t dwDesiredAccess, bool bInheritHandle, uint32_t dwProcessId)"
+    );
+    CloseHandleFn = kernel32.func(
+      "bool __stdcall CloseHandle(uint64_t hObject)"
+    );
 
     return true;
   } catch (err) {
-    console.error("[Freedive Win32] Koffi load error:", err.message);
+    console.error("[Spacedive Win32] Koffi load error:", err.message);
     return false;
   }
 }
@@ -240,7 +307,6 @@ function readU32WindowLong(hwnd, index) {
 }
 
 function writeU32WindowLong(hwnd, index, u32Val) {
-  // Sign-extend 32-bit style value (e.g. 0x80000000 -> -2147483648) as expected by Win32 SetWindowLongPtrW(GWL_STYLE)
   const signed32 = Number(BigInt.asIntN(32, BigInt(u32Val >>> 0)));
   return SetWindowLongPtrWFn(hwnd, index, signed32);
 }
@@ -250,6 +316,10 @@ function setExcludeFromCapture(browserWindow, exclude) {
   const hwnd = readHwnd(browserWindow);
   if (!hwnd) return false;
   try {
+    const curEx = readU32WindowLong(hwnd, GWL_EXSTYLE);
+    if (exclude && (curEx & WS_EX_LAYERED) === 0) {
+      writeU32WindowLong(hwnd, GWL_EXSTYLE, (curEx | WS_EX_LAYERED) >>> 0);
+    }
     return Boolean(SetWindowDisplayAffinityFn(hwnd, exclude ? WDA_EXCLUDEFROMCAPTURE : WDA_NONE));
   } catch {
     return false;
@@ -258,8 +328,6 @@ function setExcludeFromCapture(browserWindow, exclude) {
 
 function applyCleanDwmAttributes(hwnd) {
   try {
-    // CRITICAL: Keep DWMNCRP_USEWINDOWSTYLE (0), NEVER DWMNCRP_DISABLED (1)!
-    // DWMNCRP_DISABLED forces win32kfull!xxxDrawCaptionBar legacy white GDI caption bars.
     DwmSetWindowAttributeFn(hwnd, DWMWA_NCRENDERING_POLICY, u32Buf(DWMNCRP_USEWINDOWSTYLE), 4);
     DwmSetWindowAttributeFn(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, u32Buf(DWMWCP_DONOTROUND), 4);
     DwmSetWindowAttributeFn(hwnd, DWMWA_BORDER_COLOR, u32Buf(DWMWA_COLOR_NONE), 4);
@@ -297,18 +365,14 @@ function ensureWndProcSubclass(hwnd, options) {
   const wndProc = (hWnd, uMsg, wParam, lParam) => {
     switch (uMsg >>> 0) {
       case WM_NCCALCSIZE:
-        // Client area === 100% of window rect (0px non-client top/border forever)
         return 0;
 
       case WM_NCPAINT:
       case WM_NCUAHDRAWCAPTION:
       case WM_NCUAHDRAWFRAME:
-        // Suppress all Win32 & uxtheme non-client frame/caption drawing
         return 0;
 
       case WM_NCACTIVATE:
-        // Return TRUE (1) directly without calling Chromium OnNCActivate -> DefWindowProcW,
-        // preventing the 22.5-DIP white caption blit while allowing normal focus/blur transitions.
         return 1;
 
       case WM_MOUSEACTIVATE:
@@ -320,7 +384,6 @@ function ensureWndProcSubclass(hwnd, options) {
       case WM_SETTEXT:
       case WM_SETICON:
         if (state.noActivate) {
-          // DefWindowProcW(WM_SETTEXT / WM_SETICON) invokes win32kfull!xxxRedrawTitle; overlay has no title.
           return 1;
         }
         break;
@@ -328,7 +391,6 @@ function ensureWndProcSubclass(hwnd, options) {
       case WM_SYSCOMMAND: {
         const sc = Number(BigInt(wParam) & 0xFFF0n);
         if (sc === SC_KEYMENU) {
-          // Alt+Space is Freedive's global hotkey; never trigger Win32 system caption menu bar!
           return 0;
         }
         if (state.noActivate && (sc === SC_MINIMIZE || sc === SC_MAXIMIZE)) {
@@ -351,7 +413,7 @@ function ensureWndProcSubclass(hwnd, options) {
           } else if (idx === GWL_EXSTYLE) {
             RtlMoveMemoryReadFn(styleBuf, lParam, 8);
             const proposedEx = styleBuf.readUInt32LE(4);
-            let sanitizedEx = (proposedEx & ~STRIP_EXSTYLE_MASK) | WS_EX_TOOLWINDOW;
+            let sanitizedEx = (proposedEx & ~STRIP_EXSTYLE_MASK) | WS_EX_TOOLWINDOW | WS_EX_LAYERED;
             if (state.noActivate) {
               sanitizedEx |= WS_EX_NOACTIVATE;
             }
@@ -368,6 +430,14 @@ function ensureWndProcSubclass(hwnd, options) {
       case WM_NCDESTROY: {
         const prev = state.origWndProc;
         subclassRegistry.delete(hwnd);
+        activeRegionByHwnd.delete(hwnd);
+        const pipEntry = pipThumbRegistry.get(hwnd);
+        if (pipEntry && pipEntry.thumbId) {
+          try {
+            DwmUnregisterThumbnailFn(pipEntry.thumbId);
+          } catch {}
+          pipThumbRegistry.delete(hwnd);
+        }
         if (prev) {
           try {
             SetWindowLongPtrWFn(hWnd, GWLP_WNDPROC, prev);
@@ -406,16 +476,11 @@ function ensureWndProcSubclass(hwnd, options) {
     subclassRegistry.set(hwnd, state);
     return true;
   } catch (err) {
-    console.error("[Freedive Win32] WNDPROC subclass error:", err ? err.message : err);
+    console.error("[Spacedive Win32] WNDPROC subclass error:", err ? err.message : err);
     return false;
   }
 }
 
-/**
- * Installs the full pure-WS_POPUP + clean DWM + native GWLP_WNDPROC non-client caption shield
- * on either overlayWin ({ clickThrough: true, noActivate: true }) or popoverWin ({ clickThrough: false, noActivate: false }).
- * Idempotent: avoids redundant SWP_FRAMECHANGED calls so windows and cursors never flicker.
- */
 function installFramelessPopupShield(browserWindow, options = {}) {
   if (!initWin32()) return { ok: false, reason: "win32_unavailable" };
   const hwnd = readHwnd(browserWindow);
@@ -524,12 +589,43 @@ function getWindowDiagnostics(browserWindow) {
   }
 }
 
+function applyOverlayRegionInternal(hwnd, hitRect, scaleFactor = 1) {
+  if (!SetWindowRgnFn || !CreateRectRgnFn || !DeleteObjectFn) return false;
+  if (!hitRect || !(Number(hitRect.w) > 0) || !(Number(hitRect.h) > 0)) {
+    if (activeRegionByHwnd.has(hwnd)) {
+      SetWindowRgnFn(hwnd, 0, true);
+      activeRegionByHwnd.delete(hwnd);
+    }
+    return true;
+  }
+  const sf = hitRect.isPhysical ? 1 : Math.max(1, Number(scaleFactor) || 1);
+  const left = Math.max(0, Math.floor(Number(hitRect.x || 0) * sf));
+  const top = Math.max(0, Math.floor(Number(hitRect.y || 0) * sf));
+  const right = Math.max(left + 1, Math.ceil((Number(hitRect.x || 0) + Number(hitRect.w)) * sf));
+  const bottom = Math.max(top + 1, Math.ceil((Number(hitRect.y || 0) + Number(hitRect.h)) * sf));
+  const key = `${left},${top},${right},${bottom}`;
+  if (activeRegionByHwnd.get(hwnd) === key) {
+    return true;
+  }
+  const hrgn = CreateRectRgnFn(left, top, right, bottom);
+  if (!hrgn) return false;
+  const ok = SetWindowRgnFn(hwnd, hrgn, true);
+  if (ok) {
+    // Win32 owns hrgn after a successful SetWindowRgn call; never call DeleteObject(hrgn) here!
+    activeRegionByHwnd.set(hwnd, key);
+    return true;
+  }
+  DeleteObjectFn(hrgn);
+  return false;
+}
+
 /**
- * Pure Win32 click-through toggle that replaces Electron's BrowserWindow.setIgnoreMouseEvents().
- * Electron's C++ NativeWindowViews::SetIgnoreMouseEvents() calls DwmExtendFrameIntoClientArea({-1})
- * on every toggle, which re-arms the Windows 11 udwm.dll 45px white top caption bar!
+ * Pure Win32 click-through toggle + Pill-Scoped SetWindowRgn Desktop-Lockout Guard.
+ * When clickThrough === false and hitRect is supplied, SetWindowRgn restricts hit-testing strictly
+ * to the interactive pill rectangle so the rest of the desktop can NEVER be click-locked.
+ * When clickThrough === true, immediately restores SetWindowRgn(hwnd, 0, true) + WS_EX_TRANSPARENT.
  */
-function setOverlayClickThrough(browserWindow, clickThrough = true) {
+function setOverlayClickThrough(browserWindow, clickThrough = true, hitRect = null, scaleFactor = 1) {
   if (!initWin32()) return false;
   const hwnd = readHwnd(browserWindow);
   if (!hwnd) return false;
@@ -540,10 +636,25 @@ function setOverlayClickThrough(browserWindow, clickThrough = true) {
     if (curStyle !== targetStyle) {
       writeU32WindowLong(hwnd, GWL_STYLE, targetStyle);
     }
-    const curEx = readU32WindowLong(hwnd, GWL_EXSTYLE);
-    const targetEx = computeOverlayExStyle(curEx, Boolean(clickThrough)) | WS_EX_LAYERED;
-    if ((curEx >>> 0) !== (targetEx >>> 0)) {
-      writeU32WindowLong(hwnd, GWL_EXSTYLE, targetEx >>> 0);
+
+    const passthrough = Boolean(clickThrough);
+    if (passthrough) {
+      if (activeRegionByHwnd.has(hwnd)) {
+        SetWindowRgnFn(hwnd, 0, true);
+        activeRegionByHwnd.delete(hwnd);
+      }
+      const curEx = readU32WindowLong(hwnd, GWL_EXSTYLE);
+      const targetEx = computeOverlayExStyle(curEx, true) | WS_EX_LAYERED;
+      if ((curEx >>> 0) !== (targetEx >>> 0)) {
+        writeU32WindowLong(hwnd, GWL_EXSTYLE, targetEx >>> 0);
+      }
+    } else {
+      applyOverlayRegionInternal(hwnd, hitRect, scaleFactor);
+      const curEx = readU32WindowLong(hwnd, GWL_EXSTYLE);
+      const targetEx = computeOverlayExStyle(curEx, false) | WS_EX_LAYERED;
+      if ((curEx >>> 0) !== (targetEx >>> 0)) {
+        writeU32WindowLong(hwnd, GWL_EXSTYLE, targetEx >>> 0);
+      }
     }
     return true;
   } catch {
@@ -551,10 +662,6 @@ function setOverlayClickThrough(browserWindow, clickThrough = true) {
   }
 }
 
-/**
- * Pure Win32 layered alpha setter replacing BrowserWindow.setOpacity() during screenshot cloaking,
- * so Chromium never strips WS_EX_LAYERED or resets DWM non-client margins when returning to alpha=255.
- */
 function setOverlayAlpha(browserWindow, alphaByte) {
   if (!initWin32()) return false;
   const hwnd = readHwnd(browserWindow);
@@ -577,9 +684,168 @@ function syncOverlayClickThroughStyle(browserWindow, clickThrough = true) {
 }
 
 /**
- * Fail-safe guardian used by main.js if FreediveVoiceSync.exe exits while an Antigravity
- * window was in Smart Background Park during a minimized Voice Mode call.
+ * Ensures a kernel Win32 Job Object with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE exists for this Electron
+ * main process and assigns child processes (bridgeProc, voiceSyncProc) so they never orphan on crash.
  */
+function ensureKillOnCloseJob() {
+  if (processJobHandle) return processJobHandle;
+  if (!initWin32() || !CreateJobObjectWFn || !SetInformationJobObjectFn) return 0;
+  try {
+    const hJob = CreateJobObjectWFn(null, null);
+    if (!hJob) return 0;
+    const infoSize = process.arch === "ia32" ? 112 : 144;
+    const jobBuf = Buffer.alloc(infoSize, 0);
+    // BasicLimitInformation.LimitFlags sits at byte offset 16 (after two 8-byte LARGE_INTEGERs)
+    jobBuf.writeUInt32LE(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, 16);
+    const ok = SetInformationJobObjectFn(hJob, JOB_OBJECT_EXTENDED_LIMIT_INFO_CLASS, jobBuf, infoSize);
+    if (!ok) {
+      CloseHandleFn(hJob);
+      return 0;
+    }
+    processJobHandle = hJob;
+    return processJobHandle;
+  } catch {
+    return 0;
+  }
+}
+
+function assignPidToJob(pid) {
+  const numPid = Number(pid) >>> 0;
+  if (!numPid) return false;
+  const hJob = ensureKillOnCloseJob();
+  if (!hJob || !OpenProcessFn || !AssignProcessToJobObjectFn || !CloseHandleFn) return false;
+  let hProc = 0;
+  try {
+    hProc = OpenProcessFn(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, numPid);
+    if (!hProc) return false;
+    return Boolean(AssignProcessToJobObjectFn(hJob, hProc));
+  } catch {
+    return false;
+  } finally {
+    if (hProc) {
+      try {
+        CloseHandleFn(hProc);
+      } catch {}
+    }
+  }
+}
+
+function assignProcessToJob(childProc) {
+  if (!childProc || !childProc.pid) return false;
+  return assignPidToJob(childProc.pid);
+}
+
+/**
+ * 0% CPU 120Hz Live DWM Thumbnail PiP compositor for occluded/background target windows inside popoverWin.
+ */
+function unregisterPipThumbnail(destBrowserWindow) {
+  if (!initWin32()) return false;
+  const destHwnd = typeof destBrowserWindow === "number" ? destBrowserWindow : readHwnd(destBrowserWindow);
+  if (!destHwnd) return false;
+  const entry = pipThumbRegistry.get(destHwnd);
+  if (!entry) return true;
+  pipThumbRegistry.delete(destHwnd);
+  if (entry.thumbId && DwmUnregisterThumbnailFn) {
+    try {
+      DwmUnregisterThumbnailFn(entry.thumbId);
+    } catch {}
+  }
+  return true;
+}
+
+function updatePipThumbnail(destBrowserWindow, sourceHwnd, destDipRect, options = {}) {
+  if (!initWin32() || !DwmRegisterThumbnailFn || !DwmUpdateThumbnailPropertiesFn) return false;
+  const destHwnd = readHwnd(destBrowserWindow);
+  if (!destHwnd) return false;
+
+  const srcHwnd = Number(sourceHwnd) || 0;
+  const wantVisible = Boolean(options.visible) && Boolean(destDipRect) && Number(destDipRect.w) > 8 && Number(destDipRect.h) > 8;
+
+  if (!srcHwnd || options.unregister || (IsWindowFn && !IsWindowFn(srcHwnd)) || srcHwnd === destHwnd) {
+    unregisterPipThumbnail(destHwnd);
+    return false;
+  }
+
+  let entry = pipThumbRegistry.get(destHwnd);
+  if (entry && entry.srcHwnd !== srcHwnd) {
+    unregisterPipThumbnail(destHwnd);
+    entry = null;
+  }
+
+  if (!wantVisible) {
+    if (entry && entry.thumbId) {
+      try {
+        DwmUpdateThumbnailPropertiesFn(entry.thumbId, {
+          dwFlags: DWM_TNP_VISIBLE,
+          rcDestination: { left: 0, top: 0, right: 0, bottom: 0 },
+          rcSource: { left: 0, top: 0, right: 0, bottom: 0 },
+          opacity: 255,
+          fVisible: 0,
+          fSourceClientAreaOnly: 1,
+        });
+      } catch {}
+    }
+    return true;
+  }
+
+  try {
+    if (!entry || !entry.thumbId) {
+      const outThumb = [0];
+      const hr = DwmRegisterThumbnailFn(destHwnd, srcHwnd, outThumb);
+      if (hr !== 0 || !outThumb[0]) return false;
+      entry = { thumbId: outThumb[0], srcHwnd };
+      pipThumbRegistry.set(destHwnd, entry);
+    }
+
+    const sf = Math.max(1, Number(options.scaleFactor) || 1);
+    const padPx = Math.round(3 * sf);
+    const slotLeft = Math.round(Number(destDipRect.x || 0) * sf) + padPx;
+    const slotTop = Math.round(Number(destDipRect.y || 0) * sf) + padPx;
+    const slotW = Math.max(16, Math.round(Number(destDipRect.w || 0) * sf) - padPx * 2);
+    const slotH = Math.max(16, Math.round(Number(destDipRect.h || 0) * sf) - padPx * 2);
+
+    let dstLeft = slotLeft;
+    let dstTop = slotTop;
+    let dstRight = slotLeft + slotW;
+    let dstBottom = slotTop + slotH;
+
+    if (DwmQueryThumbnailSourceSizeFn) {
+      const srcSize = { cx: 0, cy: 0 };
+      const qhr = DwmQueryThumbnailSourceSizeFn(entry.thumbId, srcSize);
+      if (qhr === 0 && srcSize.cx > 0 && srcSize.cy > 0) {
+        const scale = Math.min(slotW / srcSize.cx, slotH / srcSize.cy);
+        const fitW = Math.max(16, Math.round(srcSize.cx * scale));
+        const fitH = Math.max(16, Math.round(srcSize.cy * scale));
+        dstLeft = slotLeft + Math.round((slotW - fitW) * 0.5);
+        dstTop = slotTop + Math.round((slotH - fitH) * 0.5);
+        dstRight = dstLeft + fitW;
+        dstBottom = dstTop + fitH;
+      }
+    }
+
+    const hrUpd = DwmUpdateThumbnailPropertiesFn(entry.thumbId, {
+      dwFlags:
+        DWM_TNP_RECTDESTINATION |
+        DWM_TNP_OPACITY |
+        DWM_TNP_VISIBLE |
+        DWM_TNP_SOURCECLIENTAREAONLY,
+      rcDestination: {
+        left: dstLeft,
+        top: dstTop,
+        right: dstRight,
+        bottom: dstBottom,
+      },
+      rcSource: { left: 0, top: 0, right: 0, bottom: 0 },
+      opacity: 255,
+      fVisible: 1,
+      fSourceClientAreaOnly: options.clientAreaOnly === false ? 0 : 1,
+    });
+    return hrUpd === 0;
+  } catch {
+    return false;
+  }
+}
+
 function restoreParkedExternalWindow(hwndNum, origExStyle, reMinimize = true) {
   if (!initWin32()) return false;
   const hwnd = Number(hwndNum) || 0;
@@ -587,6 +853,15 @@ function restoreParkedExternalWindow(hwndNum, origExStyle, reMinimize = true) {
   try {
     SetLayeredWindowAttributesFn(hwnd, 0, 255, 0x2);
     writeU32WindowLong(hwnd, GWL_EXSTYLE, (Number(origExStyle) >>> 0) & ~(WS_EX_TRANSPARENT | WS_EX_LAYERED));
+    SetWindowPosFn(
+      hwnd,
+      0,
+      0,
+      0,
+      0,
+      0,
+      SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED
+    );
     if (reMinimize) {
       ShowWindowFn(hwnd, 6); // SW_MINIMIZE
     }
@@ -611,7 +886,6 @@ function hardenOverlayPopup(browserWindow, options = {}) {
       reason: (res && res.reason) || "invalid_hwnd",
     };
   }
-  // Keep WDA_NONE on Windows 11 transparent DirectComposition surfaces and use opacity auto-cloak during screenshots
   return {
     ...res,
     captureExcluded: false,
@@ -651,6 +925,11 @@ module.exports = {
   installFramelessPopupShield,
   setOverlayClickThrough,
   setOverlayAlpha,
+  ensureKillOnCloseJob,
+  assignPidToJob,
+  assignProcessToJob,
+  updatePipThumbnail,
+  unregisterPipThumbnail,
   restoreParkedExternalWindow,
   getWindowDiagnostics,
   syncOverlayClickThroughStyle,

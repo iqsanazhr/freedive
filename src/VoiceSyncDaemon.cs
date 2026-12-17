@@ -10,7 +10,7 @@ using System.Threading;
 using System.Windows;
 using System.Windows.Automation;
 
-namespace Freedive
+namespace Spacedive
 {
     internal enum EDataFlow { eRender = 0, eCapture = 1, eAll = 2 }
     internal enum ERole { eConsole = 0, eMultimedia = 1, eCommunications = 2 }
@@ -114,11 +114,39 @@ namespace Freedive
         public ushort cbSize;
     }
 
+    internal static class ComReleaseHelper
+    {
+        public static void Release<T>(ref T obj) where T : class
+        {
+            T cur = obj;
+            obj = null;
+            if (cur != null)
+            {
+                try
+                {
+                    if (Marshal.IsComObject(cur))
+                        Marshal.ReleaseComObject(cur);
+                }
+                catch { }
+            }
+        }
+    }
+
     /// <summary>
-    /// Shared-mode WASAPI 3-band analyzer + optional 16kHz mono PCM resampler for live user microphone STT.
+    /// Zero-allocation shared-mode WASAPI 3-band analyzer with on-demand start/stop lifecycle.
+    /// Converts IEEE-754 float32 / PCM16 samples directly in-place without heap allocations.
     /// </summary>
     internal sealed class SharedBandAnalyzer : IDisposable
     {
+        [StructLayout(LayoutKind.Explicit)]
+        private struct FloatIntUnion
+        {
+            [FieldOffset(0)]
+            public int Bits;
+            [FieldOffset(0)]
+            public float Value;
+        }
+
         private IAudioClient _client;
         private IAudioCaptureClient _capture;
         private int _channels;
@@ -128,23 +156,45 @@ namespace Freedive
         private float _lpLow;
         private float _lpMid;
         private double _resamplePhase;
+        private bool _active;
 
         public float BandLow;
         public float BandMid;
         public float BandHigh;
         public float Rms;
 
+        public bool IsActive
+        {
+            get { return _active && _capture != null; }
+        }
+
+        public static float Int32BitsToSingle(int bits)
+        {
+            if (bits == 0) return 0f;
+            FloatIntUnion u;
+            u.Value = 0f;
+            u.Bits = bits;
+            return u.Value;
+        }
+
         public bool Init(IMMDevice dev, bool loopback)
         {
+            StopAndRelease();
+            if (dev == null) return false;
+            IntPtr fmtPtr = IntPtr.Zero;
             try
             {
                 Guid iidClient = typeof(IAudioClient).GUID;
                 object obj;
-                if (dev.Activate(ref iidClient, 0x17, IntPtr.Zero, out obj) != 0 || obj == null) return false;
+                if (dev.Activate(ref iidClient, 0x17, IntPtr.Zero, out obj) != 0 || obj == null)
+                    return false;
                 _client = (IAudioClient)obj;
 
-                IntPtr fmtPtr;
-                if (_client.GetMixFormat(out fmtPtr) != 0 || fmtPtr == IntPtr.Zero) return false;
+                if (_client.GetMixFormat(out fmtPtr) != 0 || fmtPtr == IntPtr.Zero)
+                {
+                    StopAndRelease();
+                    return false;
+                }
                 WAVEFORMATEX wfx = (WAVEFORMATEX)Marshal.PtrToStructure(fmtPtr, typeof(WAVEFORMATEX));
                 _channels = Math.Max(1, (int)wfx.nChannels);
                 _sampleRate = Math.Max(8000, (int)wfx.nSamplesPerSec);
@@ -154,23 +204,67 @@ namespace Freedive
                 uint flags = loopback ? 0x00020000u : 0u;
                 int hr = _client.Initialize(0, flags, 500000, 0, fmtPtr, IntPtr.Zero); // 50ms shared buffer
                 Marshal.FreeCoTaskMem(fmtPtr);
-                if (hr != 0) return false;
+                fmtPtr = IntPtr.Zero;
+                if (hr != 0)
+                {
+                    StopAndRelease();
+                    return false;
+                }
 
                 Guid iidCap = typeof(IAudioCaptureClient).GUID;
                 object capObj;
-                if (_client.GetService(ref iidCap, out capObj) != 0 || capObj == null) return false;
+                if (_client.GetService(ref iidCap, out capObj) != 0 || capObj == null)
+                {
+                    StopAndRelease();
+                    return false;
+                }
                 _capture = (IAudioCaptureClient)capObj;
-                return _client.Start() == 0;
+                if (_client.Start() != 0)
+                {
+                    StopAndRelease();
+                    return false;
+                }
+                _lpLow = 0f;
+                _lpMid = 0f;
+                _resamplePhase = 0.0;
+                _active = true;
+                return true;
             }
             catch
             {
+                if (fmtPtr != IntPtr.Zero)
+                {
+                    try { Marshal.FreeCoTaskMem(fmtPtr); } catch { }
+                }
+                StopAndRelease();
                 return false;
             }
         }
 
-        public void DrainAndMeasure(List<short> out16kPcm)
+        private float ReadSampleInPlace(IntPtr fp)
         {
-            if (_capture == null) return;
+            float s = 0f;
+            if (_isFloat)
+            {
+                int bits = Marshal.ReadInt32(fp);
+                s = Int32BitsToSingle(bits);
+            }
+            else if (_bytesPerSample == 2)
+            {
+                s = Marshal.ReadInt16(fp) * (1.0f / 32768.0f);
+            }
+            else if (_bytesPerSample == 4)
+            {
+                s = Marshal.ReadInt32(fp) * (1.0f / 2147483648.0f);
+            }
+            if (float.IsNaN(s) || float.IsInfinity(s))
+                return 0f;
+            return s;
+        }
+
+        public bool DrainAndMeasure(List<short> out16kPcm)
+        {
+            if (!_active || _capture == null) return false;
             try
             {
                 double sumSq = 0, sumLow = 0, sumMid = 0, sumHigh = 0;
@@ -179,12 +273,21 @@ namespace Freedive
                 uint packetFrames;
                 int guard = 0;
 
-                while (_capture.GetNextPacketSize(out packetFrames) == 0 && packetFrames > 0 && guard++ < 24)
+                int hrNext = _capture.GetNextPacketSize(out packetFrames);
+                if (hrNext != 0)
+                {
+                    // Device invalidated / disconnected (e.g., AUDCLNT_E_DEVICE_INVALIDATED)
+                    StopAndRelease();
+                    return false;
+                }
+
+                while (packetFrames > 0 && guard++ < 24)
                 {
                     IntPtr dataPtr;
                     uint numFrames, flags;
                     ulong devPos, qpcPos;
-                    if (_capture.GetBuffer(out dataPtr, out numFrames, out flags, out devPos, out qpcPos) != 0) break;
+                    if (_capture.GetBuffer(out dataPtr, out numFrames, out flags, out devPos, out qpcPos) != 0)
+                        break;
 
                     bool silent = (flags & 0x2) != 0;
                     int nFrames = (int)numFrames;
@@ -195,22 +298,13 @@ namespace Freedive
                         while (_resamplePhase < nFrames)
                         {
                             int fIdx = (int)_resamplePhase;
-                            float s = 0f;
-                            if (!silent && dataPtr != IntPtr.Zero)
-                            {
-                                IntPtr fp = IntPtr.Add(dataPtr, fIdx * frameStride);
-                                if (_isFloat)
-                                {
-                                    int bits = Marshal.ReadInt32(fp);
-                                    s = bits != 0 ? BitConverter.ToSingle(BitConverter.GetBytes(bits), 0) : 0f;
-                                }
-                                else if (_bytesPerSample == 2)
-                                {
-                                    s = Marshal.ReadInt16(fp) / 32768f;
-                                }
-                                if (float.IsNaN(s) || float.IsInfinity(s)) s = 0f;
-                            }
-                            int pcm16 = (int)Math.Round(Math.Max(-1f, Math.Min(1f, s * 1.35f)) * 32767f);
+                            float s = (!silent && dataPtr != IntPtr.Zero)
+                                ? ReadSampleInPlace(IntPtr.Add(dataPtr, fIdx * frameStride))
+                                : 0f;
+                            float boosted = s * 1.35f;
+                            if (boosted > 1f) boosted = 1f;
+                            else if (boosted < -1f) boosted = -1f;
+                            int pcm16 = (int)Math.Round(boosted * 32767f);
                             out16kPcm.Add((short)pcm16);
                             _resamplePhase += step16k;
                         }
@@ -223,18 +317,7 @@ namespace Freedive
                         int frameStep = Math.Max(1, nFrames / 240);
                         for (int f = 0; f < nFrames; f += frameStep)
                         {
-                            float s = 0f;
-                            IntPtr fp = IntPtr.Add(dataPtr, f * frameStride);
-                            if (_isFloat)
-                            {
-                                int bits = Marshal.ReadInt32(fp);
-                                s = bits != 0 ? BitConverter.ToSingle(BitConverter.GetBytes(bits), 0) : 0f;
-                            }
-                            else if (_bytesPerSample == 2)
-                            {
-                                s = Marshal.ReadInt16(fp) / 32768f;
-                            }
-                            if (float.IsNaN(s) || float.IsInfinity(s)) s = 0f;
+                            float s = ReadSampleInPlace(IntPtr.Add(dataPtr, f * frameStride));
 
                             _lpLow += 0.06f * (s - _lpLow);
                             _lpMid += 0.30f * (s - _lpMid);
@@ -251,6 +334,11 @@ namespace Freedive
                     }
 
                     _capture.ReleaseBuffer(numFrames);
+                    if (_capture.GetNextPacketSize(out packetFrames) != 0)
+                    {
+                        StopAndRelease();
+                        return false;
+                    }
                 }
 
                 if (bandSamples > 0)
@@ -267,13 +355,40 @@ namespace Freedive
                     BandMid *= 0.72f;
                     BandHigh *= 0.72f;
                 }
+                return true;
+            }
+            catch
+            {
+                StopAndRelease();
+                return false;
+            }
+        }
+
+        public void StopAndRelease()
+        {
+            _active = false;
+            Rms = 0f;
+            BandLow = 0f;
+            BandMid = 0f;
+            BandHigh = 0f;
+            _lpLow = 0f;
+            _lpMid = 0f;
+            try
+            {
+                if (_client != null)
+                {
+                    try { _client.Stop(); } catch { }
+                    try { _client.Reset(); } catch { }
+                }
             }
             catch { }
+            ComReleaseHelper.Release(ref _capture);
+            ComReleaseHelper.Release(ref _client);
         }
 
         public void Dispose()
         {
-            try { if (_client != null) _client.Stop(); } catch { }
+            StopAndRelease();
         }
     }
 
@@ -367,11 +482,23 @@ namespace Freedive
         public const uint SWP_FRAMECHANGED = 0x0020u;
         public static readonly IntPtr HWND_BOTTOM = new IntPtr(1);
 
+        public const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000u;
+        public const uint STILL_ACTIVE = 259u;
+
+        [DllImport("user32.dll")]
+        public static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
+
+        [DllImport("user32.dll")]
+        public static extern bool SetProcessDPIAware();
+
         [DllImport("user32.dll")]
         public static extern bool IsIconic(IntPtr hWnd);
 
         [DllImport("user32.dll")]
         public static extern bool IsWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern bool IsWindowVisible(IntPtr hWnd);
 
         [DllImport("user32.dll")]
         public static extern IntPtr GetForegroundWindow();
@@ -399,6 +526,18 @@ namespace Freedive
 
         [DllImport("user32.dll")]
         public static extern bool GetWindowPlacement(IntPtr hWnd, ref WINDOWPLACEMENT lpwndpl);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool CloseHandle(IntPtr hObject);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern bool QueryFullProcessImageNameW(IntPtr hProcess, uint dwFlags, StringBuilder lpExeName, ref uint lpdwSize);
     }
 
     internal static class VoiceSyncProgram
@@ -410,8 +549,9 @@ namespace Freedive
         private static volatile bool VoiceMicMuted = false;
         private static volatile bool ShouldExit = false;
 
+        private static readonly object PidCacheLock = new object();
         private static readonly Dictionary<uint, bool> PidIsAliceCache = new Dictionary<uint, bool>();
-        private static DateTime _nextPidCacheClear = DateTime.UtcNow.AddSeconds(5);
+        private static DateTime _nextPidPruneUtc = DateTime.UtcNow.AddSeconds(30);
 
         private static void EmitJson(string jsonLine)
         {
@@ -425,6 +565,7 @@ namespace Freedive
                 catch
                 {
                     ShouldExit = true;
+                    SmartBackgroundParker.SignalShutdown();
                 }
             }
         }
@@ -450,86 +591,176 @@ namespace Freedive
             return sb.ToString().Trim();
         }
 
-        private static void WriteWav16kMono(string path, List<short> samples)
+        private static bool IsProcessAliveFast(uint pid)
         {
-            int dataBytes = samples.Count * 2;
-            using (var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.Read))
-            using (var bw = new BinaryWriter(fs))
+            if (pid == 0) return false;
+            IntPtr hProc = NativeWin32.OpenProcess(NativeWin32.PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+            if (hProc == IntPtr.Zero) return false;
+            try
             {
-                bw.Write(Encoding.ASCII.GetBytes("RIFF"));
-                bw.Write(36 + dataBytes);
-                bw.Write(Encoding.ASCII.GetBytes("WAVEfmt "));
-                bw.Write(16);
-                bw.Write((ushort)1); // PCM
-                bw.Write((ushort)1); // Mono
-                bw.Write(16000);
-                bw.Write(32000);
-                bw.Write((ushort)2);
-                bw.Write((ushort)16);
-                bw.Write(Encoding.ASCII.GetBytes("data"));
-                bw.Write(dataBytes);
-                for (int i = 0; i < samples.Count; i++)
+                uint code;
+                if (NativeWin32.GetExitCodeProcess(hProc, out code))
+                    return code == NativeWin32.STILL_ACTIVE;
+                return false;
+            }
+            finally
+            {
+                NativeWin32.CloseHandle(hProc);
+            }
+        }
+
+        private static bool CheckIsAlicePidUncached(uint pid)
+        {
+            if (pid == 0) return false;
+            IntPtr hProc = NativeWin32.OpenProcess(NativeWin32.PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+            if (hProc != IntPtr.Zero)
+            {
+                try
                 {
-                    bw.Write(samples[i]);
+                    var sb = new StringBuilder(512);
+                    uint sz = (uint)sb.Capacity;
+                    if (NativeWin32.QueryFullProcessImageNameW(hProc, 0, sb, ref sz) && sz > 0)
+                    {
+                        string exeName = Path.GetFileNameWithoutExtension(sb.ToString()).ToLowerInvariant();
+                        return exeName.Contains("antigravity") || exeName.StartsWith("agy-desktop");
+                    }
                 }
+                catch { }
+                finally
+                {
+                    NativeWin32.CloseHandle(hProc);
+                }
+            }
+
+            try
+            {
+                using (Process p = Process.GetProcessById((int)pid))
+                {
+                    string pn = (p.ProcessName ?? "").ToLowerInvariant();
+                    return pn.Contains("antigravity") || pn.StartsWith("agy-desktop");
+                }
+            }
+            catch
+            {
+                return false;
             }
         }
 
         private static bool IsAliceProcess(uint pid)
         {
             if (pid == 0) return false;
-            if (DateTime.UtcNow > _nextPidCacheClear)
-            {
-                PidIsAliceCache.Clear();
-                _nextPidCacheClear = DateTime.UtcNow.AddSeconds(5);
-            }
-            bool cached;
-            if (PidIsAliceCache.TryGetValue(pid, out cached)) return cached;
+            DateTime now = DateTime.UtcNow;
 
-            bool match = false;
-            try
+            lock (PidCacheLock)
             {
-                using (Process p = Process.GetProcessById((int)pid))
+                if (now >= _nextPidPruneUtc)
                 {
-                    string pn = (p.ProcessName ?? "").ToLowerInvariant();
-                    match = pn.Contains("antigravity") || pn.StartsWith("agy-desktop");
+                    _nextPidPruneUtc = now.AddSeconds(30);
+                    if (PidIsAliceCache.Count > 0)
+                    {
+                        var deadPids = new List<uint>();
+                        foreach (KeyValuePair<uint, bool> kv in PidIsAliceCache)
+                        {
+                            if (!IsProcessAliveFast(kv.Key))
+                                deadPids.Add(kv.Key);
+                        }
+                        for (int i = 0; i < deadPids.Count; i++)
+                        {
+                            PidIsAliceCache.Remove(deadPids[i]);
+                        }
+                    }
                 }
+
+                bool cached;
+                if (PidIsAliceCache.TryGetValue(pid, out cached))
+                    return cached;
             }
-            catch { }
-            PidIsAliceCache[pid] = match;
+
+            bool match = CheckIsAlicePidUncached(pid);
+            lock (PidCacheLock)
+            {
+                PidIsAliceCache[pid] = match;
+            }
             return match;
         }
 
-        private static float ReadAliceSessionPeak(IAudioSessionManager2 mgr2)
+        private static bool ReadAliceSessionPeak(IAudioSessionManager2 mgr2, out float peakOut)
         {
-            if (mgr2 == null) return 0f;
-            float maxPeak = 0f;
+            peakOut = 0f;
+            if (mgr2 == null) return false;
+            IAudioSessionEnumerator enumerator = null;
             try
             {
-                IAudioSessionEnumerator enumerator;
-                if (mgr2.GetSessionEnumerator(out enumerator) != 0 || enumerator == null) return 0f;
+                if (mgr2.GetSessionEnumerator(out enumerator) != 0 || enumerator == null)
+                    return false;
                 int count;
-                if (enumerator.GetCount(out count) != 0) return 0f;
+                if (enumerator.GetCount(out count) != 0)
+                    return false;
+
+                float maxPeak = 0f;
                 for (int i = 0; i < count; i++)
                 {
-                    IAudioSessionControl ctrl;
-                    if (enumerator.GetSession(i, out ctrl) != 0 || ctrl == null) continue;
-                    var ctrl2 = ctrl as IAudioSessionControl2;
-                    var meter = ctrl as IAudioMeterInformation;
-                    if (ctrl2 != null && meter != null)
+                    IAudioSessionControl ctrl = null;
+                    try
                     {
-                        uint pid;
-                        if (ctrl2.GetProcessId(out pid) == 0 && IsAliceProcess(pid))
+                        if (enumerator.GetSession(i, out ctrl) != 0 || ctrl == null)
+                            continue;
+                        var ctrl2 = ctrl as IAudioSessionControl2;
+                        var meter = ctrl as IAudioMeterInformation;
+                        if (ctrl2 != null && meter != null)
                         {
-                            float pk;
-                            if (meter.GetPeakValue(out pk) == 0 && pk > maxPeak)
-                                maxPeak = pk;
+                            uint pid;
+                            if (ctrl2.GetProcessId(out pid) == 0 && IsAliceProcess(pid))
+                            {
+                                float pk;
+                                if (meter.GetPeakValue(out pk) == 0 && pk > maxPeak)
+                                    maxPeak = pk;
+                            }
                         }
+                    }
+                    finally
+                    {
+                        ComReleaseHelper.Release(ref ctrl);
+                    }
+                }
+                peakOut = maxPeak;
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                ComReleaseHelper.Release(ref enumerator);
+            }
+        }
+
+        private static bool AcquireRenderSessionManager(
+            IMMDeviceEnumerator devEnum,
+            ref IMMDevice renderDev,
+            ref IAudioSessionManager2 sessionMgr2)
+        {
+            ComReleaseHelper.Release(ref sessionMgr2);
+            ComReleaseHelper.Release(ref renderDev);
+            if (devEnum == null) return false;
+            try
+            {
+                if (devEnum.GetDefaultAudioEndpoint(EDataFlow.eRender, ERole.eConsole, out renderDev) == 0 && renderDev != null)
+                {
+                    Guid iidMgr2 = typeof(IAudioSessionManager2).GUID;
+                    object mgrObj;
+                    if (renderDev.Activate(ref iidMgr2, 0x17, IntPtr.Zero, out mgrObj) == 0 && mgrObj != null)
+                    {
+                        sessionMgr2 = mgrObj as IAudioSessionManager2;
+                        if (sessionMgr2 == null)
+                            ComReleaseHelper.Release(ref mgrObj);
+                        return sessionMgr2 != null;
                     }
                 }
             }
             catch { }
-            return maxPeak;
+            return false;
         }
 
         private static void RunWasapiAudioLoop()
@@ -541,51 +772,109 @@ namespace Freedive
             IAudioMeterInformation micMeter = null;
             var micBands = new SharedBandAnalyzer();
             var loopBands = new SharedBandAnalyzer();
+            bool micCaptureOpen = false;
+            DateTime nextRenderCheckUtc = DateTime.UtcNow.AddSeconds(8);
 
             try
             {
                 devEnum = (IMMDeviceEnumerator)(new MMDeviceEnumeratorComObject());
-                if (devEnum.GetDefaultAudioEndpoint(EDataFlow.eRender, ERole.eConsole, out renderDev) == 0 && renderDev != null)
-                {
-                    Guid iidMgr2 = typeof(IAudioSessionManager2).GUID;
-                    object mgrObj;
-                    if (renderDev.Activate(ref iidMgr2, 0x17, IntPtr.Zero, out mgrObj) == 0)
-                        sessionMgr2 = mgrObj as IAudioSessionManager2;
-                    loopBands.Init(renderDev, true);
-                }
-
-                if (devEnum.GetDefaultAudioEndpoint(EDataFlow.eCapture, ERole.eCommunications, out captureDev) != 0 || captureDev == null)
-                    devEnum.GetDefaultAudioEndpoint(EDataFlow.eCapture, ERole.eConsole, out captureDev);
-                if (captureDev != null)
-                {
-                    Guid iidMeter = typeof(IAudioMeterInformation).GUID;
-                    object mObj;
-                    if (captureDev.Activate(ref iidMeter, 0x17, IntPtr.Zero, out mObj) == 0)
-                        micMeter = mObj as IAudioMeterInformation;
-                    micBands.Init(captureDev, false);
-                }
+                AcquireRenderSessionManager(devEnum, ref renderDev, ref sessionMgr2);
+                // CRITICAL: Do NOT open captureDev / micBands at startup!
+                // Dynamic On-Demand Mic Capture keeps Windows 11 Taskbar Mic Privacy LED completely OFF at idle.
             }
             catch { }
 
-            int quietTicks = 0;
+            int quietTicks = 8; // Start quiet so we don't spin or open loopback until active
             while (!ShouldExit)
             {
+                bool isVoiceOpen = VoiceCardOpen;
+                bool wantMicCapture = isVoiceOpen && !VoiceMicMuted;
+                float alicePk = 0f;
+
                 try
                 {
-                    bool canRecordUser = VoiceCardOpen && !VoiceMicMuted;
-                    micBands.DrainAndMeasure(null);
-                    loopBands.DrainAndMeasure(null);
-
-                    float alicePk = ReadAliceSessionPeak(sessionMgr2);
-                    float micPk = micBands.Rms;
-                    if (micMeter != null)
+                    // 1. Dynamic On-Demand Microphone Capture: open ONLY while VoiceCardOpen && !VoiceMicMuted
+                    if (wantMicCapture && !micCaptureOpen)
                     {
-                        float hwMic;
-                        if (micMeter.GetPeakValue(out hwMic) == 0 && hwMic > micPk)
-                            micPk = hwMic;
+                        if (devEnum != null)
+                        {
+                            if (devEnum.GetDefaultAudioEndpoint(EDataFlow.eCapture, ERole.eCommunications, out captureDev) != 0 || captureDev == null)
+                                devEnum.GetDefaultAudioEndpoint(EDataFlow.eCapture, ERole.eConsole, out captureDev);
+                            if (captureDev != null)
+                            {
+                                Guid iidMeter = typeof(IAudioMeterInformation).GUID;
+                                object mObj;
+                                if (captureDev.Activate(ref iidMeter, 0x17, IntPtr.Zero, out mObj) == 0 && mObj != null)
+                                {
+                                    micMeter = mObj as IAudioMeterInformation;
+                                    if (micMeter == null)
+                                        ComReleaseHelper.Release(ref mObj);
+                                }
+                                micBands.Init(captureDev, false);
+                                micCaptureOpen = true;
+                            }
+                        }
+                    }
+                    else if (!wantMicCapture && micCaptureOpen)
+                    {
+                        micBands.StopAndRelease();
+                        ComReleaseHelper.Release(ref micMeter);
+                        ComReleaseHelper.Release(ref captureDev);
+                        micCaptureOpen = false;
+                        LatestMicPeak = 0f;
                     }
 
-                    float gatedMic = canRecordUser ? micPk : 0f;
+                    // 2. Read Alice per-process audio session peak (with proper RCW release + endpoint hot-swap recovery)
+                    if (sessionMgr2 == null || !ReadAliceSessionPeak(sessionMgr2, out alicePk))
+                    {
+                        if (DateTime.UtcNow >= nextRenderCheckUtc)
+                        {
+                            loopBands.StopAndRelease();
+                            AcquireRenderSessionManager(devEnum, ref renderDev, ref sessionMgr2);
+                            nextRenderCheckUtc = DateTime.UtcNow.AddSeconds(5);
+                        }
+                    }
+
+                    // 3. Only run render loopback 3-band EQ analyzer while Voice Mode is open or Alice is audible
+                    bool wantLoopBands = isVoiceOpen || alicePk > 0.004f || quietTicks < 8;
+                    if (wantLoopBands)
+                    {
+                        if (!loopBands.IsActive && renderDev != null)
+                            loopBands.Init(renderDev, true);
+                        if (loopBands.IsActive && !loopBands.DrainAndMeasure(null))
+                        {
+                            AcquireRenderSessionManager(devEnum, ref renderDev, ref sessionMgr2);
+                        }
+                    }
+                    else if (loopBands.IsActive)
+                    {
+                        loopBands.StopAndRelease();
+                    }
+
+                    float micPk = 0f;
+                    if (wantMicCapture && micCaptureOpen)
+                    {
+                        if (!micBands.DrainAndMeasure(null))
+                        {
+                            // Mic endpoint invalidated (headset hot-swap); release so next tick re-acquires cleanly
+                            micBands.StopAndRelease();
+                            ComReleaseHelper.Release(ref micMeter);
+                            ComReleaseHelper.Release(ref captureDev);
+                            micCaptureOpen = false;
+                        }
+                        else
+                        {
+                            micPk = micBands.Rms;
+                            if (micMeter != null)
+                            {
+                                float hwMic;
+                                if (micMeter.GetPeakValue(out hwMic) == 0 && hwMic > micPk)
+                                    micPk = hwMic;
+                            }
+                        }
+                    }
+
+                    float gatedMic = wantMicCapture ? micPk : 0f;
                     LatestMicPeak = gatedMic;
                     LatestAlicePeak = alicePk;
 
@@ -604,7 +893,7 @@ namespace Freedive
                         b2 = Math.Min(1f, micBands.BandHigh * 1.3f);
                     }
 
-                    bool hasSignal = VoiceCardOpen || alicePk > 0.005f;
+                    bool hasSignal = isVoiceOpen || alicePk > 0.005f;
                     if (hasSignal || quietTicks < 8)
                     {
                         if (!hasSignal) quietTicks++;
@@ -613,7 +902,7 @@ namespace Freedive
                         string line = string.Format(
                             CultureInfo.InvariantCulture,
                             "{{\"ev\":\"audio\",\"voiceOpen\":{0},\"mic\":{1:F3},\"alice\":{2:F3},\"bands\":[{3:F3},{4:F3},{5:F3}]}}",
-                            VoiceCardOpen ? "true" : "false",
+                            isVoiceOpen ? "true" : "false",
                             gatedMic,
                             alicePk,
                             b0, b1, b2
@@ -623,30 +912,58 @@ namespace Freedive
                 }
                 catch { }
 
-                Thread.Sleep(22);
+                // Throttle idle render session check to ~9.1 Hz (110ms) when VoiceCardOpen == false; 22ms when active
+                Thread.Sleep((isVoiceOpen || alicePk > 0.005f) ? 22 : 110);
             }
 
             micBands.Dispose();
             loopBands.Dispose();
+            ComReleaseHelper.Release(ref micMeter);
+            ComReleaseHelper.Release(ref captureDev);
+            ComReleaseHelper.Release(ref sessionMgr2);
+            ComReleaseHelper.Release(ref renderDev);
+            ComReleaseHelper.Release(ref devEnum);
         }
 
-        private static AutomationElement FindBottomDockForWindow(AutomationElement agyWin)
+        private static AutomationElement FindBottomDockForWindow(AutomationElement agyWin, CacheRequest basicCache)
         {
             try
             {
-                var msgCond = new PropertyCondition(AutomationElement.NameProperty, "Message input");
-                AutomationElement cb = agyWin.FindFirst(TreeScope.Descendants, msgCond);
-                if (cb == null) return null;
+                Condition dockSearchCond = new OrCondition(
+                    new PropertyCondition(AutomationElement.NameProperty, "Voice mode"),
+                    new PropertyCondition(AutomationElement.NameProperty, "Message input")
+                );
+
+                AutomationElement anchor;
+                using (basicCache.Activate())
+                {
+                    anchor = agyWin.FindFirst(TreeScope.Descendants, dockSearchCond);
+                }
+                if (anchor == null) return null;
+
                 TreeWalker rw = TreeWalker.RawViewWalker;
-                AutomationElement cur = cb;
+                string anchorName = "";
+                try { anchorName = anchor.Cached.Name ?? ""; } catch { }
+                if (anchorName == "Voice mode")
+                {
+                    AutomationElement parentDock = rw.GetParent(anchor, basicCache);
+                    if (parentDock != null) return parentDock;
+                }
+
+                AutomationElement cur = anchor;
                 AutomationElement best = null;
                 for (int d = 0; d <= 8 && cur != null; d++)
                 {
-                    string cls = cur.Current.ClassName ?? "";
+                    string cls = "";
+                    try { cls = cur.Cached.ClassName ?? ""; }
+                    catch
+                    {
+                        try { cls = cur.Current.ClassName ?? ""; } catch { }
+                    }
                     if (cls.Contains("flex-col") && cls.Contains("isolate") && cls.Contains("h-full"))
                         return cur;
                     if (d == 8) best = cur;
-                    cur = rw.GetParent(cur);
+                    cur = rw.GetParent(cur, basicCache);
                 }
                 return best;
             }
@@ -658,17 +975,13 @@ namespace Freedive
 
         /// <summary>
         /// Keeps Antigravity's Chromium renderer & Windows UIA Voice Mode DOM streaming live at 60+ FPS
-        /// when the user minimizes Antigravity during an active Voice Mode call:
-        /// - Standard Win32 minimize (WS_ICONIC / SIZE_MINIMIZED) triggers Chromium RenderWidgetHostImpl::WasHidden(),
-        ///   which freezes Blink requestAnimationFrame (0 FPS) and stops UIA word-span mutations.
-        /// - SmartBackgroundParker converts minimize during an active Voice Mode session into an invisible,
-        ///   click-through, bottom-Z-order background state (WS_EX_LAYERED | WS_EX_TRANSPARENT, alpha=1/255,
-        ///   SW_SHOWNOACTIVATE, HWND_BOTTOM) and restores full opacity & original style within <25ms the
-        ///   moment the user clicks Antigravity on the Taskbar, Alt+Tabs to it, or ends the voice call.
+        /// when the user minimizes Antigravity during an active Voice Mode call.
+        /// Parked on a ManualResetEvent (0.0% idle CPU) whenever _parkedHwnd == IntPtr.Zero.
         /// </summary>
         private static class SmartBackgroundParker
         {
             private static readonly object ParkLock = new object();
+            private static readonly ManualResetEvent ParkWakeEvent = new ManualResetEvent(false);
             private static IntPtr _parkedHwnd = IntPtr.Zero;
             private static long _origExStyle = 0;
             private static bool _wasMaximized = false;
@@ -682,6 +995,11 @@ namespace Freedive
             public static IntPtr ParkedHwnd
             {
                 get { lock (ParkLock) { return _parkedHwnd; } }
+            }
+
+            public static void SignalShutdown()
+            {
+                try { ParkWakeEvent.Set(); } catch { }
             }
 
             public static void RecoverOrphanedAliceWindows()
@@ -748,12 +1066,14 @@ namespace Freedive
                         agyHwnd,
                         NativeWin32.HWND_BOTTOM,
                         0, 0, 0, 0,
-                        NativeWin32.SWP_NOMOVE | NativeWin32.SWP_NOSIZE | NativeWin32.SWP_NOACTIVATE);
+                        NativeWin32.SWP_NOMOVE | NativeWin32.SWP_NOSIZE | NativeWin32.SWP_NOACTIVATE | NativeWin32.SWP_FRAMECHANGED);
 
                     _parkedHwnd = agyHwnd;
                     _origExStyle = cleanOrigEx;
                     _wasMaximized = wasMax;
                     _parkedAtUtc = DateTime.UtcNow;
+                    if (!ShouldExit)
+                        ParkWakeEvent.Set();
 
                     EmitJson(string.Format(
                         CultureInfo.InvariantCulture,
@@ -772,13 +1092,20 @@ namespace Freedive
 
                 lock (ParkLock)
                 {
-                    if (_parkedHwnd == IntPtr.Zero) return;
+                    if (_parkedHwnd == IntPtr.Zero)
+                    {
+                        if (!ShouldExit)
+                            ParkWakeEvent.Reset();
+                        return;
+                    }
                     h = _parkedHwnd;
                     origEx = _origExStyle;
                     wasMax = _wasMaximized;
                     _parkedHwnd = IntPtr.Zero;
                     _origExStyle = 0;
                     _wasMaximized = false;
+                    if (!ShouldExit)
+                        ParkWakeEvent.Reset();
                 }
 
                 try
@@ -791,11 +1118,16 @@ namespace Freedive
                             h, IntPtr.Zero, 0, 0, 0, 0,
                             NativeWin32.SWP_NOMOVE | NativeWin32.SWP_NOSIZE | NativeWin32.SWP_NOZORDER | NativeWin32.SWP_NOACTIVATE | NativeWin32.SWP_FRAMECHANGED);
 
-                        if (restoreVisibleToUser && wasMax)
+                        if (restoreVisibleToUser)
                         {
-                            NativeWin32.ShowWindow(h, NativeWin32.SW_SHOWMAXIMIZED);
+                            if (wasMax)
+                                NativeWin32.ShowWindow(h, NativeWin32.SW_SHOWMAXIMIZED);
+                            else
+                                NativeWin32.SetWindowPos(
+                                    h, IntPtr.Zero, 0, 0, 0, 0,
+                                    NativeWin32.SWP_NOMOVE | NativeWin32.SWP_NOSIZE | NativeWin32.SWP_NOZORDER | NativeWin32.SWP_NOACTIVATE | NativeWin32.SWP_FRAMECHANGED);
                         }
-                        else if (!restoreVisibleToUser && reMinimize)
+                        else if (reMinimize)
                         {
                             NativeWin32.ShowWindow(h, NativeWin32.SW_MINIMIZE);
                         }
@@ -810,36 +1142,40 @@ namespace Freedive
             {
                 while (!ShouldExit)
                 {
+                    // Completely sleep on kernel event (0% CPU) whenever no window is parked!
+                    ParkWakeEvent.WaitOne();
+                    if (ShouldExit) break;
+
                     try
                     {
                         IntPtr h = ParkedHwnd;
-                        if (h != IntPtr.Zero)
+                        if (h == IntPtr.Zero)
+                            continue;
+
+                        if (!NativeWin32.IsWindow(h))
                         {
-                            if (!NativeWin32.IsWindow(h))
+                            Unpark(false, false);
+                            continue;
+                        }
+
+                        double ageMs;
+                        lock (ParkLock) { ageMs = (DateTime.UtcNow - _parkedAtUtc).TotalMilliseconds; }
+                        if (ageMs > 220.0)
+                        {
+                            // If user clicked Antigravity on Taskbar or selected it via Alt+Tab, restore immediately!
+                            if (NativeWin32.GetForegroundWindow() == h)
                             {
-                                Unpark(false, false);
+                                Unpark(true, false);
+                                continue;
                             }
-                            else
+                            else if (!NativeWin32.IsIconic(h))
                             {
-                                double ageMs;
-                                lock (ParkLock) { ageMs = (DateTime.UtcNow - _parkedAtUtc).TotalMilliseconds; }
-                                if (ageMs > 220.0)
-                                {
-                                    // If user clicked Antigravity on Taskbar or selected it via Alt+Tab, restore immediately!
-                                    if (NativeWin32.GetForegroundWindow() == h)
-                                    {
-                                        Unpark(true, false);
-                                    }
-                                    else if (!NativeWin32.IsIconic(h))
-                                    {
-                                        // Keep parked window tucked at HWND_BOTTOM so it stays out of Z-order
-                                        NativeWin32.SetWindowPos(
-                                            h,
-                                            NativeWin32.HWND_BOTTOM,
-                                            0, 0, 0, 0,
-                                            NativeWin32.SWP_NOMOVE | NativeWin32.SWP_NOSIZE | NativeWin32.SWP_NOACTIVATE);
-                                    }
-                                }
+                                // Keep parked window tucked at HWND_BOTTOM so it stays out of Z-order
+                                NativeWin32.SetWindowPos(
+                                    h,
+                                    NativeWin32.HWND_BOTTOM,
+                                    0, 0, 0, 0,
+                                    NativeWin32.SWP_NOMOVE | NativeWin32.SWP_NOSIZE | NativeWin32.SWP_NOACTIVATE);
                             }
                         }
                     }
@@ -850,24 +1186,23 @@ namespace Freedive
             }
         }
 
+        /// <summary>
+        /// Event-driven FileSystemWatcher over ~/.gemini/antigravity/voice_chats/*.json
+        /// (completely eliminating the 545-directory brain/ NTFS scan storm; falls back softly if folder is absent).
+        /// </summary>
         internal static class TranscriptFallback
         {
-            private static string _cachedVoiceChatPath = null;
-            private static string _cachedTranscriptPath = null;
-            private static DateTime _nextScanUtc = DateTime.MinValue;
-            private static DateTime _lastVcWriteUtc = DateTime.MinValue;
-            private static long _lastVcLength = -1;
-            private static DateTime _lastTrWriteUtc = DateTime.MinValue;
-            private static long _lastTrLength = -1;
+            private static readonly object WatcherLock = new object();
+            private static FileSystemWatcher _vcWatcher = null;
+            private static DateTime _nextDirProbeUtc = DateTime.MinValue;
+            private static string _latestVoiceChatPath = null;
+            private static int _vcDirtyGen = 0;
+            private static int _vcProcessedGen = -1;
 
             private static string _cachedWho = "alice";
             private static string _cachedText = "";
             private static string _cachedPrevUser = "";
             private static DateTime _cachedSourceUtc = DateTime.MinValue;
-
-            private static readonly Regex TalkerLineRx = new Regex(
-                @"\[[^\]]+\]\s+(user|talker):\s+""((?:[^""\\]|\\.)*)""",
-                RegexOptions.Compiled);
 
             private static readonly Regex VoiceChatLineRx = new Regex(
                 @"\{""role"":""(ROLE_USER|ROLE_VOICE)"",""text"":""((?:[^""\\]|\\.)*)""[^}]*\}",
@@ -928,34 +1263,77 @@ namespace Freedive
                 return !string.IsNullOrWhiteSpace(text);
             }
 
-            private static string FindNewestFileInDir(string dir, string searchPattern, bool subdirsTranscript)
+            private static void OnVoiceChatFsEvent(object sender, FileSystemEventArgs e)
             {
-                if (!Directory.Exists(dir)) return null;
-                string bestPath = null;
-                DateTime bestTime = DateTime.MinValue;
-                if (subdirsTranscript)
+                if (e == null || string.IsNullOrEmpty(e.FullPath)) return;
+                if (!e.FullPath.EndsWith(".json", StringComparison.OrdinalIgnoreCase)) return;
+                lock (WatcherLock)
                 {
-                    string[] dirs = Directory.GetDirectories(dir);
-                    for (int i = 0; i < dirs.Length; i++)
+                    _latestVoiceChatPath = e.FullPath;
+                }
+                Interlocked.Increment(ref _vcDirtyGen);
+            }
+
+            private static void EnsureVoiceChatsWatcher()
+            {
+                if (_vcWatcher != null) return;
+                DateTime now = DateTime.UtcNow;
+                if (now < _nextDirProbeUtc) return;
+                _nextDirProbeUtc = now.AddSeconds(10.0);
+
+                try
+                {
+                    string voiceChatsDir = Path.Combine(
+                        Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                        ".gemini", "antigravity", "voice_chats");
+                    if (!Directory.Exists(voiceChatsDir))
+                        return; // Soft fallback when folder does not exist yet
+
+                    lock (WatcherLock)
                     {
-                        string candidate = Path.Combine(dirs[i], ".system_generated", "logs", "transcript.jsonl");
-                        if (File.Exists(candidate))
+                        if (_vcWatcher != null) return;
+
+                        // Seed once with newest existing .json file in voice_chats
+                        string bestPath = null;
+                        DateTime bestTime = DateTime.MinValue;
+                        string[] files = Directory.GetFiles(voiceChatsDir, "*.json");
+                        for (int i = 0; i < files.Length; i++)
                         {
-                            DateTime wt = File.GetLastWriteTimeUtc(candidate);
-                            if (wt > bestTime) { bestTime = wt; bestPath = candidate; }
+                            DateTime wt = File.GetLastWriteTimeUtc(files[i]);
+                            if (wt > bestTime)
+                            {
+                                bestTime = wt;
+                                bestPath = files[i];
+                            }
                         }
+                        if (bestPath != null)
+                        {
+                            _latestVoiceChatPath = bestPath;
+                            Interlocked.Increment(ref _vcDirtyGen);
+                        }
+
+                        var fsw = new FileSystemWatcher(voiceChatsDir, "*.json");
+                        fsw.NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size;
+                        fsw.IncludeSubdirectories = false;
+                        fsw.Created += OnVoiceChatFsEvent;
+                        fsw.Changed += OnVoiceChatFsEvent;
+                        fsw.Renamed += (s, ev) => OnVoiceChatFsEvent(s, ev);
+                        fsw.Error += (s, ev) =>
+                        {
+                            lock (WatcherLock)
+                            {
+                                try { if (_vcWatcher != null) _vcWatcher.Dispose(); } catch { }
+                                _vcWatcher = null;
+                            }
+                        };
+                        fsw.EnableRaisingEvents = true;
+                        _vcWatcher = fsw;
                     }
                 }
-                else
+                catch
                 {
-                    string[] files = Directory.GetFiles(dir, searchPattern);
-                    for (int i = 0; i < files.Length; i++)
-                    {
-                        DateTime wt = File.GetLastWriteTimeUtc(files[i]);
-                        if (wt > bestTime) { bestTime = wt; bestPath = files[i]; }
-                    }
+                    // Soft fallback: never throw if folder is missing or inaccessible
                 }
-                return bestPath;
             }
 
             private static string ReadTailUtf8(string path, long fileLen, int maxBytes)
@@ -987,69 +1365,37 @@ namespace Freedive
 
                 try
                 {
+                    EnsureVoiceChatsWatcher();
+
+                    int curGen = Volatile.Read(ref _vcDirtyGen);
+                    if (curGen != _vcProcessedGen)
+                    {
+                        string targetPath;
+                        lock (WatcherLock)
+                        {
+                            targetPath = _latestVoiceChatPath;
+                        }
+                        _vcProcessedGen = curGen;
+
+                        if (!string.IsNullOrEmpty(targetPath) && File.Exists(targetPath))
+                        {
+                            FileInfo vfi = new FileInfo(targetPath);
+                            if (vfi.Length > 0)
+                            {
+                                string vcTail = ReadTailUtf8(targetPath, vfi.Length, 65536);
+                                string pWho, pText, pPrev;
+                                if (ParseActiveVoiceChatJson(vcTail, out pWho, out pText, out pPrev))
+                                {
+                                    _cachedWho = pWho;
+                                    _cachedText = pText;
+                                    _cachedPrevUser = pPrev;
+                                    _cachedSourceUtc = vfi.LastWriteTimeUtc;
+                                }
+                            }
+                        }
+                    }
+
                     DateTime now = DateTime.UtcNow;
-                    if (now >= _nextScanUtc)
-                    {
-                        string agyRoot = Path.Combine(
-                            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-                            ".gemini", "antigravity");
-                        _cachedVoiceChatPath = FindNewestFileInDir(Path.Combine(agyRoot, "voice_chats"), "*.json", false);
-                        _cachedTranscriptPath = FindNewestFileInDir(Path.Combine(agyRoot, "brain"), null, true);
-                        _nextScanUtc = now.AddSeconds(1.5);
-                    }
-
-                    // 1. Prefer active voice_chats/<id>.json (where latest session has startedAt and NO stoppedAt)
-                    if (!string.IsNullOrEmpty(_cachedVoiceChatPath) && File.Exists(_cachedVoiceChatPath))
-                    {
-                        FileInfo vfi = new FileInfo(_cachedVoiceChatPath);
-                        if (vfi.LastWriteTimeUtc != _lastVcWriteUtc || vfi.Length != _lastVcLength)
-                        {
-                            _lastVcWriteUtc = vfi.LastWriteTimeUtc;
-                            _lastVcLength = vfi.Length;
-                            string vcTail = ReadTailUtf8(_cachedVoiceChatPath, vfi.Length, 65536);
-                            string pWho, pText, pPrev;
-                            if (ParseActiveVoiceChatJson(vcTail, out pWho, out pText, out pPrev))
-                            {
-                                _cachedWho = pWho;
-                                _cachedText = pText;
-                                _cachedPrevUser = pPrev;
-                                _cachedSourceUtc = vfi.LastWriteTimeUtc;
-                            }
-                        }
-                    }
-
-                    // 2. Also check handoff <talker_agent_context> lines written within the last 10 seconds
-                    if (!string.IsNullOrEmpty(_cachedTranscriptPath) && File.Exists(_cachedTranscriptPath))
-                    {
-                        FileInfo tfi = new FileInfo(_cachedTranscriptPath);
-                        if ((now - tfi.LastWriteTimeUtc).TotalSeconds <= 10.0 &&
-                            (tfi.LastWriteTimeUtc != _lastTrWriteUtc || tfi.Length != _lastTrLength))
-                        {
-                            _lastTrWriteUtc = tfi.LastWriteTimeUtc;
-                            _lastTrLength = tfi.Length;
-                            string chunk = ReadTailUtf8(_cachedTranscriptPath, tfi.Length, 65536);
-                            string latestUser = "";
-                            string latestTalker = "";
-                            string latestWho = "";
-                            MatchCollection matches = TalkerLineRx.Matches(chunk);
-                            for (int i = 0; i < matches.Count; i++)
-                            {
-                                string role = matches[i].Groups[1].Value;
-                                string val = UnescapeJsonString(matches[i].Groups[2].Value);
-                                if (string.IsNullOrWhiteSpace(val)) continue;
-                                if (role == "user") { latestUser = val; latestWho = "you"; }
-                                else if (role == "talker") { latestTalker = val; latestWho = "alice"; }
-                            }
-                            if (!string.IsNullOrEmpty(latestWho) && tfi.LastWriteTimeUtc >= _cachedSourceUtc)
-                            {
-                                _cachedWho = latestWho;
-                                _cachedText = (latestWho == "you") ? latestUser : latestTalker;
-                                _cachedPrevUser = (latestWho == "alice") ? latestUser : "";
-                                _cachedSourceUtc = tfi.LastWriteTimeUtc;
-                            }
-                        }
-                    }
-
                     who = _cachedWho;
                     text = _cachedText;
                     prevUser = _cachedPrevUser;
@@ -1063,14 +1409,119 @@ namespace Freedive
             }
         }
 
-        /// <summary>
-        /// Reads the exact live Group(name='Voice mode') from Antigravity's bottom dock and concatenates
-        /// 100% of Alice's animated word & space Text spans inside the transcript body (after @container/callbar).
-        /// </summary>
         private sealed class AliceDockEntry
         {
             public IntPtr Hwnd;
             public AutomationElement Dock;
+        }
+
+        /// <summary>
+        /// Walks the prefetched CacheRequest(TreeScope.Subtree) voiceGroup in-memory with ZERO cross-process UIA RPCs.
+        /// Preserves exact pre-order semantics of the Voice Mode callbar / transcript body token collector.
+        /// </summary>
+        private static void WalkCachedVoiceSubtree(
+            AutomationElement node,
+            ref bool passedEndButton,
+            ref bool micMuted,
+            ref string headerWho,
+            List<string> rawTokens,
+            int buttonAncestorTtl,
+            int callbarAncestorTtl,
+            bool isRoot)
+        {
+            if (node == null) return;
+
+            int nextButtonTtl = buttonAncestorTtl > 0 ? buttonAncestorTtl - 1 : 0;
+            int nextCallbarTtl = callbarAncestorTtl > 0 ? callbarAncestorTtl - 1 : 0;
+
+            if (!isRoot)
+            {
+                ControlType ct = null;
+                string nm = "";
+                string cls = "";
+                bool isCtrl = true;
+                try
+                {
+                    ct = node.Cached.ControlType;
+                    nm = node.Cached.Name ?? "";
+                    cls = node.Cached.ClassName ?? "";
+                    isCtrl = node.Cached.IsControlElement;
+                }
+                catch
+                {
+                    return;
+                }
+
+                if (cls.Contains("callbar"))
+                    nextCallbarTtl = 3;
+
+                if (isCtrl && ct == ControlType.Button)
+                {
+                    if (nm.IndexOf("Unmute mic", StringComparison.OrdinalIgnoreCase) >= 0)
+                        micMuted = true;
+                    if (nm.IndexOf("End", StringComparison.OrdinalIgnoreCase) >= 0)
+                        passedEndButton = true;
+                    nextButtonTtl = 3;
+                }
+                else if (isCtrl && ct == ControlType.Text)
+                {
+                    if (!passedEndButton)
+                    {
+                        string hTrim = nm.Trim();
+                        if (hTrim.Equals("You", StringComparison.OrdinalIgnoreCase))
+                            headerWho = "you";
+                        else if (hTrim.Equals("Antigravity", StringComparison.OrdinalIgnoreCase))
+                            headerWho = "alice";
+                    }
+                    else if (buttonAncestorTtl == 0 && callbarAncestorTtl == 0)
+                    {
+                        rawTokens.Add(nm);
+                    }
+                }
+            }
+
+            AutomationElementCollection kids = null;
+            try { kids = node.CachedChildren; } catch { kids = null; }
+            if (kids != null)
+            {
+                int count = kids.Count;
+                for (int i = 0; i < count; i++)
+                {
+                    WalkCachedVoiceSubtree(
+                        kids[i],
+                        ref passedEndButton,
+                        ref micMuted,
+                        ref headerWho,
+                        rawTokens,
+                        nextButtonTtl,
+                        nextCallbarTtl,
+                        false);
+                }
+            }
+        }
+
+        private static List<IntPtr> EnumAliceTopWindowsFast()
+        {
+            var hwnds = new List<IntPtr>(4);
+            try
+            {
+                NativeWin32.EnumWindows((hWnd, lParam) =>
+                {
+                    try
+                    {
+                        if (!NativeWin32.IsWindowVisible(hWnd) && SmartBackgroundParker.ParkedHwnd != hWnd)
+                            return true;
+                        uint pid;
+                        NativeWin32.GetWindowThreadProcessId(hWnd, out pid);
+                        if (pid != 0 && IsAliceProcess(pid))
+                            hwnds.Add(hWnd);
+                    }
+                    catch { }
+                    return true;
+                }, IntPtr.Zero);
+            }
+            catch { }
+            return hwnds;
         }
 
         private static void RunUiaVoiceCardWatcher()
@@ -1079,53 +1530,95 @@ namespace Freedive
             string lastUiaBody = "";
             string lastUiaWho = "alice";
             DateTime lastUiaChangeUtc = DateTime.MinValue;
-            DateTime nextWindowScan = DateTime.MinValue;
+            DateTime nextWindowProbeUtc = DateTime.MinValue;
             string lastSignature = "";
+            string lastYouPartialEmitted = "";
             string rememberedUserTurn = "";
             IntPtr activeVoiceHwnd = IntPtr.Zero;
             bool activeVoiceWasMaximized = false;
             int missingVoiceTicks = 0;
 
+            // Reusable CacheRequests on this MTA thread eliminate ~700 cross-process UIA RPCs per tick
+            var basicNodeCache = new CacheRequest();
+            basicNodeCache.Add(AutomationElement.NameProperty);
+            basicNodeCache.Add(AutomationElement.ClassNameProperty);
+            basicNodeCache.Add(AutomationElement.ControlTypeProperty);
+            basicNodeCache.TreeScope = TreeScope.Element;
+
+            var dockChildrenCache = new CacheRequest();
+            dockChildrenCache.Add(AutomationElement.NameProperty);
+            dockChildrenCache.Add(AutomationElement.ClassNameProperty);
+            dockChildrenCache.Add(AutomationElement.ControlTypeProperty);
+            dockChildrenCache.TreeScope = TreeScope.Element | TreeScope.Children;
+
+            var voiceSubtreeCache = new CacheRequest();
+            voiceSubtreeCache.Add(AutomationElement.NameProperty);
+            voiceSubtreeCache.Add(AutomationElement.ClassNameProperty);
+            voiceSubtreeCache.Add(AutomationElement.ControlTypeProperty);
+            voiceSubtreeCache.Add(AutomationElement.IsControlElementProperty);
+            voiceSubtreeCache.TreeFilter = Automation.RawViewCondition;
+            voiceSubtreeCache.TreeScope = TreeScope.Subtree;
+
             while (!ShouldExit)
             {
                 try
                 {
-                    // If user minimized the active Voice Mode Antigravity window, seamlessly convert to Smart Background Park
-                    // so Chromium RenderWidgetHost stays awake and UIA word-streaming never freezes!
                     if (activeVoiceHwnd != IntPtr.Zero && NativeWin32.IsWindow(activeVoiceHwnd) && NativeWin32.IsIconic(activeVoiceHwnd))
                     {
                         if (SmartBackgroundParker.TryParkMinimizedWindow(activeVoiceHwnd, activeVoiceWasMaximized))
                         {
                             cachedDocks.Clear();
-                            nextWindowScan = DateTime.MinValue;
+                            nextWindowProbeUtc = DateTime.MinValue;
                         }
                     }
 
-                    if (cachedDocks.Count == 0 || DateTime.UtcNow >= nextWindowScan)
+                    // Prune closed HWNDs from cachedDocks without throwing away valid live docks!
+                    for (int i = cachedDocks.Count - 1; i >= 0; i--)
                     {
-                        cachedDocks.Clear();
-                        var winCond = new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Window);
-                        AutomationElementCollection topWins = AutomationElement.RootElement.FindAll(TreeScope.Children, winCond);
-                        foreach (AutomationElement w in topWins)
+                        if (cachedDocks[i].Hwnd == IntPtr.Zero || !NativeWin32.IsWindow(cachedDocks[i].Hwnd))
+                            cachedDocks.RemoveAt(i);
+                    }
+
+                    DateTime now = DateTime.UtcNow;
+                    if (cachedDocks.Count == 0 || now >= nextWindowProbeUtc)
+                    {
+                        List<IntPtr> aliceHwnds = EnumAliceTopWindowsFast();
+                        for (int hIdx = 0; hIdx < aliceHwnds.Count; hIdx++)
                         {
+                            IntPtr wHwnd = aliceHwnds[hIdx];
+                            bool alreadyCached = false;
+                            for (int cIdx = 0; cIdx < cachedDocks.Count; cIdx++)
+                            {
+                                if (cachedDocks[cIdx].Hwnd == wHwnd)
+                                {
+                                    alreadyCached = true;
+                                    break;
+                                }
+                            }
+                            if (alreadyCached) continue;
+
+                            if (NativeWin32.IsIconic(wHwnd))
+                            {
+                                if (activeVoiceHwnd == wHwnd && SmartBackgroundParker.TryParkMinimizedWindow(wHwnd, activeVoiceWasMaximized))
+                                {
+                                    // Un-iconic in background park; proceed to cache dock
+                                }
+                                else
+                                {
+                                    continue;
+                                }
+                            }
+
                             try
                             {
-                                uint pid = (uint)w.Current.ProcessId;
-                                if (IsAliceProcess(pid))
+                                AutomationElement wEl;
+                                using (basicNodeCache.Activate())
                                 {
-                                    IntPtr wHwnd = new IntPtr(w.Current.NativeWindowHandle);
-                                    if (wHwnd != IntPtr.Zero && NativeWin32.IsIconic(wHwnd))
-                                    {
-                                        if (activeVoiceHwnd == wHwnd && SmartBackgroundParker.TryParkMinimizedWindow(wHwnd, activeVoiceWasMaximized))
-                                        {
-                                            // Window is now un-iconic in background park; locate its live dock
-                                        }
-                                        else
-                                        {
-                                            continue;
-                                        }
-                                    }
-                                    AutomationElement dock = FindBottomDockForWindow(w);
+                                    wEl = AutomationElement.FromHandle(wHwnd);
+                                }
+                                if (wEl != null)
+                                {
+                                    AutomationElement dock = FindBottomDockForWindow(wEl, basicNodeCache);
                                     if (dock != null)
                                     {
                                         cachedDocks.Add(new AliceDockEntry { Hwnd = wHwnd, Dock = dock });
@@ -1134,7 +1627,7 @@ namespace Freedive
                             }
                             catch { }
                         }
-                        nextWindowScan = DateTime.UtcNow.AddSeconds(4.0);
+                        nextWindowProbeUtc = now.AddSeconds(VoiceCardOpen ? 2.5 : 4.5);
                     }
 
                     bool foundVoiceMode = false;
@@ -1143,7 +1636,7 @@ namespace Freedive
                     string bodyFullText = "";
                     IntPtr matchedVoiceHwnd = IntPtr.Zero;
 
-                    for (int dIdx = 0; dIdx < cachedDocks.Count; dIdx++)
+                    for (int dIdx = cachedDocks.Count - 1; dIdx >= 0; dIdx--)
                     {
                         AliceDockEntry entry = cachedDocks[dIdx];
                         if (entry.Hwnd != IntPtr.Zero && NativeWin32.IsIconic(entry.Hwnd))
@@ -1151,34 +1644,39 @@ namespace Freedive
                             if (activeVoiceHwnd == entry.Hwnd && SmartBackgroundParker.TryParkMinimizedWindow(entry.Hwnd, activeVoiceWasMaximized))
                             {
                                 cachedDocks.Clear();
+                                nextWindowProbeUtc = DateTime.MinValue;
                                 break;
                             }
                             continue;
                         }
 
-                        AutomationElement dock = entry.Dock;
+                        AutomationElement updatedDock;
                         AutomationElementCollection topKids;
                         try
                         {
-                            topKids = dock.FindAll(TreeScope.Children, Condition.TrueCondition);
+                            // Single bulk cross-process prefetch of dock + immediate children
+                            updatedDock = entry.Dock.GetUpdatedCache(dockChildrenCache);
+                            topKids = updatedDock.CachedChildren;
                         }
                         catch
                         {
-                            cachedDocks.Clear();
-                            break;
+                            cachedDocks.RemoveAt(dIdx);
+                            nextWindowProbeUtc = DateTime.MinValue;
+                            continue;
                         }
                         if (topKids == null) continue;
 
                         AutomationElement voiceGroup = null;
-                        for (int tc = 0; tc < topKids.Count; tc++)
+                        int topCount = topKids.Count;
+                        for (int tc = 0; tc < topCount; tc++)
                         {
                             AutomationElement child = topKids[tc];
                             string cCls = "";
                             string cNm = "";
                             try
                             {
-                                cCls = child.Current.ClassName ?? "";
-                                cNm = child.Current.Name ?? "";
+                                cCls = child.Cached.ClassName ?? "";
+                                cNm = child.Cached.Name ?? "";
                             }
                             catch { continue; }
 
@@ -1198,80 +1696,26 @@ namespace Freedive
                         {
                             foundVoiceMode = true;
                             matchedVoiceHwnd = entry.Hwnd;
-                            AutomationElementCollection desc = voiceGroup.FindAll(TreeScope.Descendants, Condition.TrueCondition);
-                            if (desc != null)
+                            try
                             {
+                                // Single bulk cross-process UIA subtree prefetch!
+                                AutomationElement cachedVoiceRoot = voiceGroup.GetUpdatedCache(voiceSubtreeCache);
                                 bool passedEndButton = false;
-                                var rawTokens = new List<string>(desc.Count);
-                                TreeWalker rw = TreeWalker.RawViewWalker;
-
-                                for (int i = 0; i < desc.Count; i++)
-                                {
-                                    AutomationElement el = desc[i];
-                                    ControlType ct = null;
-                                    string nm = "";
-                                    try
-                                    {
-                                        ct = el.Current.ControlType;
-                                        nm = el.Current.Name ?? "";
-                                    }
-                                    catch { continue; }
-
-                                    if (ct == ControlType.Button)
-                                    {
-                                        if (nm.IndexOf("Unmute mic", StringComparison.OrdinalIgnoreCase) >= 0)
-                                            micMuted = true;
-                                        if (nm.IndexOf("End", StringComparison.OrdinalIgnoreCase) >= 0)
-                                            passedEndButton = true;
-                                        continue;
-                                    }
-
-                                    if (!passedEndButton)
-                                    {
-                                        if (ct == ControlType.Text)
-                                        {
-                                            string hTrim = nm.Trim();
-                                            if (hTrim.Equals("You", StringComparison.OrdinalIgnoreCase))
-                                                headerWho = "you";
-                                            else if (hTrim.Equals("Antigravity", StringComparison.OrdinalIgnoreCase))
-                                                headerWho = "alice";
-                                        }
-                                        continue;
-                                    }
-
-                                    if (ct != ControlType.Text)
-                                        continue;
-
-                                    // Skip any Text node whose parent is inside @container/callbar or a Button
-                                    bool inHeaderOrButton = false;
-                                    try
-                                    {
-                                        AutomationElement p = rw.GetParent(el);
-                                        for (int depth = 0; depth < 3 && p != null; depth++)
-                                        {
-                                            if (p.Current.ControlType == ControlType.Button)
-                                            {
-                                                inHeaderOrButton = true;
-                                                break;
-                                            }
-                                            string pCls = p.Current.ClassName ?? "";
-                                            if (pCls.Contains("callbar"))
-                                            {
-                                                inHeaderOrButton = true;
-                                                break;
-                                            }
-                                            p = rw.GetParent(p);
-                                        }
-                                    }
-                                    catch { }
-
-                                    if (!inHeaderOrButton)
-                                    {
-                                        rawTokens.Add(nm);
-                                    }
-                                }
-
+                                var rawTokens = new List<string>(64);
+                                WalkCachedVoiceSubtree(
+                                    cachedVoiceRoot,
+                                    ref passedEndButton,
+                                    ref micMuted,
+                                    ref headerWho,
+                                    rawTokens,
+                                    0,
+                                    0,
+                                    true);
                                 bodyFullText = VoiceTextAssembler.AssembleParagraphTokens(rawTokens);
+                            }
+                            catch
+                            {
+                                cachedDocks.RemoveAt(dIdx);
                             }
                             break;
                         }
@@ -1303,8 +1747,6 @@ namespace Freedive
                     }
                     else
                     {
-                        // During the brief ~110ms window minimize transition before SmartBackgroundParker un-freezes UIA,
-                        // keep the session alive without flickering the orb off.
                         if (activeVoiceHwnd != IntPtr.Zero && NativeWin32.IsWindow(activeVoiceHwnd) && NativeWin32.IsIconic(activeVoiceHwnd))
                         {
                             foundVoiceMode = true;
@@ -1318,7 +1760,6 @@ namespace Freedive
                             {
                                 if (SmartBackgroundParker.IsParked)
                                 {
-                                    // Voice call ended while parked -> restore normal style and leave cleanly minimized
                                     SmartBackgroundParker.Unpark(false, true);
                                 }
                                 activeVoiceHwnd = IntPtr.Zero;
@@ -1332,8 +1773,6 @@ namespace Freedive
                         }
                     }
 
-                    // Supplement with active voice_chats/*.json or live handoff log ONLY while Voice Mode is genuinely open,
-                    // never forcing foundVoiceMode=true after the user ends a call!
                     if (foundVoiceMode)
                     {
                         string fbWho, fbText, fbPrevUser;
@@ -1360,6 +1799,23 @@ namespace Freedive
                     VoiceCardOpen = foundVoiceMode;
                     VoiceMicMuted = micMuted;
 
+                    // Emit streaming partial user transcript immediately so Spacedive pre-warms UIA before speech ends!
+                    if (foundVoiceMode && headerWho == "you" && !string.IsNullOrWhiteSpace(bodyFullText))
+                    {
+                        if (bodyFullText != lastYouPartialEmitted)
+                        {
+                            lastYouPartialEmitted = bodyFullText;
+                            EmitJson(string.Format(
+                                "{{\"ev\":\"you_partial\",\"text\":\"{0}\"}}",
+                                EscapeJson(bodyFullText)
+                            ));
+                        }
+                    }
+                    else
+                    {
+                        lastYouPartialEmitted = "";
+                    }
+
                     string prevUserToEmit = (foundVoiceMode && headerWho == "alice") ? rememberedUserTurn : "";
                     string sig = (foundVoiceMode ? "1|" : "0|") + headerWho + "|" + bodyFullText + "|" + prevUserToEmit;
                     if (sig != lastSignature)
@@ -1376,34 +1832,64 @@ namespace Freedive
                 }
                 catch { }
 
-                Thread.Sleep(VoiceCardOpen ? 75 : 380);
+                Thread.Sleep(VoiceCardOpen ? 75 : 420);
             }
         }
 
-        [STAThread]
+        [MTAThread]
         public static int Main(string[] args)
         {
+            try
+            {
+                if (!NativeWin32.SetProcessDpiAwarenessContext(new IntPtr(-4)))
+                    NativeWin32.SetProcessDPIAware();
+            }
+            catch
+            {
+                try { NativeWin32.SetProcessDPIAware(); } catch { }
+            }
+
             Console.OutputEncoding = Encoding.UTF8;
 
             if (args != null && args.Length > 0 && args[0] == "--selftest")
             {
                 bool wasapiOk = false;
+                IMMDeviceEnumerator de = null;
+                IMMDevice dev = null;
                 try
                 {
-                    var de = (IMMDeviceEnumerator)(new MMDeviceEnumeratorComObject());
-                    IMMDevice dev;
+                    de = (IMMDeviceEnumerator)(new MMDeviceEnumeratorComObject());
                     wasapiOk = de.GetDefaultAudioEndpoint(EDataFlow.eRender, ERole.eConsole, out dev) == 0 && dev != null;
                 }
                 catch { }
-                bool uiaOk = AutomationElement.RootElement != null;
+                finally
+                {
+                    ComReleaseHelper.Release(ref dev);
+                    ComReleaseHelper.Release(ref de);
+                }
 
-                // Regression self-test for exact word-span assembly (reproducing the exact bug from user's screenshot!)
+                bool uiaOk = false;
+                try
+                {
+                    var cr = new CacheRequest();
+                    cr.Add(AutomationElement.ControlTypeProperty);
+                    using (cr.Activate())
+                    {
+                        uiaOk = AutomationElement.RootElement != null;
+                    }
+                }
+                catch { }
+
+                float floatCheck = SharedBandAnalyzer.Int32BitsToSingle(0x3F800000); // IEEE-754 1.0f
+                bool zeroAllocFloatOk = Math.Abs(floatCheck - 1.0f) < 1e-6f && SharedBandAnalyzer.Int32BitsToSingle(0) == 0f;
+                bool mtaOk = Thread.CurrentThread.GetApartmentState() == ApartmentState.MTA;
+
                 var sampleSpans = new string[] {
                     "Halo!", " ", "Ada", " ", "yang", " ", "bisa", " ", "saya", " ", "bantu",
-                    " ", "terkait", " ", "aplikasi", " ", "Freedive", " ", "atau", " ", "fitur", " ", "lainnya?"
+                    " ", "terkait", " ", "aplikasi", " ", "Spacedive", " ", "atau", " ", "fitur", " ", "lainnya?"
                 };
                 string assembled = VoiceTextAssembler.AssembleParagraphTokens(sampleSpans);
-                bool textOk = assembled == "Halo! Ada yang bisa saya bantu terkait aplikasi Freedive atau fitur lainnya?";
+                bool textOk = assembled == "Halo! Ada yang bisa saya bantu terkait aplikasi Spacedive atau fitur lainnya?";
 
                 string vcWho, vcText, vcPrev;
                 bool activeVcOk = TranscriptFallback.ParseActiveVoiceChatJson(
@@ -1414,13 +1900,29 @@ namespace Freedive
                     "{\"chats\":[{\"startedAt\":\"2026-12-17T03:00:00Z\",\"stoppedAt\":\"2026-12-17T03:05:00Z\",\"lines\":[{\"role\":\"ROLE_VOICE\",\"text\":\"Lama\"}]}]}",
                     out endedWho, out endedText, out endedPrev);
 
-                Console.WriteLine("SELFTEST WASAPI=" + wasapiOk + " UIA=" + uiaOk + " SPAN_ASSEMBLY=" + textOk + " VOICE_CHAT_GUARD=" + (activeVcOk && endedVcRejected));
-                return (wasapiOk && uiaOk && textOk && activeVcOk && endedVcRejected) ? 0 : 1;
+                Console.WriteLine(
+                    "SELFTEST WASAPI=" + wasapiOk +
+                    " UIA=" + uiaOk +
+                    " MTA=" + mtaOk +
+                    " ZERO_ALLOC_FLOAT=" + zeroAllocFloatOk +
+                    " SPAN_ASSEMBLY=" + textOk +
+                    " VOICE_CHAT_GUARD=" + (activeVcOk && endedVcRejected));
+                return (wasapiOk && uiaOk && mtaOk && zeroAllocFloatOk && textOk && activeVcOk && endedVcRejected) ? 0 : 1;
             }
 
             SmartBackgroundParker.RecoverOrphanedAliceWindows();
-            AppDomain.CurrentDomain.ProcessExit += (s, e) => SmartBackgroundParker.Unpark(false, true);
-            Console.CancelKeyPress += (s, e) => { SmartBackgroundParker.Unpark(false, true); };
+            AppDomain.CurrentDomain.ProcessExit += (s, e) =>
+            {
+                ShouldExit = true;
+                SmartBackgroundParker.SignalShutdown();
+                SmartBackgroundParker.Unpark(false, true);
+            };
+            Console.CancelKeyPress += (s, e) =>
+            {
+                ShouldExit = true;
+                SmartBackgroundParker.SignalShutdown();
+                SmartBackgroundParker.Unpark(false, true);
+            };
 
             var unparkWatch = new Thread(SmartBackgroundParker.RunFastWatchLoop);
             unparkWatch.IsBackground = true;
@@ -1430,6 +1932,7 @@ namespace Freedive
             {
                 try { while (Console.In.ReadLine() != null) { } } catch { }
                 ShouldExit = true;
+                SmartBackgroundParker.SignalShutdown();
                 SmartBackgroundParker.Unpark(false, true);
                 Environment.Exit(0);
             });
@@ -1437,15 +1940,30 @@ namespace Freedive
             stdinWatch.Start();
 
             var audioThread = new Thread(RunWasapiAudioLoop);
+            audioThread.SetApartmentState(ApartmentState.MTA);
             audioThread.IsBackground = true;
             audioThread.Start();
 
             try
             {
-                RunUiaVoiceCardWatcher();
+                // Ensure UIA reads execute off the STA thread on an MTA thread using bulk CacheRequests
+                if (Thread.CurrentThread.GetApartmentState() == ApartmentState.MTA)
+                {
+                    RunUiaVoiceCardWatcher();
+                }
+                else
+                {
+                    var uiaMtaThread = new Thread(RunUiaVoiceCardWatcher);
+                    uiaMtaThread.SetApartmentState(ApartmentState.MTA);
+                    uiaMtaThread.IsBackground = false;
+                    uiaMtaThread.Start();
+                    uiaMtaThread.Join();
+                }
             }
             finally
             {
+                ShouldExit = true;
+                SmartBackgroundParker.SignalShutdown();
                 SmartBackgroundParker.Unpark(false, true);
             }
             return 0;
