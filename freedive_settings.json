@@ -1,0 +1,11 @@
+{
+  "defaultMode": "drive",
+  "speedLevel": 3,
+  "mascotColor": "graphite",
+  "showAliceVoiceOrb": true,
+  "lightTheme": true,
+  "followPointer": true,
+  "showEdgeAura": true,
+  "smartAutoCloak": true,
+  "autoHideOnBlur": true
+}

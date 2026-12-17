@@ -1,0 +1,27 @@
+# Dependencies
+node_modules/
+
+# Compiled binaries & build outputs
+bin/
+*.exe
+*.dll
+*.pdb
+
+# Python cache
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Secrets & environment
+.env
+.env.*
+!.env.example
+
+# Runtime logs & OS junk
+*.log
+*.tmp
+*.bak
+*.swp
+Thumbs.db
+.DS_Store
+desktop.ini

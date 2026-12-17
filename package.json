@@ -1,0 +1,18 @@
+{
+  "name": "freedive-prism",
+  "version": "1.0.0",
+  "description": "Freedive PRISM — 120Hz GPU Obsidian Smoked Prism & Pelagic Manta Windows 11 Desktop Overlay (Hermes + Antigravity MCP)",
+  "main": "app/main.js",
+  "private": true,
+  "scripts": {
+    "start": "electron .",
+    "demo": "electron . --demo",
+    "test": "node app/selftest.js"
+  },
+  "dependencies": {
+    "koffi": "^2.15.1"
+  },
+  "devDependencies": {
+    "electron": "^35.2.0"
+  }
+}

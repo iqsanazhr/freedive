@@ -1,0 +1,1867 @@
+"""Freedive PRISM Windows 11 Session Bridge (v0.3.0).
+
+Connects the native Windows Freedive 120Hz overlay/popover UI to Freefall's
+patched Python brain (`freedive_serve.py` on ws://127.0.0.1:8765/v1/session)
+and native x64 UI Automation daemon (`FreediveUia.exe`).
+
+Because this bridge holds the single active /v1/session connection on port 8765,
+every MCP call from Google Antigravity (`agy`) and Hermes (`D:\\hermes`)
+automatically attaches via ~/.freefall/control-8765.json and drives:
+  - `drive`: smooth quadratic Bezier physical OS cursor glide synchronized with
+    the 120Hz Pelagic Manta (`OUR_TAG = 0x05C7D1FE`, instant `<16ms` Esc x2 halt).
+  - `background`: silent UI Automation / Win32 message dispatch via
+    `FreediveUia.exe` without moving or stealing the user's physical cursor.
+  - `guide` / `dry-run`: glass guidance lenses and non-acting simulation.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import ctypes
+from ctypes import wintypes
+import json
+import math
+import os
+from pathlib import Path
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+from typing import Any
+import winreg
+
+SRC_DIR = Path(__file__).resolve().parent
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+import freefall_win_patch
+
+freefall_win_patch.apply()
+
+from websockets.asyncio.client import connect as ws_connect
+
+from freefall import draw
+from freefall._win32 import ensure_dpi_aware
+from freefall.act.backend import make_input_backend
+from freefall.act.executor import Executor
+from freefall.act.interrupt import UserInputMonitor
+from freefall.act.mapping import Mapping
+from freefall.capture.backends import make_backend
+from freefall.capture.capturer import Capturer
+from freefall.capture.displays import cursor_position, list_displays, pick_display
+from freefall.capture.gate import ChangeGate
+from freefall.capture.ring import FrameRing
+from freefall.clock import SessionClock
+from freefall.commands import Command, describe_command, parse_line
+from freefall.config import load_config
+from freefall.safety import KillSwitch
+from freefall.server import socket_path
+from freefall.server.dispatch import crop_png
+from freefall.types import Frame
+
+HEADER = struct.Struct(">BdI")
+DEFAULT_PORT = int(os.environ.get("FREEFALL_PORT", "8765"))
+VALID_MODES = ("dry-run", "background", "drive", "guide")
+DRIVE_GLIDE_VERBS = ("move", "click", "double", "scroll", "drag")
+
+ROOT_DIR = SRC_DIR.parent
+SERVE_SCRIPT = SRC_DIR / "freedive_serve.py"
+UIA_EXE = ROOT_DIR / "bin" / "FreediveUia.exe"
+
+
+def log_err(msg: str) -> None:
+    try:
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        sys.stderr.write(f"[{ts}] [freedive-bridge] {msg}\n")
+        sys.stderr.flush()
+    except OSError:
+        pass
+
+
+def emit_ui(event: str, **data: Any) -> None:
+    payload = {"ui": event, **data}
+    try:
+        sys.stdout.write(json.dumps(payload, ensure_ascii=True) + "\n")
+        sys.stdout.flush()
+    except OSError:
+        pass
+
+
+def resolve_initial_mode(cli_mode: str | None = None, env: dict[str, str] | None = None) -> str:
+    """Resolve initial session mode from `--mode` CLI flag or `FREEDIVE_DEFAULT_MODE`."""
+    if cli_mode is not None and cli_mode.strip():
+        candidate = cli_mode.strip().lower()
+        if candidate in VALID_MODES:
+            return candidate
+        log_err(f"Ignoring invalid --mode {cli_mode!r}; expected one of {VALID_MODES}")
+
+    env_map = os.environ if env is None else env
+    raw_env = env_map.get("FREEDIVE_DEFAULT_MODE")
+    if raw_env is not None and raw_env.strip():
+        candidate = raw_env.strip().lower()
+        if candidate in VALID_MODES:
+            return candidate
+        if candidate in ("1", "true", "yes", "default"):
+            return "drive"
+        log_err(f"Invalid FREEDIVE_DEFAULT_MODE={raw_env!r}; defaulting to 'drive'")
+        return "drive"
+
+    return "background"
+
+
+def extract_open_target(args: dict[str, Any]) -> str:
+    """Extract target app/folder name from `open` command args (`text` in `commands.py`)."""
+    return str(args.get("text") or args.get("target") or args.get("name") or "").strip()
+
+
+def port_open(host: str, port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(0.25)
+        return sock.connect_ex((host, port)) == 0
+
+
+def _listening_pid_on_port(port: int) -> int | None:
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    try:
+        res = subprocess.run(
+            ["netstat", "-ano", "-p", "tcp"],
+            capture_output=True,
+            text=True,
+            timeout=2.5,
+            creationflags=creationflags,
+        )
+    except Exception:
+        return None
+    needle = f"127.0.0.1:{port}"
+    needle_any = f"0.0.0.0:{port}"
+    for line in res.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 5 and parts[0].upper() == "TCP" and parts[3].upper() == "LISTENING":
+            if parts[1] in (needle, needle_any) and parts[4].isdigit():
+                return int(parts[4])
+    return None
+
+
+def _process_command_line(pid: int) -> str:
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    try:
+        res = subprocess.run(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-Command",
+                f"(Get-CimInstance Win32_Process -Filter 'ProcessId = {int(pid)}').CommandLine",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            creationflags=creationflags,
+        )
+        return (res.stdout or "").strip()
+    except Exception:
+        return ""
+
+
+def _terminate_pid(pid: int) -> bool:
+    PROCESS_TERMINATE = 0x0001
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    k32.TerminateProcess.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+    h = k32.OpenProcess(PROCESS_TERMINATE, False, int(pid))
+    if not h:
+        return False
+    try:
+        return bool(k32.TerminateProcess(h, 0))
+    finally:
+        k32.CloseHandle(h)
+
+
+def _replace_unpatched_brain_if_needed(port: int) -> None:
+    """If an older unpatched `-m freefall.cli serve` holds `port`, replace it cleanly."""
+    if not port_open("127.0.0.1", port):
+        return
+    pid = _listening_pid_on_port(port)
+    if not pid or pid == os.getpid():
+        return
+    cmdline = _process_command_line(pid).lower()
+    if not cmdline:
+        return
+    if "freefall.cli" in cmdline and "freedive_serve.py" not in cmdline:
+        log_err(f"Stopping older unpatched freefall.cli brain (pid={pid}) on 127.0.0.1:{port}")
+        if _terminate_pid(pid):
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and port_open("127.0.0.1", port):
+                time.sleep(0.1)
+            try:
+                Path(socket_path(port)).unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def start_bundled_brain(port: int) -> subprocess.Popen | None:
+    _replace_unpatched_brain_if_needed(port)
+    if port_open("127.0.0.1", port):
+        return None
+    env = dict(os.environ)
+    env["FREEFALL_EXIT_WITH_APP"] = "1"
+    env.pop("FREEFALL_OWNER_TOKEN", None)
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    cmd = [sys.executable, "-B", str(SERVE_SCRIPT), "--host", "127.0.0.1", "--port", str(port)]
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=sys.stderr,
+        env=env,
+        creationflags=creationflags,
+    )
+    ctrl_file = Path(socket_path(port))
+    deadline = time.monotonic() + 25.0
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            raise RuntimeError(f"freedive_serve.py exited early with code {proc.returncode}")
+        if port_open("127.0.0.1", port) and ctrl_file.is_file():
+            return proc
+        time.sleep(0.12)
+    proc.terminate()
+    raise RuntimeError(f"freedive_serve.py did not listen on 127.0.0.1:{port} within 25s")
+
+
+async def control_call(port: int, op: str, **kwargs: Any) -> Any:
+    path = Path(socket_path(port))
+    if not path.is_file():
+        raise RuntimeError("control endpoint file not ready")
+    endpoint = json.loads(path.read_text(encoding="utf-8"))
+    ctrl_port, token = int(endpoint["port"]), str(endpoint["token"])
+    reader, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", ctrl_port), 4.0)
+    try:
+        req = {"op": op, "token": token, **kwargs}
+        writer.write(json.dumps(req).encode("utf-8") + b"\n")
+        await writer.drain()
+        raw = await asyncio.wait_for(reader.readline(), 5.0)
+        resp = json.loads(raw.decode("utf-8"))
+    finally:
+        writer.close()
+    if "error" in resp:
+        raise RuntimeError(str(resp["error"]))
+    return resp.get("value")
+
+
+# ------------------------------------------------ Bezier & Flight Choreography
+def flight_duration(x1: float, y1: float, x2: float, y2: float) -> float:
+    dist = math.hypot(x2 - x1, y2 - y1)
+    return min(max(dist / 1650.0, 0.34), 0.68)
+
+
+def fast_smooth_ease(u: float) -> float:
+    """Exact match to `Engine.fastSmoothEase(u)` in `app/physics.js`."""
+    t = max(0.0, min(1.0, float(u)))
+    if t >= 0.999:
+        return 1.0
+    raw = 1.0 - ((1.0 - t) ** 3.15) * (1.0 + 2.15 * t)
+    return max(0.0, min(1.0, raw))
+
+
+def bezier_control_point(x0: float, y0: float, x1: float, y1: float) -> tuple[float, float]:
+    """Quadratic Bezier hydro-lift control point matching `planFlight()` in `app/overlay.js`."""
+    dx = x1 - x0
+    dy = y1 - y0
+    dist = max(1.0, math.hypot(dx, dy))
+    mid_x = (x0 + x1) * 0.5
+    mid_y = (y0 + y1) * 0.5
+    nx = -dy / dist
+    ny = dx / dist
+    if ny > 0.0 or (ny == 0.0 and nx > 0.0):
+        nx = -nx
+        ny = -ny
+    lift = min(dist * 0.16, 72.0)
+    return mid_x + nx * lift, mid_y + ny * lift
+
+
+def bezier_point(
+    x0: float, y0: float, cx: float, cy: float, x1: float, y1: float, u: float
+) -> tuple[float, float]:
+    e = fast_smooth_ease(u)
+    om = 1.0 - e
+    px = om * om * x0 + 2.0 * om * e * cx + e * e * x1
+    py = om * om * y0 + 2.0 * om * e * cy + e * e * y1
+    return px, py
+
+
+def bezier_arc_points(x0: float, y0: float, x1: float, y1: float, steps: int = 50) -> list[tuple[float, float]]:
+    """Precompute `steps` eased points along the quadratic Bezier flight arc."""
+    n = max(2, int(steps))
+    cx, cy = bezier_control_point(x0, y0, x1, y1)
+    return [bezier_point(x0, y0, cx, cy, x1, y1, i / n) for i in range(1, n + 1)]
+
+
+# --------------------------------------------------------- Coordinate Scaling
+def scale_draw_args(verb: str, args: dict[str, Any], mapping: Mapping) -> dict[str, Any]:
+    out = dict(args)
+    if "x" in out and "y" in out:
+        gx, gy = mapping.to_global(float(out["x"]), float(out["y"]))
+        out["x"], out["y"] = round(gx, 1), round(gy, 1)
+    if "x1" in out and "y1" in out:
+        gx1, gy1 = mapping.to_global(float(out["x1"]), float(out["y1"]))
+        out["x1"], out["y1"] = round(gx1, 1), round(gy1, 1)
+    if "x2" in out and "y2" in out:
+        gx2, gy2 = mapping.to_global(float(out["x2"]), float(out["y2"]))
+        out["x2"], out["y2"] = round(gx2, 1), round(gy2, 1)
+    if "w" in out and "h" in out:
+        dw, dh = mapping.scale_delta(float(out["w"]), float(out["h"]))
+        out["w"], out["h"] = round(dw, 1), round(dh, 1)
+    if "r" in out:
+        drx, dry = mapping.scale_delta(float(out["r"]), float(out["r"]))
+        out["r"] = round((abs(drx) + abs(dry)) * 0.5, 1)
+    if "pts" in out and isinstance(out["pts"], list):
+        out["pts"] = [list(mapping.to_global(float(px), float(py))) for px, py in out["pts"]]
+    if "moves" in out and isinstance(out["moves"], list):
+        out["moves"] = [
+            [round(dx, 1), round(dy, 1)]
+            for dx, dy in (mapping.scale_delta(float(mx), float(my)) for mx, my in out["moves"])
+        ]
+    return out
+
+
+def scale_rect_to_frame(
+    gx: float, gy: float, gw: float, gh: float, mapping: Mapping
+) -> tuple[int, int, int, int] | None:
+    """Convert a physical screen rectangle `(gx, gy, gw, gh)` to `frame` pixel `[x, y, w, h]`."""
+    if mapping.width_pt <= 0 or mapping.height_pt <= 0 or gw <= 0 or gh <= 0:
+        return None
+    sx = mapping.shot_w / mapping.width_pt
+    sy = mapping.shot_h / mapping.height_pt
+    x1 = (gx - mapping.origin_x) * sx
+    y1 = (gy - mapping.origin_y) * sy
+    x2 = (gx + gw - mapping.origin_x) * sx
+    y2 = (gy + gh - mapping.origin_y) * sy
+    cx1 = max(0, min(mapping.shot_w, int(round(x1))))
+    cy1 = max(0, min(mapping.shot_h, int(round(y1))))
+    cx2 = max(0, min(mapping.shot_w, int(round(x2))))
+    cy2 = max(0, min(mapping.shot_h, int(round(y2))))
+    if cx2 <= cx1 or cy2 <= cy1:
+        return None
+    return cx1, cy1, cx2 - cx1, cy2 - cy1
+
+
+_AX_QUERY_ROLE_MAP = {
+    "button": "AXButton",
+    "axbutton": "AXButton",
+    "edit": "AXTextField",
+    "field": "AXTextField",
+    "document": "AXTextArea",
+    "textfield": "AXTextField",
+    "axtextfield": "AXTextField",
+    "axtextarea": "AXTextArea",
+    "combobox": "AXComboBox",
+    "axcombobox": "AXComboBox",
+    "checkbox": "AXCheckBox",
+    "axcheckbox": "AXCheckBox",
+    "radiobutton": "AXRadioButton",
+    "axradiobutton": "AXRadioButton",
+    "hyperlink": "AXLink",
+    "link": "AXLink",
+    "axlink": "AXLink",
+    "menuitem": "AXMenuItem",
+    "axmenuitem": "AXMenuItem",
+    "tabitem": "AXTab",
+    "tab": "AXTab",
+    "axtab": "AXTab",
+    "listitem": "AXRow",
+    "axrow": "AXRow",
+    "axcell": "AXCell",
+    "text": "AXStaticText",
+    "static": "AXStaticText",
+    "axstatictext": "AXStaticText",
+}
+
+
+def normalize_ax_query_role(role: str) -> str:
+    clean = str(role or "").strip()
+    if not clean:
+        return "AXGroup"
+    mapped = _AX_QUERY_ROLE_MAP.get(clean.lower())
+    if mapped:
+        return mapped
+    return clean if clean.startswith("AX") else f"AX{clean}"
+
+
+# ----------------------------------------- Win32 Non-Cursor Fallbacks & Open
+class _GUITHREADINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("flags", wintypes.DWORD),
+        ("hwndActive", wintypes.HWND),
+        ("hwndFocus", wintypes.HWND),
+        ("hwndCapture", wintypes.HWND),
+        ("hwndMenuOwner", wintypes.HWND),
+        ("hwndMoveSize", wintypes.HWND),
+        ("hwndCaret", wintypes.HWND),
+        ("rcCaret", wintypes.RECT),
+    ]
+
+
+_U32 = None
+_K32 = None
+
+
+def _win32_apis() -> tuple[Any, Any]:
+    global _U32, _K32
+    if _U32 is not None and _K32 is not None:
+        return _U32, _K32
+    ensure_dpi_aware()
+    u32 = ctypes.WinDLL("user32", use_last_error=True)
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    u32.WindowFromPoint.argtypes = [wintypes.POINT]
+    u32.WindowFromPoint.restype = wintypes.HWND
+    u32.ChildWindowFromPointEx.argtypes = [wintypes.HWND, wintypes.POINT, wintypes.UINT]
+    u32.ChildWindowFromPointEx.restype = wintypes.HWND
+    u32.ScreenToClient.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+    u32.ScreenToClient.restype = wintypes.BOOL
+    u32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    u32.PostMessageW.restype = wintypes.BOOL
+    u32.GetForegroundWindow.argtypes = []
+    u32.GetForegroundWindow.restype = wintypes.HWND
+    u32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    u32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    u32.GetGUIThreadInfo.argtypes = [wintypes.DWORD, ctypes.POINTER(_GUITHREADINFO)]
+    u32.GetGUIThreadInfo.restype = wintypes.BOOL
+    u32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    u32.GetWindowTextLengthW.restype = ctypes.c_int
+    u32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    u32.GetWindowTextW.restype = ctypes.c_int
+    u32.RealGetWindowClassW.argtypes = [wintypes.HWND, wintypes.LPWSTR, wintypes.UINT]
+    u32.RealGetWindowClassW.restype = wintypes.UINT
+    u32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    u32.GetWindowRect.restype = wintypes.BOOL
+    u32.IsWindowVisible.argtypes = [wintypes.HWND]
+    u32.IsWindowVisible.restype = wintypes.BOOL
+    u32.IsIconic.argtypes = [wintypes.HWND]
+    u32.IsIconic.restype = wintypes.BOOL
+    u32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    u32.ShowWindow.restype = wintypes.BOOL
+    u32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    u32.SetForegroundWindow.restype = wintypes.BOOL
+    u32.IsWindowEnabled.argtypes = [wintypes.HWND]
+    u32.IsWindowEnabled.restype = wintypes.BOOL
+    u32.EnumWindows.argtypes = [ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM), wintypes.LPARAM]
+    u32.EnumWindows.restype = wintypes.BOOL
+    u32.EnumChildWindows.argtypes = [
+        wintypes.HWND,
+        ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM),
+        wintypes.LPARAM,
+    ]
+    u32.EnumChildWindows.restype = wintypes.BOOL
+
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    k32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+
+    _U32, _K32 = u32, k32
+    return u32, k32
+
+
+def _hwnd_title(u32: Any, hwnd: int) -> str:
+    length = int(u32.GetWindowTextLengthW(hwnd))
+    if length <= 0:
+        return ""
+    cap = min(length + 2, 512)
+    buf = ctypes.create_unicode_buffer(cap)
+    n = int(u32.GetWindowTextW(hwnd, buf, cap))
+    return buf.value[:n].strip() if n > 0 else ""
+
+
+def _hwnd_class(u32: Any, hwnd: int) -> str:
+    buf = ctypes.create_unicode_buffer(256)
+    n = int(u32.RealGetWindowClassW(hwnd, buf, 256))
+    return buf.value[:n].strip() if n > 0 else ""
+
+
+def _hwnd_proc_info(u32: Any, k32: Any, hwnd: int) -> tuple[int, str, str]:
+    pid = wintypes.DWORD(0)
+    u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    if not pid.value:
+        return 0, "", ""
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+    if not h:
+        return int(pid.value), "", ""
+    try:
+        size = wintypes.DWORD(512)
+        buf = ctypes.create_unicode_buffer(512)
+        if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+            full_path = buf.value[: size.value]
+            return int(pid.value), Path(full_path).stem, full_path
+        return int(pid.value), "", ""
+    finally:
+        k32.CloseHandle(h)
+
+
+def _is_freedive_own_process(proc_name: str, full_path: str) -> bool:
+    plow = proc_name.lower()
+    if plow in ("freedive", "freedivevoicesync", "freediveuia"):
+        return True
+    if full_path:
+        try:
+            norm_full = os.path.normcase(os.path.abspath(full_path))
+            norm_root = os.path.normcase(os.path.abspath(str(ROOT_DIR))) + os.sep
+            if norm_full.startswith(norm_root):
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def _pack_lparam_xy(x: int, y: int) -> int:
+    return ((int(y) & 0xFFFF) << 16) | (int(x) & 0xFFFF)
+
+
+def _deepest_hwnd_at(u32: Any, gx: int, gy: int) -> int:
+    hwnd = u32.WindowFromPoint(wintypes.POINT(gx, gy))
+    if not hwnd:
+        return 0
+    CWP_SKIPINVISIBLE = 0x0001
+    CWP_SKIPDISABLED = 0x0002
+    CWP_SKIPTRANSPARENT = 0x0004
+    flags = CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT
+    seen: set[int] = set()
+    cur = hwnd
+    while cur and int(cur) not in seen:
+        seen.add(int(cur))
+        pt = wintypes.POINT(gx, gy)
+        if not u32.ScreenToClient(cur, ctypes.byref(pt)):
+            break
+        child = u32.ChildWindowFromPointEx(cur, pt, flags)
+        if not child or child == cur:
+            break
+        cur = child
+    return int(cur)
+
+
+def _fallback_bg_click(gx: int, gy: int, button: str = "left", count: int = 1) -> str | None:
+    u32, _ = _win32_apis()
+    hwnd = _deepest_hwnd_at(u32, gx, gy)
+    if not hwnd:
+        return "no_target_app"
+    pt = wintypes.POINT(gx, gy)
+    u32.ScreenToClient(hwnd, ctypes.byref(pt))
+    lp = _pack_lparam_xy(pt.x, pt.y)
+
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK = 0x0201, 0x0202, 0x0203
+    WM_RBUTTONDOWN, WM_RBUTTONUP = 0x0204, 0x0205
+    WM_MBUTTONDOWN, WM_MBUTTONUP = 0x0207, 0x0208
+    MK_LBUTTON, MK_RBUTTON, MK_MBUTTON = 0x0001, 0x0002, 0x0010
+
+    btn = button.lower()
+    if btn == "right":
+        down_msg, up_msg, mk = WM_RBUTTONDOWN, WM_RBUTTONUP, MK_RBUTTON
+    elif btn == "middle":
+        down_msg, up_msg, mk = WM_MBUTTONDOWN, WM_MBUTTONUP, MK_MBUTTON
+    else:
+        down_msg, up_msg, mk = WM_LBUTTONDOWN, WM_LBUTTONUP, MK_LBUTTON
+
+    for idx in range(max(1, count)):
+        msg = WM_LBUTTONDBLCLK if (btn == "left" and idx == 1 and count >= 2) else down_msg
+        u32.PostMessageW(hwnd, msg, mk, lp)
+        u32.PostMessageW(hwnd, up_msg, 0, lp)
+    return None
+
+
+def _fallback_bg_type(text: str, target_xy: tuple[int, int] | None = None) -> str | None:
+    u32, _ = _win32_apis()
+    hwnd = 0
+    if target_xy is not None:
+        hwnd = _deepest_hwnd_at(u32, target_xy[0], target_xy[1])
+    if not hwnd:
+        fg = u32.GetForegroundWindow()
+        if fg:
+            tid = u32.GetWindowThreadProcessId(fg, None)
+            gti = _GUITHREADINFO()
+            gti.cbSize = ctypes.sizeof(_GUITHREADINFO)
+            if tid and u32.GetGUIThreadInfo(tid, ctypes.byref(gti)) and gti.hwndFocus:
+                hwnd = int(gti.hwndFocus)
+            else:
+                hwnd = int(fg)
+    if not hwnd:
+        return "no_target_app"
+
+    WM_KEYDOWN, WM_KEYUP, WM_CHAR = 0x0100, 0x0101, 0x0102
+    VK_RETURN = 0x0D
+    for ch in text:
+        if ch == "\r":
+            continue
+        if ch == "\n":
+            u32.PostMessageW(hwnd, WM_KEYDOWN, VK_RETURN, 0x001C0001)
+            u32.PostMessageW(hwnd, WM_KEYUP, VK_RETURN, 0xC01C0001)
+        else:
+            units = ch.encode("utf-16-le")
+            for i in range(0, len(units), 2):
+                cu = units[i] | (units[i + 1] << 8)
+                u32.PostMessageW(hwnd, WM_CHAR, cu, 1)
+    return None
+
+
+def _fallback_bg_scroll(gx: int, gy: int, dx_px: int, dy_px: int) -> str | None:
+    u32, _ = _win32_apis()
+    hwnd = _deepest_hwnd_at(u32, gx, gy)
+    if not hwnd:
+        return "no_target_app"
+    WM_MOUSEWHEEL = 0x020A
+    WM_MOUSEHWHEEL = 0x020E
+    WHEEL_DELTA = 120
+    lp = _pack_lparam_xy(gx, gy)
+    if dy_px:
+        lines_y = -round(dy_px / 40.0) or (-1 if dy_px > 0 else 1)
+        wp = ((lines_y * WHEEL_DELTA) & 0xFFFF) << 16
+        u32.PostMessageW(hwnd, WM_MOUSEWHEEL, wp, lp)
+    if dx_px:
+        lines_x = round(dx_px / 40.0) or (1 if dx_px > 0 else -1)
+        wp = ((lines_x * WHEEL_DELTA) & 0xFFFF) << 16
+        u32.PostMessageW(hwnd, WM_MOUSEHWHEEL, wp, lp)
+    return None
+
+
+def _fallback_bg_drag(x1: int, y1: int, x2: int, y2: int) -> str | None:
+    u32, _ = _win32_apis()
+    hwnd = _deepest_hwnd_at(u32, x1, y1)
+    if not hwnd:
+        return "no_target_app"
+    WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP = 0x0200, 0x0201, 0x0202
+    MK_LBUTTON = 0x0001
+    p1 = wintypes.POINT(x1, y1)
+    p2 = wintypes.POINT(x2, y2)
+    u32.ScreenToClient(hwnd, ctypes.byref(p1))
+    u32.ScreenToClient(hwnd, ctypes.byref(p2))
+    u32.PostMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, _pack_lparam_xy(p1.x, p1.y))
+    steps = 6
+    for i in range(1, steps + 1):
+        ix = round(p1.x + (p2.x - p1.x) * i / steps)
+        iy = round(p1.y + (p2.y - p1.y) * i / steps)
+        u32.PostMessageW(hwnd, WM_MOUSEMOVE, MK_LBUTTON, _pack_lparam_xy(ix, iy))
+    u32.PostMessageW(hwnd, WM_LBUTTONUP, 0, _pack_lparam_xy(p2.x, p2.y))
+    return None
+
+
+def _win32_role_from_class(cls_low: str) -> str:
+    if not cls_low:
+        return ""
+    if "richedit" in cls_low or "textbox" in cls_low or "edit" in cls_low or "scintilla" in cls_low:
+        return "field"
+    if "combobox" in cls_low:
+        return "combobox"
+    if "button" in cls_low:
+        return "button"
+    if "syslink" in cls_low:
+        return "link"
+    if "systabcontrol" in cls_low:
+        return "tab"
+    if "listbox" in cls_low or "syslistview" in cls_low:
+        return "listitem"
+    return ""
+
+
+def _fallback_focus_at_point(gx: int, gy: int, after_cmd: str) -> dict[str, Any] | None:
+    u32, k32 = _win32_apis()
+    hwnd = _deepest_hwnd_at(u32, gx, gy)
+    if not hwnd:
+        return None
+    _, pname, full_path = _hwnd_proc_info(u32, k32, hwnd)
+    if _is_freedive_own_process(pname, full_path):
+        return None
+    role = _win32_role_from_class(_hwnd_class(u32, hwnd).lower())
+    if not role:
+        return None
+    out: dict[str, Any] = {"role": role}
+    title = _hwnd_title(u32, hwnd)
+    if title:
+        out["title"] = title[:200]
+    fg = u32.GetForegroundWindow()
+    ctx = _hwnd_title(u32, fg) if fg else ""
+    if ctx:
+        out["context"] = ctx[:200]
+    if after_cmd:
+        out["after_cmd"] = after_cmd
+    return out
+
+
+def _fallback_state(after_cmd: str) -> dict[str, Any]:
+    u32, k32 = _win32_apis()
+    fg = u32.GetForegroundWindow()
+    if not fg:
+        return {}
+    title = _hwnd_title(u32, fg)
+    _, proc_name, full_path = _hwnd_proc_info(u32, k32, fg)
+    if _is_freedive_own_process(proc_name, full_path):
+        return {}
+    frontmost = proc_name or title
+    out: dict[str, Any] = {}
+    if frontmost:
+        out["frontmost_app"] = frontmost
+    tid = u32.GetWindowThreadProcessId(fg, None)
+    gti = _GUITHREADINFO()
+    gti.cbSize = ctypes.sizeof(_GUITHREADINFO)
+    focus_hwnd = int(gti.hwndFocus) if (tid and u32.GetGUIThreadInfo(tid, ctypes.byref(gti)) and gti.hwndFocus) else int(fg)
+    role = _win32_role_from_class(_hwnd_class(u32, focus_hwnd).lower())
+    if not role:
+        # Check visible editable child HWND inside Win11 composite apps (e.g. Notepad RichEditD2DPT)
+        found_child = 0
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def _find_edit_cb(ch: int, _lp: int) -> bool:
+            nonlocal found_child, role
+            if not u32.IsWindowVisible(ch) or not u32.IsWindowEnabled(ch):
+                return True
+            r = _win32_role_from_class(_hwnd_class(u32, ch).lower())
+            if r in ("field", "combobox"):
+                found_child = int(ch)
+                role = r
+                return False
+            return True
+
+        try:
+            u32.EnumChildWindows(fg, _find_edit_cb, 0)
+        except Exception:
+            pass
+        if found_child:
+            focus_hwnd = found_child
+
+    if role:
+        ax_focus: dict[str, Any] = {"role": role}
+        ftitle = _hwnd_title(u32, focus_hwnd)
+        if ftitle:
+            ax_focus["title"] = ftitle
+        if title:
+            ax_focus["context"] = title
+        if after_cmd:
+            ax_focus["after_cmd"] = after_cmd
+        out["ax_focus"] = ax_focus
+    return out
+
+
+def _switch_existing_window(query: str) -> bool:
+    u32, k32 = _win32_apis()
+    q = query.strip().lower().removesuffix(".exe")
+    if not q:
+        return False
+    proc_hints = {
+        "notepad": ("notepad",),
+        "calculator": ("calculatorapp", "calc"),
+        "calc": ("calculatorapp", "calc"),
+        "chrome": ("chrome",),
+        "google chrome": ("chrome",),
+        "edge": ("msedge",),
+        "microsoft edge": ("msedge",),
+        "explorer": ("explorer",),
+        "file explorer": ("explorer",),
+        "code": ("code",),
+        "vscode": ("code",),
+        "visual studio code": ("code",),
+        "terminal": ("windowsterminal", "wt"),
+        "windows terminal": ("windowsterminal", "wt"),
+        "paint": ("mspaint",),
+    }.get(q, (q,))
+
+    matched_hwnd = 0
+    own_pid = os.getpid()
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def _enum_cb(hwnd: int, _lparam: int) -> bool:
+        nonlocal matched_hwnd
+        if not u32.IsWindowVisible(hwnd):
+            return True
+        title = _hwnd_title(u32, hwnd)
+        if not title:
+            return True
+        pid, pname, full_path = _hwnd_proc_info(u32, k32, hwnd)
+        plow = pname.lower()
+        if pid == own_pid or _is_freedive_own_process(pname, full_path):
+            return True
+        tlow = title.lower()
+        if any(h == plow or h in tlow for h in proc_hints):
+            matched_hwnd = int(hwnd)
+            return False
+        return True
+
+    u32.EnumWindows(_enum_cb, 0)
+    if not matched_hwnd:
+        return False
+    SW_RESTORE = 9
+    if u32.IsIconic(matched_hwnd):
+        u32.ShowWindow(matched_hwnd, SW_RESTORE)
+    u32.SetForegroundWindow(matched_hwnd)
+    return True
+
+
+def _lookup_app_paths(exe_name: str) -> str | None:
+    candidates = [exe_name] if exe_name.lower().endswith(".exe") else [f"{exe_name}.exe", exe_name]
+    for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        for cand in candidates:
+            subkey = rf"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{cand}"
+            try:
+                with winreg.OpenKey(root, subkey) as key:
+                    val, _ = winreg.QueryValueEx(key, "")
+                    if isinstance(val, str) and val.strip() and Path(val.strip('"')).exists():
+                        return val.strip('"')
+            except OSError:
+                continue
+    return None
+
+
+def _lookup_start_menu_shortcut(query: str) -> str | None:
+    q = query.strip().lower()
+    roots = [
+        Path(os.environ.get("APPDATA", "")) / r"Microsoft\Windows\Start Menu\Programs",
+        Path(os.environ.get("PROGRAMDATA", r"C:\ProgramData")) / r"Microsoft\Windows\Start Menu\Programs",
+    ]
+    partial: str | None = None
+    for root in roots:
+        if not root.is_dir():
+            continue
+        try:
+            for lnk in root.rglob("*.lnk"):
+                stem = lnk.stem.lower()
+                if stem == q:
+                    return str(lnk)
+                if partial is None and q in stem:
+                    partial = str(lnk)
+        except OSError:
+            continue
+    return partial
+
+
+def open_windows_app(name: str) -> str | None:
+    target = name.strip()
+    if not target:
+        return "open_not_found"
+
+    low = target.lower()
+    folder_aliases = {
+        "downloads": Path.home() / "Downloads",
+        "documents": Path.home() / "Documents",
+        "desktop": Path.home() / "Desktop",
+        "pictures": Path.home() / "Pictures",
+    }
+    if low in folder_aliases:
+        try:
+            os.startfile(str(folder_aliases[low]))  # type: ignore[attr-defined]
+            return None
+        except OSError:
+            return "open_not_found"
+
+    expanded = Path(os.path.expandvars(os.path.expanduser(target)))
+    if expanded.exists():
+        try:
+            os.startfile(str(expanded))  # type: ignore[attr-defined]
+            return None
+        except OSError:
+            return "open_not_found"
+
+    if _switch_existing_window(target):
+        return None
+
+    aliases = {
+        "notepad": "notepad.exe",
+        "calculator": "calc.exe",
+        "calc": "calc.exe",
+        "explorer": "explorer.exe",
+        "file explorer": "explorer.exe",
+        "files": "explorer.exe",
+        "cmd": "cmd.exe",
+        "command prompt": "cmd.exe",
+        "powershell": "powershell.exe",
+        "terminal": "wt.exe",
+        "windows terminal": "wt.exe",
+        "wt": "wt.exe",
+        "paint": "mspaint.exe",
+        "mspaint": "mspaint.exe",
+        "settings": "ms-settings:",
+        "task manager": "taskmgr.exe",
+        "taskmgr": "taskmgr.exe",
+        "chrome": "chrome.exe",
+        "google chrome": "chrome.exe",
+        "edge": "msedge.exe",
+        "microsoft edge": "msedge.exe",
+        "code": "code",
+        "vscode": "code",
+        "visual studio code": "code",
+    }
+    resolved = aliases.get(low, target)
+    resolved = _lookup_app_paths(resolved) or shutil.which(resolved) or _lookup_start_menu_shortcut(target) or resolved
+
+    try:
+        os.startfile(resolved)  # type: ignore[attr-defined]
+        return None
+    except OSError:
+        try:
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            res = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-Command", f"Start-Process -FilePath {json.dumps(resolved)}"],
+                capture_output=True,
+                text=True,
+                timeout=4.0,
+                creationflags=creationflags,
+            )
+            return None if res.returncode == 0 else "open_not_found"
+        except Exception:
+            return "open_not_found"
+
+
+def _set_clipboard_png_fallback(png_b64: str) -> str | None:
+    """STA PowerShell fallback for setting a PNG on Windows clipboard if FreediveUia.exe is absent."""
+    ps_script = (
+        "Add-Type -AssemblyName System.Windows.Forms, System.Drawing; "
+        "$b64 = [Console]::In.ReadToEnd().Trim(); "
+        "$bytes = [Convert]::FromBase64String($b64); "
+        "$ms = New-Object System.IO.MemoryStream(,$bytes); "
+        "$img = [System.Drawing.Image]::FromStream($ms); "
+        "[System.Windows.Forms.Clipboard]::SetImage($img); "
+        "$img.Dispose(); $ms.Dispose()"
+    )
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    try:
+        res = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-STA", "-Command", ps_script],
+            input=png_b64,
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            creationflags=creationflags,
+        )
+        return None if res.returncode == 0 else "clipboard_failed"
+    except Exception as exc:
+        log_err(f"Clipboard fallback error: {exc}")
+        return "clipboard_failed"
+
+
+# --------------------------------------------------- FreediveUia.exe JSON IPC
+class FreediveUiaClient:
+    """Persistent async JSON-lines IPC client for `bin\\FreediveUia.exe`."""
+
+    def __init__(self, exe_path: Path = UIA_EXE) -> None:
+        self.exe_path = exe_path
+        self.proc: asyncio.subprocess.Process | None = None
+        self._start_lock = asyncio.Lock()
+        self._req_lock = asyncio.Lock()
+        self._pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self._reader_task: asyncio.Task[None] | None = None
+        self._stderr_task: asyncio.Task[None] | None = None
+        self._seq = 0
+        self._mtime_ns: int | None = None
+
+    async def ensure_started(self) -> bool:
+        if not self.exe_path.is_file():
+            return False
+        async with self._start_lock:
+            try:
+                cur_mtime = self.exe_path.stat().st_mtime_ns
+            except OSError:
+                return False
+            if self.proc is not None and self.proc.returncode is None:
+                if self._mtime_ns == cur_mtime:
+                    return True
+                await self._stop_unlocked()
+
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            try:
+                self.proc = await asyncio.create_subprocess_exec(
+                    str(self.exe_path),
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    creationflags=creationflags,
+                    limit=4 << 20,
+                )
+                self._mtime_ns = cur_mtime
+                self._reader_task = asyncio.create_task(self._read_stdout(self.proc))
+                self._stderr_task = asyncio.create_task(self._drain_stderr(self.proc))
+                return True
+            except Exception as exc:
+                log_err(f"Failed to start FreediveUia.exe: {exc}")
+                self.proc = None
+                return False
+
+    async def _read_stdout(self, proc: asyncio.subprocess.Process) -> None:
+        assert proc.stdout is not None
+        try:
+            while True:
+                raw = await proc.stdout.readline()
+                if not raw:
+                    break
+                line = raw.decode("utf-8", errors="replace").strip()
+                if not line or not line.startswith("{"):
+                    continue
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    continue
+                req_id = str(msg.get("id", ""))
+                fut = self._pending.pop(req_id, None)
+                if fut is not None and not fut.done():
+                    fut.set_result(msg)
+        except Exception as exc:
+            log_err(f"FreediveUia stdout reader ended: {exc}")
+        finally:
+            for fut in list(self._pending.values()):
+                if not fut.done():
+                    fut.cancel()
+            self._pending.clear()
+
+    async def _drain_stderr(self, proc: asyncio.subprocess.Process) -> None:
+        assert proc.stderr is not None
+        try:
+            while True:
+                raw = await proc.stderr.readline()
+                if not raw:
+                    break
+                text = raw.decode("utf-8", errors="replace").strip()
+                if text:
+                    log_err(f"[FreediveUia] {text}")
+        except Exception:
+            pass
+
+    async def request(
+        self,
+        op: str,
+        timeout: float = 3.2,
+        *,
+        lock_timeout: float | None = None,
+        **params: Any,
+    ) -> dict[str, Any] | None:
+        if not await self.ensure_started():
+            return None
+        if lock_timeout is not None:
+            try:
+                await asyncio.wait_for(self._req_lock.acquire(), lock_timeout)
+            except TimeoutError:
+                return None
+        else:
+            await self._req_lock.acquire()
+        try:
+            proc = self.proc
+            if proc is None or proc.stdin is None or proc.returncode is not None:
+                if not await self.ensure_started():
+                    return None
+                proc = self.proc
+                if proc is None or proc.stdin is None or proc.returncode is not None:
+                    return None
+            self._seq += 1
+            req_id = f"uia_{self._seq}"
+            payload = {"id": req_id, "op": op, **params}
+            fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+            self._pending[req_id] = fut
+            try:
+                data = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+                proc.stdin.write(data)
+                await proc.stdin.drain()
+                return await asyncio.wait_for(fut, timeout)
+            except Exception as exc:
+                log_err(f"FreediveUia op={op!r} failed: {type(exc).__name__}: {exc}")
+                return None
+            finally:
+                self._pending.pop(req_id, None)
+        finally:
+            self._req_lock.release()
+
+    async def _stop_unlocked(self) -> None:
+        proc, self.proc = self.proc, None
+        for task in (self._reader_task, self._stderr_task):
+            if task is not None:
+                task.cancel()
+        self._reader_task = None
+        self._stderr_task = None
+        if proc is not None:
+            try:
+                if proc.stdin is not None:
+                    proc.stdin.close()
+                if proc.returncode is None:
+                    proc.terminate()
+                    try:
+                        await asyncio.wait_for(proc.wait(), 1.0)
+                    except TimeoutError:
+                        proc.kill()
+            except Exception:
+                pass
+
+    async def close(self) -> None:
+        async with self._start_lock:
+            await self._stop_unlocked()
+
+
+# --------------------------------------------------------- Session Bridge
+class SkydiveSessionBridge:
+    def __init__(self, port: int = DEFAULT_PORT, mode: str = "background") -> None:
+        self.port = port
+        self.ws_url = f"ws://127.0.0.1:{self.port}/v1/session"
+        self.cfg = load_config()
+        self.clock = SessionClock()
+        self.ring = FrameRing(self.cfg.ring_size)
+        self.killswitch = KillSwitch()
+        self.live_backend = make_input_backend(True)
+        self.dry_backend = make_input_backend(False)
+        self.live_executor = Executor(self.live_backend, self.clock, self.killswitch, live=True)
+        self.dry_executor = Executor(self.dry_backend, self.clock, self.killswitch, live=False)
+        self.uia = FreediveUiaClient()
+        self.ws: Any = None
+        self.mode = mode if mode in VALID_MODES else "background"
+        self.running = True
+        self.last_tip: tuple[float, float] = cursor_position()
+        self.last_cmd_id: str = ""
+        self.last_bg_target: tuple[int, int] | None = None
+        self.capturer: Capturer | None = None
+        self.monitor: UserInputMonitor | None = None
+        self.brain_proc: subprocess.Popen | None = None
+        self._stdin_queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+
+    def start_capture_and_hooks(self, loop: asyncio.AbstractEventLoop) -> None:
+        display = pick_display(self.cfg.display)
+        cap_backend = make_backend("auto", self.cfg.exclude_bundle_ids)
+        self.capturer = Capturer(
+            cap_backend,
+            display,
+            self.clock,
+            self.ring,
+            fps=self.cfg.fps,
+            max_edge=self.cfg.max_edge,
+            jpeg_quality=self.cfg.jpeg_quality,
+            gate=ChangeGate(self.cfg.change_threshold, self.cfg.heartbeat_s),
+        ).start()
+
+        def on_kill() -> None:
+            loop.call_soon_threadsafe(asyncio.create_task, self.handle_escape_killswitch())
+
+        self.monitor = UserInputMonitor(self.killswitch, on_user_input=None, on_kill=on_kill).start()
+
+    async def handle_escape_killswitch(self) -> None:
+        self.live_executor.release_all()
+        emit_ui("escape", message="Paused (Esc x2)")
+        if self.ws is not None:
+            try:
+                await self.send_ws("computer.input.nack", scope="escape")
+            except Exception:
+                pass
+        # Keep the old killswitch tripped long enough for any active flight loop (<16ms) to see it,
+        # then swap in a fresh KillSwitch and rebind UserInputMonitor + Executor!
+        await asyncio.sleep(0.03)
+        self.killswitch = KillSwitch()
+        self.live_executor.killswitch = self.killswitch
+        self.dry_executor.killswitch = self.killswitch
+        if self.monitor is not None:
+            self.monitor.killswitch = self.killswitch
+
+    async def _interruptible_sleep(self, duration_s: float) -> bool:
+        """Sleep up to `duration_s`, returning `False` within <16ms if `Esc x2` tripped."""
+        deadline = time.perf_counter() + max(0.0, duration_s)
+        while True:
+            if self.killswitch.stopped:
+                return False
+            rem = deadline - time.perf_counter()
+            if rem <= 0:
+                return True
+            await asyncio.sleep(min(rem, 0.014))
+
+    async def _glide_physical_cursor(self, sx: float, sy: float, dur: float) -> bool:
+        """Smoothly glide the real Windows OS cursor (`OUR_TAG`) along the Pelagic Manta Bezier arc."""
+        x0, y0 = cursor_position()
+        dist = math.hypot(sx - x0, sy - y0)
+        if dist < 1.5:
+            if self.killswitch.stopped:
+                return False
+            self.live_backend._dispatch(self.live_backend._move_inputs(sx, sy))
+            self.live_executor.pointer = (sx, sy)
+            return True
+
+        steps = max(45, min(60, int(round(dur * 100))))
+        cx, cy = bezier_control_point(x0, y0, sx, sy)
+        t0 = time.perf_counter()
+        for step in range(1, steps + 1):
+            if self.killswitch.stopped:
+                return False
+            target_t = t0 + (dur * step / steps)
+            rem = target_t - time.perf_counter()
+            if rem > 0:
+                await asyncio.sleep(min(rem, 0.014))
+                if self.killswitch.stopped:
+                    return False
+            u = 1.0 if step == steps else min(1.0, (time.perf_counter() - t0) / max(dur, 1e-3))
+            px, py = bezier_point(x0, y0, cx, cy, sx, sy, u)
+            self.live_backend._dispatch(self.live_backend._move_inputs(px, py))
+            self.live_executor.pointer = (px, py)
+        return not self.killswitch.stopped
+
+    async def send_ws(self, kind: str, **data: Any) -> None:
+        if self.ws is None:
+            return
+        msg = {
+            "type": kind,
+            "id": f"c_{int(self.clock.now() * 1000)}",
+            "ts": self.clock.now(),
+            "data": data,
+        }
+        await self.ws.send(json.dumps(msg, allow_nan=False))
+
+    async def frame_pump(self) -> None:
+        last_sent_seq = 0
+        while self.running and self.ws is not None:
+            frame = self.ring.newest()
+            if frame is not None and frame.seq > last_sent_seq:
+                last_sent_seq = frame.seq
+                ts = self.clock.now()
+                disp_id = frame.display.display_id if frame.display else 1
+                scale = frame.display.scale if frame.display else 1.0
+                await self.ws.send(HEADER.pack(1, ts, frame.seq) + frame.jpeg)
+                await self.send_ws("media.frame.meta", seq=frame.seq, display=int(disp_id), scale=float(scale))
+            await asyncio.sleep(0.12)
+
+    async def _query_element_focus_at(self, ix: int, iy: int, after_cmd: str) -> dict[str, Any] | None:
+        """Resolve `ax_focus` for the UIA/Win32 control at `(ix, iy)` (essential for background clicks)."""
+        specific_roles = {
+            "field",
+            "combobox",
+            "button",
+            "checkbox",
+            "radiobutton",
+            "link",
+            "menuitem",
+            "tab",
+            "listitem",
+        }
+        resp = await self.uia.request("element_at", timeout=1.5, lock_timeout=0.5, x=ix, y=iy, depth=3)
+        if isinstance(resp, dict) and resp.get("ok") is True:
+            chain = [c for c in (resp.get("chain") or []) if isinstance(c, dict)]
+            if chain:
+                chosen = next(
+                    (c for c in chain if str(c.get("role") or "").strip().lower() in specific_roles),
+                    None,
+                )
+                win_ctx = next(
+                    (
+                        str(c.get("title") or "").strip()
+                        for c in reversed(chain)
+                        if str(c.get("title") or "").strip()
+                    ),
+                    "",
+                )
+                if chosen is not None:
+                    role = str(chosen.get("role") or "").strip().lower()[:64]
+                    title = str(chosen.get("title") or "").strip()[:200]
+                    focus: dict[str, Any] = {"role": role}
+                    if title:
+                        focus["title"] = title
+                    if win_ctx and win_ctx != title:
+                        focus["context"] = win_ctx[:200]
+                    if after_cmd:
+                        focus["after_cmd"] = after_cmd
+                    return focus
+        return await asyncio.to_thread(_fallback_focus_at_point, ix, iy, after_cmd)
+
+    async def _query_live_state(self, target_xy: tuple[int, int] | None = None) -> dict[str, Any]:
+        after_cmd = self.last_cmd_id
+        params: dict[str, Any] = {"after_cmd": after_cmd} if after_cmd else {}
+        out: dict[str, Any] = {}
+        resp = await self.uia.request("state", timeout=3.0, lock_timeout=0.5, **params)
+        if isinstance(resp, dict) and resp.get("ok") is True:
+            front = resp.get("frontmost_app")
+            if isinstance(front, str) and front.strip():
+                out["frontmost_app"] = front.strip()[:120]
+            focus = resp.get("ax_focus")
+            if isinstance(focus, dict) and isinstance(focus.get("role"), str) and focus["role"].strip():
+                clean_focus: dict[str, Any] = {"role": focus["role"].strip()[:64]}
+                for k in ("title", "context"):
+                    val = focus.get(k)
+                    if isinstance(val, str) and val.strip():
+                        clean_focus[k] = val.strip()[:200]
+                if after_cmd:
+                    clean_focus["after_cmd"] = after_cmd
+                elif isinstance(focus.get("after_cmd"), str) and focus["after_cmd"]:
+                    clean_focus["after_cmd"] = focus["after_cmd"]
+                out["ax_focus"] = clean_focus
+        else:
+            out = await asyncio.to_thread(_fallback_state, after_cmd)
+
+        # In background mode, bg_type targets `last_bg_target` even when another window stays foreground.
+        if self.mode == "background" and self.last_bg_target is not None:
+            pt_focus = await self._query_element_focus_at(self.last_bg_target[0], self.last_bg_target[1], after_cmd)
+            if pt_focus is not None:
+                out["ax_focus"] = pt_focus
+        elif "ax_focus" not in out and target_xy is not None:
+            pt_focus = await self._query_element_focus_at(target_xy[0], target_xy[1], after_cmd)
+            if pt_focus is not None:
+                out["ax_focus"] = pt_focus
+
+        if "ax_focus" not in out:
+            fb = await asyncio.to_thread(_fallback_state, after_cmd)
+            if "ax_focus" in fb:
+                out["ax_focus"] = fb["ax_focus"]
+            if "frontmost_app" not in out and "frontmost_app" in fb:
+                out["frontmost_app"] = fb["frontmost_app"]
+        return out
+
+    async def _push_client_state_now(self, target_xy: tuple[int, int] | None = None) -> None:
+        if self.ws is None:
+            return
+        held = list(self.live_executor.held.keys)
+        if self.live_executor.held.button:
+            held.append(f"mouse_{self.live_executor.held.button}")
+        extra = await self._query_live_state(target_xy=target_xy)
+        try:
+            await self.send_ws("client.state", held=held, drive_consent=True, **extra)
+        except Exception:
+            pass
+
+    async def state_pump(self) -> None:
+        while self.running and self.ws is not None:
+            held = list(self.live_executor.held.keys)
+            if self.live_executor.held.button:
+                held.append(f"mouse_{self.live_executor.held.button}")
+            extra = await self._query_live_state()
+            payload: dict[str, Any] = {"held": held, "drive_consent": True, **extra}
+            try:
+                await self.send_ws("client.state", **payload)
+            except Exception:
+                return
+            await asyncio.sleep(1.5)
+
+    async def handle_ax_query(self, query_id: str) -> None:
+        if not query_id or self.ws is None:
+            return
+        frame = self.ring.newest()
+        if frame is None:
+            await self.send_ws("ax.result", query_id=query_id, frame=[0, 0], windows=[], elements=[])
+            return
+        mapping = Mapping.for_frame(frame)
+        scaled_windows: list[list[int]] = []
+        scaled_elements: list[dict[str, Any]] = []
+
+        resp = await self.uia.request("ax_query", timeout=1.8, lock_timeout=0.4)
+        if isinstance(resp, dict) and resp.get("ok") is True:
+            for w_rect in resp.get("windows") or []:
+                if isinstance(w_rect, (list, tuple)) and len(w_rect) >= 4:
+                    sr = scale_rect_to_frame(
+                        float(w_rect[0]), float(w_rect[1]), float(w_rect[2]), float(w_rect[3]), mapping
+                    )
+                    if sr is not None:
+                        scaled_windows.append([sr[0], sr[1], sr[2], sr[3]])
+            for el in resp.get("elements") or []:
+                if not isinstance(el, dict):
+                    continue
+                try:
+                    sr = scale_rect_to_frame(
+                        float(el.get("x", 0)),
+                        float(el.get("y", 0)),
+                        float(el.get("w", 0)),
+                        float(el.get("h", 0)),
+                        mapping,
+                    )
+                except (TypeError, ValueError):
+                    sr = None
+                if sr is None:
+                    continue
+                entry: dict[str, Any] = {
+                    "role": normalize_ax_query_role(str(el.get("role", ""))),
+                    "title": str(el.get("title") or "").strip()[:160],
+                    "x": sr[0],
+                    "y": sr[1],
+                    "w": sr[2],
+                    "h": sr[3],
+                    "enabled": bool(el.get("enabled", True)),
+                }
+                if isinstance(el.get("value"), str) and el["value"]:
+                    entry["value"] = el["value"][:160]
+                scaled_elements.append(entry)
+        else:
+            # Fast Win32 foreground window bounding rect fallback if FreediveUia.exe is not built yet
+            u32, _ = _win32_apis()
+            fg = u32.GetForegroundWindow()
+            if fg:
+                rc = wintypes.RECT()
+                if u32.GetWindowRect(fg, ctypes.byref(rc)):
+                    sr = scale_rect_to_frame(
+                        float(rc.left),
+                        float(rc.top),
+                        float(max(0, rc.right - rc.left)),
+                        float(max(0, rc.bottom - rc.top)),
+                        mapping,
+                    )
+                    if sr is not None:
+                        scaled_windows.append([sr[0], sr[1], sr[2], sr[3]])
+
+        try:
+            await self.send_ws(
+                "ax.result",
+                query_id=query_id,
+                frame=[frame.width, frame.height],
+                windows=scaled_windows,
+                elements=scaled_elements,
+            )
+        except Exception as exc:
+            log_err(f"Failed sending ax.result: {exc}")
+
+    async def _exec_open(self, parsed: Command) -> str | None:
+        app_name = extract_open_target(parsed.args)
+        if not app_name:
+            return "open_not_found"
+        self.last_bg_target = None
+        resp = await self.uia.request("open", timeout=5.0, text=app_name)
+        if isinstance(resp, dict):
+            if resp.get("ok") is True:
+                return None
+            # Try Python resolver fallback before reporting open_not_found
+            fallback_err = await asyncio.to_thread(open_windows_app, app_name)
+            return fallback_err if fallback_err is None else str(resp.get("error") or fallback_err)
+        return await asyncio.to_thread(open_windows_app, app_name)
+
+    async def _exec_copy(self, item: dict[str, Any], parsed: Command, frame: Frame) -> str | None:
+        image_obj = item.get("image")
+        png_b64 = str(image_obj.get("png") or "") if isinstance(image_obj, dict) else ""
+        if not png_b64:
+            cropped = crop_png(frame, parsed.args)
+            png_b64 = str((cropped or {}).get("png") or "")
+        if not png_b64:
+            return "bad_command: nothing to copy in that region"
+        resp = await self.uia.request("clipboard_png", timeout=4.0, png_b64=png_b64)
+        if isinstance(resp, dict) and resp.get("ok") is True:
+            return None
+        return await asyncio.to_thread(_set_clipboard_png_fallback, png_b64)
+
+    async def _exec_background_command(
+        self,
+        item: dict[str, Any],
+        parsed: Command,
+        frame: Frame,
+        mapping: Mapping,
+        target_global: tuple[float, float] | None,
+        step_label: str,
+    ) -> str | None:
+        """Execute `parsed` in `background` mode without EVER moving the physical OS mouse cursor."""
+        verb = parsed.verb
+        if verb == "open":
+            return await self._exec_open(parsed)
+        if verb == "copy":
+            return await self._exec_copy(item, parsed, frame)
+        if verb == "wait":
+            ms = max(0, int(parsed.args.get("ms", 0)))
+            ok = await self._interruptible_sleep(ms / 1000.0)
+            return None if ok else "stopped by kill switch"
+        if verb == "move":
+            if target_global is not None:
+                self.last_bg_target = (int(round(target_global[0])), int(round(target_global[1])))
+            return None
+        if verb in ("click", "double"):
+            gx, gy = (
+                target_global
+                if target_global is not None
+                else mapping.to_global(float(parsed.args["x"]), float(parsed.args["y"]))
+            )
+            ix, iy = int(round(gx)), int(round(gy))
+            self.last_bg_target = (ix, iy)
+            button = str(parsed.args.get("button", "left"))
+            count = 2 if verb == "double" else int(parsed.args.get("count", 1))
+            resp = await self.uia.request("bg_click", timeout=3.5, x=ix, y=iy, button=button, count=count)
+            if isinstance(resp, dict):
+                return None if resp.get("ok") is True else str(resp.get("error") or "bg_click_failed")
+            return await asyncio.to_thread(_fallback_bg_click, ix, iy, button, count)
+        if verb == "type":
+            txt = str(parsed.args.get("text", ""))
+            params: dict[str, Any] = {"text": txt}
+            if self.last_bg_target is not None:
+                params["x"], params["y"] = self.last_bg_target
+            resp = await self.uia.request("bg_type", timeout=4.0, **params)
+            if isinstance(resp, dict):
+                return None if resp.get("ok") is True else str(resp.get("error") or "bg_type_failed")
+            return await asyncio.to_thread(_fallback_bg_type, txt, self.last_bg_target)
+        if verb == "scroll":
+            gx, gy = (
+                target_global
+                if target_global is not None
+                else mapping.to_global(float(parsed.args["x"]), float(parsed.args["y"]))
+            )
+            ix, iy = int(round(gx)), int(round(gy))
+            self.last_bg_target = (ix, iy)
+            dx = int(parsed.args.get("dx", 0))
+            dy = int(parsed.args.get("dy", 0))
+            return await asyncio.to_thread(_fallback_bg_scroll, ix, iy, dx, dy)
+        if verb == "drag":
+            gx1, gy1 = mapping.to_global(float(parsed.args["x1"]), float(parsed.args["y1"]))
+            gx2, gy2 = mapping.to_global(float(parsed.args["x2"]), float(parsed.args["y2"]))
+            emit_ui("fly", x=gx2, y=gy2, ripple=True, hold_s=0.35, summary=step_label)
+            self.last_tip = (gx2, gy2)
+            self.last_bg_target = (int(round(gx2)), int(round(gy2)))
+            return await asyncio.to_thread(
+                _fallback_bg_drag, int(round(gx1)), int(round(gy1)), int(round(gx2)), int(round(gy2))
+            )
+        if verb in ("hold", "release") and parsed.args.get("key") == "mouse":
+            if self.last_bg_target is None:
+                cx, cy = cursor_position()
+                self.last_bg_target = (int(round(cx)), int(round(cy)))
+            if verb == "hold":
+                return await asyncio.to_thread(
+                    _fallback_bg_click, self.last_bg_target[0], self.last_bg_target[1], str(parsed.args.get("button", "left")), 1
+                )
+            return None
+        if verb in ("press", "hold", "release"):
+            # Keyboard-only events do not move the physical mouse cursor.
+            exec_res = await self.live_executor.execute(parsed, frame)
+            return exec_res.error
+        return None
+
+    async def handle_commands(self, cmds: list[dict[str, Any]]) -> None:
+        results: list[dict[str, Any]] = []
+        frame: Frame | None = self.ring.newest()
+        for item in cmds:
+            cmd_id = str(item.get("cmd_id", ""))
+            raw_line = str(item.get("line", ""))
+            mode = str(item.get("mode") or self.mode)
+            if mode in VALID_MODES:
+                self.mode = mode
+            emit_ui("mode", mode=self.mode)
+
+            if frame is None:
+                results.append({"cmd_id": cmd_id, "ok": False, "error": "no_frame", "at": self.clock.now()})
+                continue
+
+            mapping = Mapping.for_frame(frame)
+            parsed = parse_line(raw_line, width=frame.width, height=frame.height)
+            if not isinstance(parsed, Command):
+                results.append({"cmd_id": cmd_id, "ok": False, "error": "bad_command", "at": self.clock.now()})
+                continue
+
+            step_label = describe_command(parsed)
+            emit_ui("step", cmd_id=cmd_id, line=raw_line, summary=step_label, mode=self.mode)
+
+            # 1. Fast draw pacing (`box`, `highlight`, `circle`, `arrow`, `step`, `label`, `card`, `answer`, `clear`, `erase`, ...)
+            base_v = draw.base_verb(parsed.verb)
+            if parsed.verb in draw.ALL_DRAW_VERBS:
+                scaled_args = scale_draw_args(base_v, parsed.args, mapping)
+                if "x" in scaled_args and "y" in scaled_args and base_v not in ("clear", "erase", "answer"):
+                    tx, ty = float(scaled_args["x"]), float(scaled_args["y"])
+                    dur = flight_duration(self.last_tip[0], self.last_tip[1], tx, ty)
+                    emit_ui("fly", x=tx, y=ty, ripple=False, hold_s=4.0, summary=step_label)
+                    self.last_tip = (tx, ty)
+                    await self._interruptible_sleep(min(dur * 0.45, 0.20))
+                emit_ui("draw", verb=base_v, args=scaled_args)
+                if cmd_id:
+                    self.last_cmd_id = cmd_id
+                results.append({"cmd_id": cmd_id, "ok": True, "at": self.clock.now()})
+                continue
+
+            # 2. Resolve target coordinates in global physical screen space
+            tgt = item.get("target")
+            if not (isinstance(tgt, dict) and "x" in tgt and "y" in tgt) and isinstance(parsed.args, dict):
+                if "x" in parsed.args and "y" in parsed.args:
+                    tgt = {"x": parsed.args["x"], "y": parsed.args["y"]}
+                elif "x1" in parsed.args and "y1" in parsed.args:
+                    tgt = {"x": parsed.args["x1"], "y": parsed.args["y1"]}
+
+            target_global: tuple[float, float] | None = None
+            if isinstance(tgt, dict) and "x" in tgt and "y" in tgt and tgt["x"] is not None and tgt["y"] is not None:
+                target_global = mapping.to_global(float(tgt["x"]), float(tgt["y"]))
+
+            # 3. Execute according to session mode (`drive`, `background`, `guide`, `dry-run`)
+            err: str | None = None
+            if self.mode == "drive":
+                if parsed.verb in DRIVE_GLIDE_VERBS and target_global is not None:
+                    sx, sy = target_global
+                    x0, y0 = cursor_position()
+                    dur = flight_duration(x0, y0, sx, sy)
+                    emit_ui("fly", x=sx, y=sy, ripple=True, hold_s=0.35, summary=step_label)
+                    self.last_tip = (sx, sy)
+                    glided = await self._glide_physical_cursor(sx, sy, dur)
+                    if not glided:
+                        err = "stopped by kill switch"
+                    else:
+                        if parsed.verb == "drag":
+                            gx2, gy2 = mapping.to_global(float(parsed.args["x2"]), float(parsed.args["y2"]))
+                            emit_ui("fly", x=gx2, y=gy2, ripple=True, hold_s=0.35, summary=step_label)
+                            self.last_tip = (gx2, gy2)
+                        exec_res = await self.live_executor.execute(parsed, frame)
+                        err = exec_res.error
+                else:
+                    if target_global is not None:
+                        sx, sy = target_global
+                        dur = flight_duration(self.last_tip[0], self.last_tip[1], sx, sy)
+                        emit_ui("fly", x=sx, y=sy, ripple=True, hold_s=0.35, summary=step_label)
+                        self.last_tip = (sx, sy)
+                        await self._interruptible_sleep(min(dur * 0.45, 0.20))
+                    if parsed.verb == "open":
+                        err = await self._exec_open(parsed)
+                    elif parsed.verb == "copy":
+                        err = await self._exec_copy(item, parsed, frame)
+                    else:
+                        exec_res = await self.live_executor.execute(parsed, frame)
+                        err = exec_res.error
+            elif self.mode == "background":
+                if target_global is not None:
+                    sx, sy = target_global
+                    dur = flight_duration(self.last_tip[0], self.last_tip[1], sx, sy)
+                    emit_ui("fly", x=sx, y=sy, ripple=True, hold_s=0.35, summary=step_label)
+                    self.last_tip = (sx, sy)
+                    wait_s = min(dur * 0.45, 0.20) if parsed.verb in ("copy", "inspect") else dur
+                    if not await self._interruptible_sleep(wait_s):
+                        err = "stopped by kill switch"
+                if err is None:
+                    err = await self._exec_background_command(item, parsed, frame, mapping, target_global, step_label)
+            else:
+                # dry-run or guide: animate the Manta overlay only, never inject OS input
+                if target_global is not None:
+                    sx, sy = target_global
+                    dur = flight_duration(self.last_tip[0], self.last_tip[1], sx, sy)
+                    emit_ui(
+                        "fly",
+                        x=sx,
+                        y=sy,
+                        ripple=(self.mode != "guide"),
+                        hold_s=1.2 if self.mode == "dry-run" else 0.35,
+                        summary=step_label,
+                    )
+                    self.last_tip = (sx, sy)
+                    await self._interruptible_sleep(min(dur * 0.55, 0.28))
+                exec_res = await self.dry_executor.execute(parsed, frame)
+                err = exec_res.error
+
+            if cmd_id:
+                self.last_cmd_id = cmd_id
+            if (
+                err is None
+                and self.mode in ("drive", "background")
+                and parsed.verb in ("open", "click", "double", "drag", "press", "wait", "move")
+            ):
+                if parsed.verb == "open":
+                    await asyncio.sleep(0.12)
+                elif parsed.verb in ("click", "double", "drag", "press") and self.mode == "drive":
+                    await asyncio.sleep(0.025)
+                focus_pt: tuple[int, int] | None = None
+                if self.mode == "background" and self.last_bg_target is not None:
+                    focus_pt = self.last_bg_target
+                elif parsed.verb in ("click", "double") and target_global is not None:
+                    focus_pt = (int(round(target_global[0])), int(round(target_global[1])))
+                await self._push_client_state_now(target_xy=focus_pt)
+            results.append(
+                {
+                    "cmd_id": cmd_id,
+                    "ok": err is None,
+                    **({"error": err} if err else {}),
+                    "at": self.clock.now(),
+                }
+            )
+        await self.send_ws("computer.command.results", results=results)
+
+    async def ws_loop(self) -> None:
+        while self.running:
+            try:
+                if self.brain_proc is not None and self.brain_proc.poll() is not None:
+                    log_err(f"Patched brain exited with code {self.brain_proc.returncode}; restarting")
+                    self.brain_proc = None
+                self.brain_proc = self.brain_proc or start_bundled_brain(self.port)
+                await self.uia.ensure_started()
+
+                displays_payload = [
+                    {
+                        "id": int(d.display_id),
+                        "x": int(d.x),
+                        "y": int(d.y),
+                        "width": int(d.width_pt),
+                        "height": int(d.height_pt),
+                        "scale": float(d.scale),
+                    }
+                    for d in list_displays()
+                ]
+                if not displays_payload:
+                    displays_payload = [{"id": 1, "x": 0, "y": 0, "width": 1920, "height": 1080, "scale": 1.0}]
+
+                async with ws_connect(self.ws_url, max_size=16 << 20, proxy=None) as ws:
+                    self.ws = ws
+                    self.last_cmd_id = ""
+                    await self.send_ws(
+                        "session.create",
+                        platform="windows",
+                        mode=self.mode,
+                        modes=list(VALID_MODES),
+                        drive_consent=True,
+                        capabilities=["draw", "draw.visible", "ax.query"],
+                        displays=displays_payload,
+                    )
+                    pump_task = asyncio.create_task(self.frame_pump())
+                    state_task = asyncio.create_task(self.state_pump())
+                    try:
+                        async for raw in ws:
+                            if isinstance(raw, bytes):
+                                continue
+                            ev = json.loads(raw)
+                            kind = ev.get("type", "")
+                            d = ev.get("data") or {}
+                            if kind == "session.created":
+                                emit_ui(
+                                    "connected",
+                                    session=d.get("session"),
+                                    provider=d.get("provider"),
+                                    decider=d.get("decider"),
+                                    mode=self.mode,
+                                )
+                            elif kind == "computer.label.updated":
+                                emit_ui("label", label=d.get("label", "Listening"))
+                            elif kind == "task.updated":
+                                emit_ui(
+                                    "task",
+                                    task_id=d.get("task_id"),
+                                    title=d.get("title", ""),
+                                    state=d.get("state", ""),
+                                    notes=d.get("notes") or [],
+                                )
+                            elif kind == "say":
+                                emit_ui("say", text=d.get("text", ""))
+                            elif kind == "error":
+                                emit_ui("error", code=d.get("code", ""), message=d.get("message", "Task failed"))
+                            elif kind == "ink.draw":
+                                frame = self.ring.newest()
+                                params = dict(d.get("params") or {})
+                                if frame is not None:
+                                    params = scale_draw_args(
+                                        str(d.get("shape", "rect")), params, Mapping.for_frame(frame)
+                                    )
+                                emit_ui(
+                                    "draw",
+                                    verb=d.get("shape", "rect"),
+                                    args={**params, "color": d.get("color", "#7EAFFF")},
+                                    ttl_ms=d.get("ttl_ms", 1800),
+                                )
+                            elif kind == "confirm.request":
+                                emit_ui(
+                                    "confirm",
+                                    confirm_id=d.get("confirm_id", ""),
+                                    summary=d.get("summary", "Confirm action"),
+                                    countdown_s=float(d.get("countdown_s", 60)),
+                                )
+                            elif kind == "computer.commands":
+                                asyncio.create_task(self.handle_commands(list(d.get("cmds") or [])))
+                            elif kind == "ax.query":
+                                asyncio.create_task(self.handle_ax_query(str(d.get("query_id", ""))))
+                    finally:
+                        pump_task.cancel()
+                        state_task.cancel()
+                        self.ws = None
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log_err(f"WebSocket session loop error: {type(exc).__name__}: {exc}")
+                emit_ui("disconnected", reason=str(exc)[:200])
+                await asyncio.sleep(1.2)
+
+    def start_stdin_reader(self, loop: asyncio.AbstractEventLoop) -> None:
+        def reader() -> None:
+            try:
+                for line in sys.stdin:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        cmd = json.loads(line)
+                    except ValueError:
+                        continue
+                    loop.call_soon_threadsafe(self._stdin_queue.put_nowait, cmd)
+            except Exception:
+                pass
+            loop.call_soon_threadsafe(self._stdin_queue.put_nowait, None)
+
+        threading.Thread(target=reader, name="ui-stdin", daemon=True).start()
+
+    async def ui_command_loop(self) -> None:
+        while self.running:
+            cmd = await self._stdin_queue.get()
+            if cmd is None:
+                self.running = False
+                break
+            op = cmd.get("op")
+            try:
+                if op == "quit":
+                    self.running = False
+                    break
+                elif op == "ask":
+                    text = str(cmd.get("text", "")).strip()
+                    if text and self.ws is not None:
+                        cx, cy = cursor_position()
+                        self.last_tip = (cx + 24.0, cy + 20.0)
+                        await self.send_ws("input.text.append", text=text, pointer={"x": cx, "y": cy})
+                elif op == "set_mode":
+                    new_mode = str(cmd.get("mode", "dry-run")).strip().lower()
+                    if new_mode not in VALID_MODES:
+                        raise ValueError(f"Unsupported mode: {new_mode!r}")
+                    res = await control_call(self.port, "set_mode", mode=new_mode)
+                    self.mode = str((res or {}).get("mode", new_mode))
+                    emit_ui("mode", mode=self.mode)
+                elif op == "stop":
+                    self.live_executor.release_all()
+                    await control_call(self.port, "stop")
+                    emit_ui("stopped")
+                elif op == "confirm":
+                    cid = str(cmd.get("confirm_id", ""))
+                    approved = bool(cmd.get("approved", False))
+                    await self.send_ws("confirm.reply", confirm_id=cid, approved=approved)
+                elif op == "clear_draw":
+                    await self.send_ws("draw.event", kind="cleared", ids=[], by="user")
+            except Exception as exc:
+                log_err(f"UI command op={op!r} failed: {exc}")
+                emit_ui("error", code="bridge", message=str(exc)[:160])
+
+    async def run(self) -> int:
+        loop = asyncio.get_running_loop()
+        await self.uia.ensure_started()
+        self.start_capture_and_hooks(loop)
+        self.start_stdin_reader(loop)
+        ws_task = asyncio.create_task(self.ws_loop())
+        ui_task = asyncio.create_task(self.ui_command_loop())
+        try:
+            await ui_task
+        finally:
+            self.running = False
+            ws_task.cancel()
+            await asyncio.gather(ws_task, return_exceptions=True)
+            self.live_executor.release_all()
+            await self.uia.close()
+            if self.capturer:
+                self.capturer.stop()
+            if self.monitor:
+                self.monitor.stop()
+            if self.brain_proc is not None:
+                try:
+                    if self.brain_proc.stdin:
+                        self.brain_proc.stdin.close()
+                    self.brain_proc.terminate()
+                except Exception:
+                    pass
+        return 0
+
+
+def parse_cli_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Freedive PRISM Windows Session Bridge")
+    parser.add_argument("--mode", default=None, help="Initial session mode (drive, background, guide, dry-run)")
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="Freefall brain WebSocket port")
+    args, _ = parser.parse_known_args(argv)
+    return args
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_cli_args(argv)
+    initial_mode = resolve_initial_mode(args.mode)
+    bridge = SkydiveSessionBridge(port=int(args.port), mode=initial_mode)
+    return asyncio.run(bridge.run())
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,915 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title></title>
+  <style>
+    @font-face {
+      font-family: "FreediveSF";
+      src: url("../assets/fonts/InterVariable.ttf") format("truetype");
+      font-weight: 100 900;
+      font-style: normal;
+      font-display: block;
+    }
+
+    :root {
+      --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+      /* Apple macOS 27 Light Mode Semantic Palette (Minimal, Architectural, Expensive) */
+      --ink-primary: #1D1D1F;
+      --ink-secondary: rgba(60, 60, 67, 0.64);
+      --ink-tertiary: rgba(60, 60, 67, 0.42);
+      --hairline: rgba(0, 0, 0, 0.065);
+      --well-bg: rgba(0, 0, 0, 0.046);
+      --well-border: rgba(0, 0, 0, 0.065);
+      --card-bg: rgba(255, 255, 255, 0.62);
+      --apple-blue: #0071E3;
+      --apple-green: #28CD41;
+    }
+
+    /* Optional Dark Appearance override if toggled in Preferences */
+    .mac-window.dark-theme {
+      --ink-primary: #F5F5F7;
+      --ink-secondary: rgba(235, 235, 245, 0.62);
+      --ink-tertiary: rgba(235, 235, 245, 0.40);
+      --hairline: rgba(255, 255, 255, 0.08);
+      --well-bg: rgba(0, 0, 0, 0.28);
+      --well-border: rgba(255, 255, 255, 0.10);
+      --card-bg: rgba(255, 255, 255, 0.06);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100vw;
+      height: 100vh;
+      overflow: hidden;
+      background: transparent !important;
+      font-family: "FreediveSF", -apple-system, BlinkMacSystemFont, sans-serif;
+      font-optical-sizing: auto;
+      font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+      color: var(--ink-primary);
+      -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
+      user-select: none;
+    }
+
+    .tnum {
+      font-variant-numeric: tabular-nums;
+      font-feature-settings: "tnum", "cv02", "cv03", "cv04", "cv11";
+    }
+
+    .mac-stage {
+      width: 100%;
+      height: 100%;
+      padding: 14px 22px 28px 22px;
+      display: flex;
+      align-items: flex-start;
+      justify-content: center;
+    }
+
+    /* 1:1 Apple macOS 27 Tahoe Light Liquid Glass Window (Clean Hairline Edge, Zero Side-Clipped Shadow!) */
+    .mac-window {
+      position: relative;
+      width: 100%;
+      border-radius: 22px;
+      overflow: hidden;
+      color: var(--ink-primary);
+      background: linear-gradient(180deg, rgba(251, 251, 253, 0.92) 0%, rgba(243, 244, 248, 0.89) 100%);
+      box-shadow:
+        0 0 0 0.5px rgba(0, 0, 0, 0.13),
+        0 10px 18px -8px rgba(15, 23, 42, 0.11),
+        0 3px 7px -2px rgba(15, 23, 42, 0.05),
+        inset 0 1px 0.5px rgba(255, 255, 255, 0.98),
+        inset 0 0 0 0.5px rgba(255, 255, 255, 0.78);
+      transform-origin: 88% 100%;
+      transition:
+        transform 140ms var(--ease-out),
+        opacity 140ms var(--ease-out),
+        background-color 180ms ease;
+    }
+
+    .mac-window.dark-theme {
+      background: linear-gradient(180deg, rgba(30, 32, 38, 0.90) 0%, rgba(20, 22, 28, 0.88) 100%);
+      box-shadow:
+        0 0 0 0.5px rgba(255, 255, 255, 0.20),
+        0 12px 22px -8px rgba(0, 0, 0, 0.45),
+        inset 0 1px 0.5px rgba(255, 255, 255, 0.35);
+    }
+
+    .mac-window.mouse-hiding {
+      opacity: 0;
+      transform: scale(0.96) translateY(6px);
+    }
+
+    /* Subtle real refracted desktop light transmitted softly through the frosted white glass */
+    #refractedBackdrop {
+      position: absolute;
+      inset: -18px;
+      background-size: cover;
+      background-position: center;
+      filter: url(#apple-liquid-refract) blur(38px) saturate(135%) brightness(1.18);
+      opacity: 0.22;
+      pointer-events: none;
+      z-index: 0;
+    }
+    .mac-window.dark-theme #refractedBackdrop {
+      filter: url(#apple-liquid-refract) blur(36px) saturate(140%) brightness(0.85);
+      opacity: 0.28;
+    }
+
+    /* Unified macOS 27 Titlebar (42px, minimal neutral hairline) */
+    .mac-titlebar {
+      position: relative;
+      z-index: 3;
+      height: 42px;
+      padding: 0 13px 0 16px;
+      display: grid;
+      grid-template-columns: 1fr auto 1fr;
+      align-items: center;
+      background: linear-gradient(180deg, rgba(255, 255, 255, 0.52) 0%, rgba(255, 255, 255, 0.12) 100%);
+      border-bottom: 0.5px solid var(--hairline);
+      cursor: default;
+    }
+    .mac-window.dark-theme .mac-titlebar {
+      background: linear-gradient(180deg, rgba(255, 255, 255, 0.05) 0%, rgba(255, 255, 255, 0.01) 100%);
+    }
+
+    /* 3 Authentic MacBook Traffic-Light Dots (12px spheres, 8px gap) */
+    .traffic-lights {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      justify-self: start;
+      padding: 4px 2px;
+    }
+
+    .tl-dot {
+      position: relative;
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
+      border: none;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      padding: 0;
+      transition: transform 120ms var(--ease-out), background-color 140ms ease;
+    }
+    .tl-dot:active { transform: scale(0.90); }
+
+    .tl-close {
+      background: #FF5F57;
+      box-shadow: inset 0 0 0 0.5px rgba(0, 0, 0, 0.16);
+    }
+    .tl-min {
+      background: #FEBC2E;
+      box-shadow: inset 0 0 0 0.5px rgba(0, 0, 0, 0.16);
+    }
+    .tl-zoom {
+      background: #28C840;
+      box-shadow: inset 0 0 0 0.5px rgba(0, 0, 0, 0.16);
+    }
+
+    .mac-window.unfocused .tl-dot {
+      background: rgba(0, 0, 0, 0.14);
+      box-shadow: inset 0 0 0 0.5px rgba(0, 0, 0, 0.08);
+    }
+    .mac-window.dark-theme.unfocused .tl-dot {
+      background: rgba(255, 255, 255, 0.16);
+    }
+
+    .tl-dot svg {
+      width: 7px;
+      height: 7px;
+      opacity: 0;
+      transition: opacity 110ms var(--ease-out);
+      pointer-events: none;
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      .traffic-lights:hover .tl-close { background: #FF5F57; }
+      .traffic-lights:hover .tl-min   { background: #FEBC2E; }
+      .traffic-lights:hover .tl-zoom  { background: #28C840; }
+      .traffic-lights:hover .tl-dot svg { opacity: 1; }
+    }
+
+    /* Clean Apple Centered Window Title (Zero loud neon badge!) */
+    .mac-title-center {
+      display: inline-flex;
+      align-items: center;
+      gap: 6.5px;
+      justify-self: center;
+      pointer-events: none;
+    }
+    .mac-window-name {
+      font-size: 13px;
+      font-weight: 600;
+      letter-spacing: -0.014em;
+      color: var(--ink-primary);
+    }
+
+    /* Right Toolbar Capsule & Gear */
+    .mac-toolbar-right {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      justify-self: end;
+    }
+
+    .status-capsule {
+      height: 23px;
+      padding: 0 9px;
+      border-radius: 999px;
+      background: var(--well-bg);
+      border: 0.5px solid var(--well-border);
+      font-size: 11px;
+      font-weight: 540;
+      letter-spacing: -0.008em;
+      color: var(--ink-secondary);
+      display: inline-flex;
+      align-items: center;
+      gap: 5.5px;
+    }
+    .beacon-dot {
+      width: 5.5px;
+      height: 5.5px;
+      border-radius: 50%;
+      background: #1D1D1F;
+    }
+
+    .toolbar-btn {
+      width: 24px;
+      height: 24px;
+      border-radius: 6.5px;
+      border: 0.5px solid transparent;
+      background: transparent;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--ink-secondary);
+      cursor: pointer;
+      transition: transform 140ms var(--ease-out), background-color 140ms ease, color 140ms ease;
+    }
+    @media (hover: hover) and (pointer: fine) {
+      .toolbar-btn:hover {
+        background: var(--well-bg);
+        color: var(--ink-primary);
+      }
+    }
+    .toolbar-btn:active { transform: scale(0.93); }
+
+    /* Window Body */
+    .mac-body {
+      position: relative;
+      z-index: 2;
+      padding: 14px 15px 15px;
+      display: flex;
+      flex-direction: column;
+      gap: 11px;
+    }
+
+    /* Spotlight / Raycast Minimal Frosted Search Bar (R=12px) */
+    .command-bar {
+      height: 44px;
+      border-radius: 12px;
+      padding: 0 9px 0 8px;
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      background: var(--card-bg);
+      border: 0.5px solid rgba(0, 0, 0, 0.08);
+      box-shadow:
+        0 1px 2px rgba(0, 0, 0, 0.03),
+        inset 0 1px 0 rgba(255, 255, 255, 0.85);
+      transition: border-color 150ms ease, box-shadow 150ms ease;
+    }
+    .mac-window.dark-theme .command-bar {
+      border-color: rgba(255, 255, 255, 0.12);
+      box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.35);
+    }
+    .command-bar:focus-within {
+      border-color: rgba(0, 0, 0, 0.22);
+      box-shadow:
+        0 0 0 3px rgba(0, 0, 0, 0.045),
+        0 1px 2px rgba(0, 0, 0, 0.04),
+        inset 0 1px 0 rgba(255, 255, 255, 0.95);
+    }
+    .mac-window.dark-theme .command-bar:focus-within {
+      border-color: rgba(255, 255, 255, 0.28);
+      box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.06);
+    }
+
+    /* Porcelain White Tactile ⌘ Key Button (Zero neon!) */
+    .cmd-orb-btn {
+      width: 28px;
+      height: 28px;
+      border-radius: 8px;
+      border: 0.5px solid rgba(0, 0, 0, 0.08);
+      background: linear-gradient(180deg, #FFFFFF 0%, #F4F5F7 100%);
+      box-shadow:
+        0 1px 2.5px rgba(0, 0, 0, 0.08),
+        inset 0 1px 0 #FFFFFF;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: #1D1D1F;
+      font-size: 14px;
+      font-weight: 560;
+      cursor: pointer;
+      flex-shrink: 0;
+      transition: transform 130ms var(--ease-out), background-color 130ms ease;
+    }
+    .mac-window.dark-theme .cmd-orb-btn {
+      background: rgba(255, 255, 255, 0.12);
+      border-color: rgba(255, 255, 255, 0.16);
+      color: #F5F5F7;
+      box-shadow: none;
+    }
+    .cmd-orb-btn:active { transform: scale(0.94); }
+
+    #promptInput {
+      flex: 1;
+      min-width: 0;
+      background: transparent;
+      border: none;
+      outline: none;
+      color: var(--ink-primary);
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 440;
+      letter-spacing: -0.011em;
+    }
+    #promptInput::placeholder {
+      color: var(--ink-tertiary);
+    }
+
+    .mac-kbd {
+      padding: 3px 7.5px;
+      border-radius: 6px;
+      background: rgba(0, 0, 0, 0.042);
+      border: 0.5px solid rgba(0, 0, 0, 0.075);
+      font-size: 10.8px;
+      font-weight: 540;
+      letter-spacing: 0.01em;
+      color: var(--ink-secondary);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .mac-window.dark-theme .mac-kbd {
+      background: rgba(255, 255, 255, 0.08);
+      border-color: rgba(255, 255, 255, 0.14);
+    }
+
+    /* Authentic Apple NSSegmentedControl (Soft Grey Track + Pure White Elevated Pill Thumb) */
+    .mode-section {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .mode-track {
+      position: relative;
+      height: 34px;
+      border-radius: 9.5px;
+      padding: 2.5px;
+      background: rgba(0, 0, 0, 0.058);
+      box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.05);
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      align-items: center;
+    }
+    .mac-window.dark-theme .mode-track {
+      background: rgba(0, 0, 0, 0.34);
+    }
+
+    #modeSlidingThumb {
+      position: absolute;
+      top: 2.5px;
+      left: 2.5px;
+      width: calc((100% - 5px) / 4);
+      height: 29px;
+      border-radius: 7.5px;
+      background: linear-gradient(180deg, #FFFFFF 0%, rgba(255, 255, 255, 0.94) 100%);
+      box-shadow:
+        0 1.5px 4px rgba(0, 0, 0, 0.10),
+        0 0.5px 1px rgba(0, 0, 0, 0.06),
+        0 0 0 0.5px rgba(0, 0, 0, 0.05),
+        inset 0 1px 0 #FFFFFF;
+      transition: transform 185ms var(--ease-out);
+      pointer-events: none;
+    }
+    .mac-window.dark-theme #modeSlidingThumb {
+      background: rgba(255, 255, 255, 0.18);
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3), inset 0 0.5px 0 rgba(255, 255, 255, 0.3);
+    }
+
+    .mode-btn {
+      position: relative;
+      z-index: 2;
+      height: 29px;
+      border: none;
+      background: transparent;
+      color: var(--ink-secondary);
+      font-family: inherit;
+      font-size: 11.8px;
+      font-weight: 500;
+      letter-spacing: -0.01em;
+      cursor: pointer;
+      transition: color 140ms ease, transform 120ms var(--ease-out);
+    }
+    .mode-btn.active {
+      color: var(--ink-primary);
+      font-weight: 600;
+    }
+    .mode-btn:active { transform: scale(0.97); }
+
+    .mode-hint {
+      font-size: 11.1px;
+      font-weight: 430;
+      letter-spacing: -0.006em;
+      color: var(--ink-secondary);
+      padding: 0 2px;
+    }
+
+    /* Apple System Settings Light Grouped Inset Card (R=13px) */
+    .inspector-card {
+      border-radius: 13px;
+      padding: 11px 13px;
+      background: var(--card-bg);
+      border: 0.5px solid rgba(0, 0, 0, 0.065);
+      box-shadow:
+        0 1px 2px rgba(0, 0, 0, 0.025),
+        inset 0 1px 0 rgba(255, 255, 255, 0.85);
+    }
+    .mac-window.dark-theme .inspector-card {
+      border-color: rgba(255, 255, 255, 0.10);
+      box-shadow: none;
+    }
+    .mac-window.compact .inspector-card {
+      display: none;
+    }
+    .mac-window.compact.gear-open {
+      min-height: 308px;
+    }
+
+    .inspector-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding-bottom: 8px;
+      margin-bottom: 8px;
+      border-bottom: 0.5px solid var(--hairline);
+      gap: 8px;
+    }
+    #taskTitleEl {
+      font-size: 12.4px;
+      font-weight: 600;
+      letter-spacing: -0.012em;
+      color: var(--ink-primary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    /* Quiet Neutral Pill for ⎋ ×2 (only softly tinted when active Stop!) */
+    .esc-pill {
+      padding: 2.5px 9.5px;
+      border-radius: 999px;
+      background: rgba(0, 0, 0, 0.052);
+      border: 0.5px solid rgba(0, 0, 0, 0.08);
+      color: var(--ink-secondary);
+      font-size: 10.6px;
+      font-weight: 580;
+      letter-spacing: 0.01em;
+      cursor: pointer;
+      transition: transform 130ms var(--ease-out), background-color 130ms ease, color 130ms ease;
+    }
+    .esc-pill.running {
+      background: rgba(255, 59, 48, 0.11);
+      border-color: rgba(255, 59, 48, 0.25);
+      color: #D70015;
+    }
+    .mac-window.dark-theme .esc-pill {
+      background: rgba(255, 255, 255, 0.09);
+      border-color: rgba(255, 255, 255, 0.14);
+    }
+    @media (hover: hover) and (pointer: fine) {
+      .esc-pill:hover {
+        background: rgba(0, 0, 0, 0.09);
+        color: var(--ink-primary);
+      }
+    }
+    .esc-pill:active { transform: scale(0.95); }
+
+    .telemetry-rows {
+      min-height: 60px;
+      display: flex;
+      flex-direction: column;
+      gap: 6.5px;
+      font-size: 11.8px;
+      font-weight: 440;
+      letter-spacing: -0.008em;
+      color: var(--ink-secondary);
+    }
+    .t-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+    }
+    .t-left {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .t-row.active-step {
+      color: var(--ink-primary);
+      font-weight: 540;
+    }
+    .mark-ok {
+      color: var(--ink-primary);
+      font-weight: 600;
+    }
+
+    /* Compact Origin-Aware Light Frosted macOS Settings Popover (Fits 100% inside window!) */
+    #gearDrawer {
+      --drawer-surface: rgba(252, 252, 254, 0.98);
+      position: fixed;
+      right: 34px;
+      top: 63px;
+      width: 228px;
+      padding: 5.5px;
+      border-radius: 13px;
+      background: var(--drawer-surface);
+      backdrop-filter: blur(26px) saturate(160%);
+      border: 0.5px solid rgba(0, 0, 0, 0.12);
+      box-shadow:
+        0 14px 32px rgba(15, 23, 42, 0.18),
+        0 2px 8px rgba(15, 23, 42, 0.08),
+        inset 0 1px 0 #FFFFFF;
+      z-index: 50;
+      transform-origin: top right;
+      opacity: 0;
+      transform: scale(0.96);
+      pointer-events: none;
+      transition:
+        opacity 130ms var(--ease-out),
+        transform 130ms var(--ease-out);
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+    }
+    .mac-window.dark-theme #gearDrawer {
+      --drawer-surface: rgba(28, 30, 36, 0.98);
+      background: var(--drawer-surface);
+      border-color: rgba(255, 255, 255, 0.16);
+      box-shadow: 0 16px 38px rgba(0, 0, 0, 0.55);
+    }
+    #gearDrawer.open {
+      opacity: 1;
+      transform: scale(1);
+      pointer-events: auto;
+    }
+
+    /* Apple macOS System Settings Circular Accent / Mascot Color Swatches */
+    .color-picker-block {
+      padding: 3px 8px 5px;
+      display: flex;
+      flex-direction: column;
+      gap: 5.5px;
+    }
+    .color-picker-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      font-size: 11.4px;
+      font-weight: 520;
+      letter-spacing: -0.008em;
+      color: var(--ink-primary);
+    }
+    .color-picker-label {
+      font-size: 10.4px;
+      font-weight: 460;
+      color: var(--ink-secondary);
+    }
+    .color-dot-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 1px 1px;
+    }
+    .color-dot-btn {
+      position: relative;
+      width: 19px;
+      height: 19px;
+      border-radius: 50%;
+      border: none;
+      padding: 0;
+      cursor: pointer;
+      box-shadow:
+        inset 0 1px 1.5px rgba(255, 255, 255, 0.72),
+        inset 0 -1px 1.5px rgba(0, 0, 0, 0.22),
+        0 0 0 0.5px rgba(0, 0, 0, 0.14),
+        0 1px 2px rgba(0, 0, 0, 0.10);
+      transition: transform 130ms var(--ease-out), box-shadow 130ms var(--ease-out);
+    }
+    .color-dot-btn[data-color="cyan"] {
+      background: radial-gradient(circle at 32% 28%, #A5F3FC 0%, #00E5FF 42%, #2563EB 100%);
+    }
+    .color-dot-btn[data-color="violet"] {
+      background: radial-gradient(circle at 32% 28%, #F3E8FF 0%, #C084FC 44%, #6D28D9 100%);
+    }
+    .color-dot-btn[data-color="emerald"] {
+      background: radial-gradient(circle at 32% 28%, #CCFBF1 0%, #2DD4BF 44%, #059669 100%);
+    }
+    .color-dot-btn[data-color="rose"] {
+      background: radial-gradient(circle at 32% 28%, #FFE4E6 0%, #FB7185 44%, #E11D48 100%);
+    }
+    .color-dot-btn[data-color="amber"] {
+      background: radial-gradient(circle at 32% 28%, #FEF3C7 0%, #FBBF24 44%, #EA580C 100%);
+    }
+    .color-dot-btn[data-color="graphite"] {
+      background: radial-gradient(circle at 32% 28%, #F8FAFC 0%, #94A3B8 42%, #1E293B 100%);
+    }
+    @media (hover: hover) and (pointer: fine) {
+      .color-dot-btn:hover {
+        transform: scale(1.08);
+      }
+    }
+    .color-dot-btn:active {
+      transform: scale(0.89);
+    }
+    .color-dot-btn.active {
+      box-shadow:
+        inset 0 1px 1.5px rgba(255, 255, 255, 0.78),
+        0 0 0 1.6px var(--drawer-surface),
+        0 0 0 3.1px var(--ink-primary);
+    }
+    .color-dot-btn.active::after {
+      content: "";
+      position: absolute;
+      inset: 6px;
+      border-radius: 50%;
+      background: #FFFFFF;
+      box-shadow: 0 0.5px 1.5px rgba(0, 0, 0, 0.32);
+    }
+
+    .menu-item {
+      height: 25.5px;
+      padding: 0 8px;
+      border-radius: 7px;
+      border: none;
+      background: transparent;
+      color: var(--ink-primary);
+      font-family: inherit;
+      font-size: 11.5px;
+      font-weight: 460;
+      letter-spacing: -0.008em;
+      text-align: left;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      cursor: pointer;
+      transition: background-color 90ms ease;
+    }
+    @media (hover: hover) and (pointer: fine) {
+      .menu-item:hover {
+        background: rgba(0, 0, 0, 0.055);
+      }
+      .mac-window.dark-theme .menu-item:hover {
+        background: rgba(255, 255, 255, 0.08);
+      }
+    }
+    .menu-sep { height: 0.5px; background: var(--hairline); margin: 3px 4px; }
+
+    .drawer-actions {
+      display: grid;
+      grid-template-columns: 1fr 1fr 1fr;
+      gap: 4px;
+      padding-top: 2px;
+    }
+    .drawer-pill-btn {
+      height: 26px;
+      border-radius: 6.5px;
+      border: 0.5px solid var(--well-border);
+      background: var(--well-bg);
+      color: var(--ink-primary);
+      font-family: inherit;
+      font-size: 11px;
+      font-weight: 540;
+      cursor: pointer;
+      transition: transform 120ms var(--ease-out), background-color 110ms ease;
+    }
+    @media (hover: hover) and (pointer: fine) {
+      .drawer-pill-btn:hover { background: rgba(0, 0, 0, 0.085); }
+      .mac-window.dark-theme .drawer-pill-btn:hover { background: rgba(255, 255, 255, 0.14); }
+    }
+    .drawer-pill-btn:active { transform: scale(0.95); }
+    .drawer-pill-danger {
+      color: #D70015;
+      background: rgba(255, 59, 48, 0.08);
+      border-color: rgba(255, 59, 48, 0.18);
+    }
+    .mac-window.dark-theme .drawer-pill-danger { color: #FF453A; }
+    @media (hover: hover) and (pointer: fine) {
+      .drawer-pill-danger:hover {
+        background: #FF3B30;
+        color: #FFFFFF;
+      }
+    }
+
+    /* Minimal Apple Toggle Switch (Neutral Dark Ink / System Accent) */
+    .mac-switch {
+      width: 26px;
+      height: 15px;
+      border-radius: 999px;
+      background: rgba(0, 0, 0, 0.14);
+      position: relative;
+      transition: background-color 140ms ease;
+      flex-shrink: 0;
+    }
+    .mac-window.dark-theme .mac-switch {
+      background: rgba(255, 255, 255, 0.20);
+    }
+    .mac-switch::after {
+      content: "";
+      position: absolute;
+      top: 1.5px;
+      left: 1.5px;
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
+      background: #FFFFFF;
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+      transition: transform 140ms var(--ease-out);
+    }
+    .mac-switch.on {
+      background: #1D1D1F;
+    }
+    .mac-window.dark-theme .mac-switch.on {
+      background: #0071E3;
+    }
+    .mac-switch.on::after {
+      transform: translateX(11px);
+    }
+  </style>
+</head>
+<body>
+  <svg width="0" height="0" style="position:absolute">
+    <defs id="appleFilterDefs"></defs>
+  </svg>
+
+  <div class="mac-stage">
+    <div class="mac-window" id="macWindow">
+      <div id="refractedBackdrop"></div>
+
+      <!-- 1. Authentic macOS 27 Light Titlebar with 3 Traffic-Light Dots -->
+      <div class="mac-titlebar" id="dragHeader">
+        <div class="traffic-lights" id="trafficLights">
+          <button class="tl-dot tl-close" id="btnTlClose" title="Hide Window (Alt+Space)" type="button">
+            <svg viewBox="0 0 8 8">
+              <path d="M1.6 1.6L6.4 6.4M6.4 1.6L1.6 6.4" stroke="#4D0000" stroke-width="1.35" stroke-linecap="round"/>
+            </svg>
+          </button>
+          <button class="tl-dot tl-min" id="btnTlMin" title="Minimize to Tray" type="button">
+            <svg viewBox="0 0 8 8">
+              <path d="M1.4 4H6.6" stroke="#995700" stroke-width="1.35" stroke-linecap="round"/>
+            </svg>
+          </button>
+          <button class="tl-dot tl-zoom" id="btnTlZoom" title="Toggle Compact / Full Mode" type="button">
+            <svg viewBox="0 0 8 8">
+              <path d="M1.5 4.8V6.5H3.2M6.5 3.2V1.5H4.8" stroke="#006500" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+            </svg>
+          </button>
+        </div>
+
+        <div class="mac-title-center">
+          <svg id="miniMantaSvg" viewBox="-10 -8 106 108" style="width:19px;height:19px;overflow:visible;">
+            <defs id="miniDefs"></defs>
+            <g id="miniMantaGroup"></g>
+          </svg>
+          <span class="mac-window-name">Freedive</span>
+        </div>
+
+        <div class="mac-toolbar-right" id="toolbarRight">
+          <span class="status-capsule" id="statusPill">
+            <span class="beacon-dot" id="beaconDot"></span>
+            <span id="statusBadgeText">Ready</span>
+          </span>
+          <button class="toolbar-btn" id="btnGear" title="Settings" type="button">
+            <!-- Authentic Apple SF Symbols gearshape toothed Settings cogwheel -->
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none">
+              <path d="M19.43 12.98c.04-.32.07-.64.07-.98s-.03-.66-.07-.98l2.11-1.65c.19-.15.24-.42.12-.64l-2-3.46a.5.5 0 0 0-.61-.22l-2.49 1a7.03 7.03 0 0 0-1.69-.98l-.38-2.65A.488.488 0 0 0 14 2h-4c-.25 0-.46.18-.49.42l-.38 2.65c-.61.25-1.17.59-1.69.98l-2.49-1a.5.5 0 0 0-.61.22l-2 3.46c-.13.22-.07.49.12.64l2.11 1.65c-.04.32-.07.65-.07.98s.03.66.07.98l-2.11 1.65c-.19.15-.24.42-.12.64l2 3.46c.12.22.39.3.61.22l2.49-1c.52.4 1.08.73 1.69.98l.38 2.65c.03.24.24.42.49.42h4c.25 0 .46-.18.49-.42l.38-2.65c.61-.25 1.17-.59 1.69-.98l2.49 1c.23.09.49 0 .61-.22l2-3.46c.12-.22.07-.49-.12-.64l-2.11-1.65ZM12 15.5A3.5 3.5 0 1 1 12 8.5a3.5 3.5 0 0 1 0 7Z" fill="currentColor"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <!-- 2. Minimal Monochrome Body -->
+      <div class="mac-body">
+        <!-- Spotlight Search / Command Field -->
+        <div class="command-bar">
+          <button class="cmd-orb-btn" id="btnCmdOrb" title="Run Showcase or Submit Command" type="button">⌘</button>
+          <input id="promptInput" type="text" placeholder="Ask Freedive or trigger via Hermes..." spellcheck="false" autocomplete="off" />
+          <span class="mac-kbd tnum">Alt+Space</span>
+        </div>
+
+        <!-- Apple Segmented Mode Control -->
+        <div class="mode-section">
+          <div class="mode-track">
+            <div id="modeSlidingThumb"></div>
+            <button class="mode-btn" data-mode="dry-run" type="button">Dry-run</button>
+            <button class="mode-btn active" data-mode="background" type="button">Background</button>
+            <button class="mode-btn" data-mode="drive" type="button">Drive</button>
+            <button class="mode-btn" data-mode="guide" type="button">Guide</button>
+          </div>
+          <div class="mode-hint" id="modeHintText">Silent background UIA dive. Your physical pointer stays untouched.</div>
+        </div>
+
+        <!-- Grouped Inset Inspector -->
+        <div class="inspector-card">
+          <div class="inspector-head">
+            <span id="taskTitleEl">Session Ready</span>
+            <button class="esc-pill tnum" id="btnStopKeycap" type="button">⎋ ×2</button>
+          </div>
+          <div class="telemetry-rows" id="telemetryRows">
+            <div class="t-row">
+              <span class="t-left"><span class="mark-ok">✓</span>&nbsp; 120Hz GPU DirectComposition</span>
+              <span class="tnum" id="fpsBadge">120 Hz</span>
+            </div>
+            <div class="t-row">
+              <span class="t-left"><span class="mark-ok">✓</span>&nbsp; Local safety decider ready</span>
+              <span class="tnum">0 ms</span>
+            </div>
+            <div class="t-row active-step">
+              <span class="t-left">●&nbsp; Local session 127.0.0.1:8765</span>
+              <span class="tnum">live</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Compact Fit-Tested macOS Settings Popover (outside .mac-window so it can overflow freely) -->
+  <div id="gearDrawer">
+    <div class="color-picker-block">
+      <div class="color-picker-head">
+        <span>Mascot Color</span>
+        <span class="color-picker-label" id="mascotColorLabel">Sapphire Cyan</span>
+      </div>
+      <div class="color-dot-row" id="mascotColorRow">
+        <button class="color-dot-btn active" data-color="cyan" title="Sapphire Cyan" type="button"></button>
+        <button class="color-dot-btn" data-color="violet" title="Amethyst Iris" type="button"></button>
+        <button class="color-dot-btn" data-color="emerald" title="Emerald Jade" type="button"></button>
+        <button class="color-dot-btn" data-color="rose" title="Coral Rose" type="button"></button>
+        <button class="color-dot-btn" data-color="amber" title="Solar Topaz" type="button"></button>
+        <button class="color-dot-btn" data-color="graphite" title="Titanium Obsidian" type="button"></button>
+      </div>
+    </div>
+    <div class="menu-sep"></div>
+    <div class="color-picker-block" style="padding-top:4px;padding-bottom:6px;">
+      <div class="color-picker-head">
+        <span>Cursor Speed</span>
+        <span class="color-picker-label" id="speedLevelLabel">Level 3 (Normal)</span>
+      </div>
+      <div class="color-dot-row" id="speedLevelRow" style="gap:6px;">
+        <button class="speed-btn" data-speed="1" type="button" style="flex:1;height:22px;border-radius:6px;border:1px solid rgba(128,128,128,0.28);background:transparent;color:inherit;font-size:11px;cursor:pointer;">1</button>
+        <button class="speed-btn" data-speed="2" type="button" style="flex:1;height:22px;border-radius:6px;border:1px solid rgba(128,128,128,0.28);background:transparent;color:inherit;font-size:11px;cursor:pointer;">2</button>
+        <button class="speed-btn active" data-speed="3" type="button" style="flex:1;height:22px;border-radius:6px;border:1px solid rgba(56,189,248,0.8);background:rgba(56,189,248,0.18);color:inherit;font-size:11px;font-weight:600;cursor:pointer;">3</button>
+        <button class="speed-btn" data-speed="4" type="button" style="flex:1;height:22px;border-radius:6px;border:1px solid rgba(128,128,128,0.28);background:transparent;color:inherit;font-size:11px;cursor:pointer;">4</button>
+        <button class="speed-btn" data-speed="5" type="button" style="flex:1;height:22px;border-radius:6px;border:1px solid rgba(128,128,128,0.28);background:transparent;color:inherit;font-size:11px;cursor:pointer;">5</button>
+      </div>
+    </div>
+    <div class="menu-sep"></div>
+    <button class="menu-item" id="miAliceOrb" type="button">
+      <span>Alice Voice Orb</span>
+      <span class="mac-switch on" id="swAliceOrb"></span>
+    </button>
+    <button class="menu-item" id="miLightMode" type="button">
+      <span>Light Appearance</span>
+      <span class="mac-switch on" id="swLightMode"></span>
+    </button>
+    <button class="menu-item" id="miAutoHide" type="button">
+      <span>Auto-Hide Window</span>
+      <span class="mac-switch on" id="swAutoHide"></span>
+    </button>
+    <button class="menu-item" id="miFollow" type="button">
+      <span>Follow Pointer</span>
+      <span class="mac-switch on" id="swFollow"></span>
+    </button>
+    <button class="menu-item" id="miCapture" type="button">
+      <span>Auto-Cloak on AI Task</span>
+      <span class="mac-switch on" id="swCapture"></span>
+    </button>
+    <div class="menu-sep"></div>
+    <div class="drawer-actions">
+      <button class="drawer-pill-btn" id="miShowcase" type="button">▶ Demo</button>
+      <button class="drawer-pill-btn" id="miClear" type="button">Clear</button>
+      <button class="drawer-pill-btn drawer-pill-danger" id="miQuit" type="button">Quit</button>
+    </div>
+  </div>
+
+  <script src="physics.js"></script>
+  <script src="popover.js"></script>
+</body>
+</html>
