@@ -55,8 +55,21 @@
   const btnLocalMic = document.getElementById("btnLocalMic");
   const modelSelect = document.getElementById("modelSelect");
   const modelTierBadge = document.getElementById("modelTierBadge");
+  const modelPickerTrigger = document.getElementById("modelPickerTrigger");
+  const modelPickerDot = document.getElementById("modelPickerDot");
+  const modelPickerLabel = document.getElementById("modelPickerLabel");
+  const modelMenuPopover = document.getElementById("modelMenuPopover");
   const voiceSelect = document.getElementById("voiceSelect");
   const voicePresetLabel = document.getElementById("voicePresetLabel");
+  const voicePickerTrigger = document.getElementById("voicePickerTrigger");
+  const voicePickerLabel = document.getElementById("voicePickerLabel");
+  const voiceMenuPopover = document.getElementById("voiceMenuPopover");
+  const thinkingBarBlock = document.getElementById("thinkingBarBlock");
+  const thinkingStatusLabel = document.getElementById("thinkingStatusLabel");
+  const thinkingSliderShell = document.getElementById("thinkingSliderShell");
+  const thinkingPlasmaFill = document.getElementById("thinkingPlasmaFill");
+  const thinkingOrbThumb = document.getElementById("thinkingOrbThumb");
+  const thinkingStopsRow = document.getElementById("thinkingStopsRow");
   const mascotSkinLabel = document.getElementById("mascotSkinLabel");
   const skinPillBtns = Array.from(document.querySelectorAll(".skin-pill-btn"));
   const skinPreviewCanvases = Array.from(document.querySelectorAll(".skin-preview-canvas"));
@@ -88,7 +101,9 @@
 
   let currentMode = "drive";
   let lastSyncedDefaultMode = null;
-  let modelProvider = "google-oauth:gemini-4-hydrogen-low";
+  let modelProvider = "google-oauth:gemini-helium-low";
+  let modelMenuOpen = false;
+  let voiceMenuOpen = false;
   let mascotColor = "cyan";
   let mascotSkin = "mach_drop";
   let phase = 0.18;
@@ -308,8 +323,22 @@
     if (gearOpen && gearDrawer) {
       const drawerBottom = Math.ceil((gearDrawer.offsetTop || 58) + (gearDrawer.offsetHeight || 280) + 24);
       if (drawerBottom > neededH) neededH = drawerBottom;
+      if (modelMenuOpen && modelMenuPopover) {
+        const mr = modelMenuPopover.getBoundingClientRect();
+        if (mr && mr.bottom > 0) {
+          const mb = Math.ceil(mr.bottom + 20);
+          if (mb > neededH) neededH = mb;
+        }
+      }
+      if (voiceMenuOpen && voiceMenuPopover) {
+        const vr = voiceMenuPopover.getBoundingClientRect();
+        if (vr && vr.bottom > 0) {
+          const vb = Math.ceil(vr.bottom + 20);
+          if (vb > neededH) neededH = vb;
+        }
+      }
     }
-    const clampedH = Math.max(184, Math.min(620, neededH));
+    const clampedH = Math.max(184, Math.min(640, neededH));
 
     const showPipSurface = Boolean(
       popoverVisible && pipActive && pipHwnd > 0 && !pipCollapsed && !compactMode && !gearOpen
@@ -407,7 +436,13 @@
     gearDrawer.classList.toggle("open", gearOpen);
     macWindow.classList.toggle("gear-open", gearOpen);
     if (btnGear) btnGear.setAttribute("aria-expanded", gearOpen ? "true" : "false");
-    if (gearOpen) renderSkinPreviews();
+    if (!gearOpen) {
+      setModelMenuOpen(false);
+      setVoiceMenuOpen(false);
+    } else {
+      renderSkinPreviews();
+      requestAnimationFrame(() => syncThinkingSliderVisual());
+    }
     schedulePopoverLayoutSync();
   }
 
@@ -674,6 +709,9 @@
       if (continuousVoiceMode || localVoiceState !== "idle" || ttsPendingOrPlaying || taskState === "active") {
         cancelLocalVoiceCompletely();
         if (bridge) bridge.sendAction("stop");
+      } else if (modelMenuOpen || voiceMenuOpen) {
+        setModelMenuOpen(false);
+        setVoiceMenuOpen(false);
       } else if (gearOpen) {
         setGearOpen(false);
       } else {
@@ -698,6 +736,9 @@
       if (continuousVoiceMode || localVoiceState !== "idle" || ttsPendingOrPlaying || taskState === "active") {
         cancelLocalVoiceCompletely();
         if (bridge) bridge.sendAction("stop");
+      } else if (modelMenuOpen || voiceMenuOpen) {
+        setModelMenuOpen(false);
+        setVoiceMenuOpen(false);
       } else if (gearOpen) {
         setGearOpen(false);
       } else {
@@ -716,6 +757,12 @@
     setGearOpen(!gearOpen);
   });
   document.addEventListener("click", (e) => {
+    if (modelMenuOpen && !e.target.closest("#modelMenuPopover") && !e.target.closest("#modelPickerTrigger")) {
+      setModelMenuOpen(false);
+    }
+    if (voiceMenuOpen && !e.target.closest("#voiceMenuPopover") && !e.target.closest("#voicePickerTrigger")) {
+      setVoiceMenuOpen(false);
+    }
     if (gearOpen && !e.target.closest("#gearDrawer") && !e.target.closest("#btnGear")) {
       setGearOpen(false);
     }
@@ -876,19 +923,105 @@
     } catch {}
   }
 
+  const VOICE_GROUPS = [
+    {
+      label: "Gemini TTS · Natural",
+      items: [
+        { id: "gemini:Zephyr", name: "Zephyr", hint: "Natural" },
+        { id: "gemini:Aoede", name: "Aoede", hint: "Warm" },
+        { id: "gemini:Puck", name: "Puck", hint: "Bright" },
+        { id: "gemini:Kore", name: "Kore", hint: "Crisp" },
+      ],
+    },
+    {
+      label: "Neural Fast · Free",
+      items: [
+        { id: "edge:en-US-AvaMultilingualNeural", name: "Ava", hint: "Multi" },
+        { id: "edge:id-ID-GadisNeural", name: "Gadis", hint: "ID" },
+        { id: "edge:id-ID-ArdiNeural", name: "Ardi", hint: "ID" },
+        { id: "edge:en-US-BrianMultilingualNeural", name: "Brian", hint: "EN" },
+        { id: "edge:en-US-EmmaMultilingualNeural", name: "Emma", hint: "EN" },
+      ],
+    },
+    {
+      label: "Offline",
+      items: [{ id: "system", name: "System", hint: "Instant" }],
+    },
+  ];
+
+  function getVoiceShortName(spec) {
+    const next = String(spec || "gemini:Zephyr").trim();
+    if (next.startsWith("gemini:")) return next.slice(7);
+    if (next.includes("Ava")) return "Ava";
+    if (next.includes("Gadis")) return "Gadis";
+    if (next.includes("Ardi")) return "Ardi";
+    if (next.includes("Brian")) return "Brian";
+    if (next.includes("Emma")) return "Emma";
+    return "System";
+  }
+
+  function renderVoiceMenu() {
+    if (!voiceMenuPopover) return;
+    voiceMenuPopover.innerHTML = "";
+    VOICE_GROUPS.forEach((grp, gIdx) => {
+      if (gIdx > 0) {
+        const sep = document.createElement("div");
+        sep.className = "mac-menu-sep";
+        voiceMenuPopover.appendChild(sep);
+      }
+      const lbl = document.createElement("div");
+      lbl.className = "mac-menu-group-label";
+      lbl.textContent = grp.label;
+      voiceMenuPopover.appendChild(lbl);
+      grp.items.forEach((item) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "mac-menu-item" + (voicePreset === item.id ? " selected" : "");
+        btn.setAttribute("role", "option");
+        btn.setAttribute("aria-selected", voicePreset === item.id ? "true" : "false");
+        btn.innerHTML =
+          `<span class="mac-menu-item-left">` +
+          `<span class="mac-menu-check" aria-hidden="true">✓</span>` +
+          `<span class="mac-menu-item-name">${item.name}</span>` +
+          `</span>` +
+          `<span class="mac-menu-item-hint">${item.hint}</span>`;
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          applyVoicePresetUI(item.id);
+          setVoiceMenuOpen(false);
+          if (bridge) bridge.sendAction("config", { voicePreset: item.id });
+        });
+        voiceMenuPopover.appendChild(btn);
+      });
+    });
+  }
+
+  function setVoiceMenuOpen(open) {
+    voiceMenuOpen = Boolean(open);
+    if (voiceMenuOpen) {
+      setModelMenuOpen(false);
+      renderVoiceMenu();
+    }
+    if (voiceMenuPopover) voiceMenuPopover.classList.toggle("open", voiceMenuOpen);
+    if (voicePickerTrigger) voicePickerTrigger.setAttribute("aria-expanded", voiceMenuOpen ? "true" : "false");
+    schedulePopoverLayoutSync();
+  }
+
   function applyVoicePresetUI(spec) {
     const next = typeof spec === "string" && spec.trim() ? spec.trim() : "gemini:Zephyr";
     voicePreset = next;
     if (voiceSelect) voiceSelect.value = next;
-    if (voicePresetLabel) {
-      if (next.startsWith("gemini:")) voicePresetLabel.textContent = next.slice(7);
-      else if (next.includes("Ava")) voicePresetLabel.textContent = "Ava";
-      else if (next.includes("Gadis")) voicePresetLabel.textContent = "Gadis";
-      else if (next.includes("Ardi")) voicePresetLabel.textContent = "Ardi";
-      else if (next.includes("Brian")) voicePresetLabel.textContent = "Brian";
-      else if (next.includes("Emma")) voicePresetLabel.textContent = "Emma";
-      else voicePresetLabel.textContent = "System";
-    }
+    const shortName = getVoiceShortName(next);
+    if (voicePresetLabel) voicePresetLabel.textContent = shortName;
+    if (voicePickerLabel) voicePickerLabel.textContent = shortName;
+    if (voiceMenuOpen) renderVoiceMenu();
+  }
+
+  if (voicePickerTrigger) {
+    voicePickerTrigger.addEventListener("click", (e) => {
+      e.stopPropagation();
+      setVoiceMenuOpen(!voiceMenuOpen);
+    });
   }
 
   if (voiceSelect) {
@@ -1157,6 +1290,236 @@
     });
   }
 
+  const EFFORT_META = {
+    minimal: { short: "Minimal", desc: "Minimal · Instant", bars: 1, max: false },
+    low: { short: "Low", desc: "Low · Fast", bars: 2, max: false },
+    medium: { short: "Med", desc: "Medium · Balanced", bars: 3, max: false },
+    high: { short: "High", desc: "High · Deep", bars: 4, max: false },
+    xhigh: { short: "XHigh", desc: "XHigh · Max", bars: 4, max: true },
+    carbon: { short: "Carbon", desc: "Carbon · Balanced", bars: 3, max: false },
+    neon: { short: "Neon", desc: "Neon · Deep", bars: 4, max: true },
+  };
+
+  const MODEL_GROUPS = [
+    {
+      label: "Google OAuth · Ultra Plan",
+      items: [
+        {
+          id: "helium",
+          name: "Gemini Helium",
+          hint: "Ultra-fast",
+          dot: "gemini",
+          tier: "ultra",
+          badge: "Ultra",
+          vendor: "google-oauth",
+          prefix: "gemini-helium-",
+          efforts: ["minimal", "low", "medium", "high", "xhigh"],
+          defaultEffort: "low",
+        },
+        {
+          id: "hydrogen",
+          name: "Gemini 4 Hydrogen",
+          hint: "Everyday",
+          dot: "gemini",
+          tier: "ultra",
+          badge: "Ultra",
+          vendor: "google-oauth",
+          prefix: "gemini-4-hydrogen-",
+          efforts: ["low", "medium", "high", "xhigh"],
+          defaultEffort: "low",
+        },
+        {
+          id: "carbon",
+          name: "Gemini 4 Carbon",
+          hint: "Balanced",
+          dot: "gemini",
+          tier: "ultra",
+          badge: "Ultra",
+          vendor: "google-oauth",
+          prefix: "gemini-4-carbon-",
+          efforts: ["low", "medium", "high"],
+          defaultEffort: "medium",
+        },
+        {
+          id: "neon",
+          name: "Gemini 4 Neon",
+          hint: "Reasoning",
+          dot: "neon",
+          tier: "ultra",
+          badge: "Ultra",
+          vendor: "google-oauth",
+          prefix: "gemini-4-neon-",
+          efforts: ["low", "medium", "high", "xhigh"],
+          defaultEffort: "medium",
+        },
+        {
+          id: "orchestrator",
+          name: "Orchestrator",
+          hint: "Multi-step",
+          dot: "neon",
+          tier: "ultra",
+          badge: "Ultra",
+          vendor: "google-oauth",
+          efforts: ["carbon", "neon"],
+          effortMap: {
+            carbon: "google-oauth:gemini-pro-orchestrator",
+            neon: "google-oauth:gemini-pro-orchestrator-neon",
+          },
+          defaultEffort: "neon",
+        },
+        {
+          id: "claude-sonnet",
+          name: "Claude Sonnet 5.5",
+          hint: "Precision",
+          dot: "claude",
+          tier: "ultra",
+          badge: "Ultra",
+          vendor: "google-oauth",
+          prefix: "claude-sonnet-5-5-",
+          efforts: ["low", "medium", "high"],
+          defaultEffort: "low",
+        },
+        {
+          id: "claude-opus",
+          name: "Claude Opus 5.5",
+          hint: "Flagship",
+          dot: "claude",
+          tier: "ultra",
+          badge: "Ultra",
+          vendor: "google-oauth",
+          prefix: "claude-opus-5-5-",
+          efforts: ["low", "medium", "high"],
+          defaultEffort: "low",
+        },
+      ],
+    },
+    {
+      label: "Smart Routing",
+      items: [
+        {
+          id: "auto",
+          name: "Auto Smart",
+          hint: "Helium + Neon",
+          dot: "auto",
+          tier: "smart",
+          badge: "Smart",
+          exactSpec: "auto",
+          efforts: [],
+          staticNote: "Auto · Helium Fast → Neon Deep",
+        },
+      ],
+    },
+    {
+      label: "API Key Fallback",
+      items: [
+        {
+          id: "gemini-flash-lite",
+          name: "Gemini 3.5 Flash Lite",
+          hint: "API",
+          dot: "api",
+          tier: "api",
+          badge: "API",
+          exactSpec: "gemini:gemini-3.5-flash-lite",
+          efforts: [],
+          staticNote: "Direct Gemini API · Fast",
+        },
+        {
+          id: "gemini-25-flash",
+          name: "Gemini 2.5 Flash",
+          hint: "API",
+          dot: "api",
+          tier: "api",
+          badge: "API",
+          exactSpec: "gemini:gemini-2.5-flash",
+          efforts: [],
+          staticNote: "Direct Gemini API · Standard",
+        },
+        {
+          id: "gpt-61-sol",
+          name: "GPT 6.1 Sol",
+          hint: "OmniAI",
+          dot: "api",
+          tier: "api",
+          badge: "OmniAI",
+          exactSpec: "openai:gpt-6.1-sol",
+          efforts: [],
+          staticNote: "OmniAI Direct API · Vision",
+        },
+      ],
+    },
+  ];
+
+  const ALL_MODEL_FAMILIES = MODEL_GROUPS.flatMap((g) => g.items);
+
+  function buildModelSpec(family, effort) {
+    if (!family) return "google-oauth:gemini-helium-low";
+    if (family.exactSpec) return family.exactSpec;
+    if (family.effortMap) {
+      const key = family.efforts.includes(effort) ? effort : family.defaultEffort;
+      return family.effortMap[key];
+    }
+    const eff = family.efforts.includes(effort) ? effort : family.defaultEffort;
+    return `${family.vendor}:${family.prefix}${eff}`;
+  }
+
+  function parseModelSpec(spec) {
+    const raw = String(spec || "google-oauth:gemini-helium-low").trim();
+    const low = raw.toLowerCase();
+    for (const fam of ALL_MODEL_FAMILIES) {
+      if (fam.exactSpec && fam.exactSpec.toLowerCase() === low) {
+        return { family: fam, effort: "" };
+      }
+      if (fam.effortMap) {
+        for (const [k, v] of Object.entries(fam.effortMap)) {
+          if (v.toLowerCase() === low) return { family: fam, effort: k };
+        }
+      }
+      if (fam.prefix) {
+        const bare = low.includes(":") ? low.slice(low.indexOf(":") + 1) : low;
+        if (bare.startsWith(fam.prefix)) {
+          const eff = bare.slice(fam.prefix.length);
+          if (fam.efforts.includes(eff)) return { family: fam, effort: eff };
+          return { family: fam, effort: fam.defaultEffort };
+        }
+      }
+    }
+    return {
+      family: {
+        id: "custom",
+        name: raw.includes(":") ? raw.slice(raw.indexOf(":") + 1) : raw,
+        hint: "Custom",
+        dot: "api",
+        tier: "api",
+        badge: formatModelBadge(raw),
+        exactSpec: raw,
+        efforts: [],
+        staticNote: "Custom provider override",
+      },
+      effort: "",
+    };
+  }
+
+  function clampEffortForFamily(family, desiredEffort) {
+    if (!family || !family.efforts || !family.efforts.length) return "";
+    if (family.efforts.includes(desiredEffort)) return desiredEffort;
+    const ladder = ["minimal", "low", "medium", "high", "xhigh"];
+    const idx = ladder.indexOf(desiredEffort);
+    if (idx >= 0) {
+      // Nearest supported effort
+      let best = family.defaultEffort;
+      let bestDist = 99;
+      for (const cand of family.efforts) {
+        const ci = ladder.indexOf(cand);
+        if (ci >= 0 && Math.abs(ci - idx) < bestDist) {
+          bestDist = Math.abs(ci - idx);
+          best = cand;
+        }
+      }
+      return best;
+    }
+    return family.defaultEffort;
+  }
+
   function formatModelBadge(spec) {
     const s = String(spec || "").trim().toLowerCase();
     if (s === "auto") return "Smart";
@@ -1168,10 +1531,237 @@
     return "Custom";
   }
 
+  let activeThinkingFamily = null;
+  let activeThinkingEffort = "";
+  let thinkingDragging = false;
+
+  const EFFORT_SLIDER_LABEL = {
+    minimal: { label: "Minimal", tier: "minimal" },
+    low:     { label: "Low",     tier: "low" },
+    medium:  { label: "Medium",  tier: "medium" },
+    high:    { label: "High",    tier: "high" },
+    xhigh:   { label: "Extra",   tier: "xhigh" },
+    carbon:  { label: "Carbon",  tier: "medium" },
+    neon:    { label: "Neon",    tier: "xhigh" },
+  };
+
+  function getEffortProgress(family, effort) {
+    if (!family || !family.efforts || family.efforts.length <= 1) return 1.0;
+    const idx = Math.max(0, family.efforts.indexOf(effort));
+    const n = family.efforts.length;
+    // Keep visual tube nicely filled even at step 0 (e.g., 14%..100%)
+    return 0.14 + (idx / (n - 1)) * 0.86;
+  }
+
+  function syncThinkingSliderVisual(overridePct) {
+    if (!thinkingSliderShell || !thinkingPlasmaFill || !thinkingOrbThumb) return;
+    const fam = activeThinkingFamily;
+    const eff = activeThinkingEffort;
+    const isAuto = !fam || !fam.efforts || !fam.efforts.length;
+
+    if (thinkingSliderShell.classList) thinkingSliderShell.classList.toggle("is-auto", isAuto);
+
+    if (isAuto) {
+      if (thinkingPlasmaFill.dataset) thinkingPlasmaFill.dataset.tier = "auto";
+      thinkingPlasmaFill.style.width = "100%";
+      if (thinkingStatusLabel) {
+        thinkingStatusLabel.textContent = fam && fam.id === "auto" ? "Auto" : "Fixed";
+        if (thinkingStatusLabel.dataset) thinkingStatusLabel.dataset.tier = "auto";
+      }
+      return;
+    }
+
+    const meta = EFFORT_SLIDER_LABEL[eff] || { label: eff || "Low", tier: "low" };
+    if (thinkingPlasmaFill.dataset) thinkingPlasmaFill.dataset.tier = meta.tier;
+    if (thinkingOrbThumb.dataset) thinkingOrbThumb.dataset.tier = meta.tier;
+    if (thinkingStatusLabel) {
+      thinkingStatusLabel.textContent = meta.label;
+      if (thinkingStatusLabel.dataset) thinkingStatusLabel.dataset.tier = meta.tier;
+    }
+
+    const pct = typeof overridePct === "number" ? Math.max(0.08, Math.min(1.0, overridePct)) : getEffortProgress(fam, eff);
+    const trackW = thinkingSliderShell.clientWidth || 344;
+    const minLeft = 11;
+    const maxLeft = Math.max(minLeft, trackW - 11);
+    const orbX = Math.round(minLeft + (pct - 0.14) / 0.86 * (maxLeft - minLeft));
+    const clampedX = Math.max(minLeft, Math.min(maxLeft, orbX));
+    const fillW = Math.min(trackW, clampedX + 11);
+
+    thinkingPlasmaFill.style.width = `${fillW}px`;
+    thinkingOrbThumb.style.left = `${clampedX}px`;
+  }
+
+  function triggerOrbBurst() {
+    if (!thinkingOrbThumb || !thinkingOrbThumb.classList) return;
+    thinkingOrbThumb.classList.remove("burst");
+    // Restart CSS keyframe cleanly without layout thrash on next frame
+    requestAnimationFrame(() => {
+      if (thinkingOrbThumb && thinkingOrbThumb.classList) {
+        thinkingOrbThumb.classList.add("burst");
+      }
+    });
+  }
+
+  function selectThinkingIndex(idx) {
+    const fam = activeThinkingFamily;
+    if (!fam || !fam.efforts || !fam.efforts.length) return;
+    const clamped = Math.max(0, Math.min(fam.efforts.length - 1, idx));
+    const eff = fam.efforts[clamped];
+    if (eff === activeThinkingEffort) {
+      syncThinkingSliderVisual();
+      return;
+    }
+    const nextSpec = buildModelSpec(fam, eff);
+    applyModelProviderUI(nextSpec);
+    triggerOrbBurst();
+    if (bridge) bridge.sendAction("config", { modelProvider: nextSpec });
+  }
+
+  function clientXToEffortIndex(clientX) {
+    const fam = activeThinkingFamily;
+    if (!fam || !fam.efforts || !fam.efforts.length || !thinkingSliderShell) return 0;
+    const r = thinkingSliderShell.getBoundingClientRect();
+    const frac = Math.max(0, Math.min(1, (clientX - r.left) / Math.max(1, r.width)));
+    const idx = Math.round(frac * (fam.efforts.length - 1));
+    return idx;
+  }
+
+  if (thinkingSliderShell) {
+    thinkingSliderShell.addEventListener("pointerdown", (e) => {
+      if (!activeThinkingFamily || !activeThinkingFamily.efforts || !activeThinkingFamily.efforts.length) return;
+      e.stopPropagation();
+      thinkingDragging = true;
+      if (thinkingSliderShell.classList) thinkingSliderShell.classList.add("dragging");
+      try { thinkingSliderShell.setPointerCapture(e.pointerId); } catch {}
+      selectThinkingIndex(clientXToEffortIndex(e.clientX));
+    });
+    thinkingSliderShell.addEventListener("pointermove", (e) => {
+      if (!thinkingDragging) return;
+      selectThinkingIndex(clientXToEffortIndex(e.clientX));
+    });
+    const endDrag = (e) => {
+      if (!thinkingDragging) return;
+      thinkingDragging = false;
+      if (thinkingSliderShell.classList) thinkingSliderShell.classList.remove("dragging");
+      try { thinkingSliderShell.releasePointerCapture(e.pointerId); } catch {}
+      syncThinkingSliderVisual();
+    };
+    thinkingSliderShell.addEventListener("pointerup", endDrag);
+    thinkingSliderShell.addEventListener("pointercancel", endDrag);
+    thinkingSliderShell.addEventListener("keydown", (e) => {
+      if (!activeThinkingFamily || !activeThinkingFamily.efforts || !activeThinkingFamily.efforts.length) return;
+      const curIdx = Math.max(0, activeThinkingFamily.efforts.indexOf(activeThinkingEffort));
+      if (e.key === "ArrowRight" || e.key === "ArrowUp") {
+        e.preventDefault();
+        selectThinkingIndex(curIdx + 1);
+      } else if (e.key === "ArrowLeft" || e.key === "ArrowDown") {
+        e.preventDefault();
+        selectThinkingIndex(curIdx - 1);
+      }
+    });
+  }
+
+  function updateThinkingBarUI(family, effort) {
+    activeThinkingFamily = family;
+    activeThinkingEffort = effort;
+
+    if (thinkingSliderShell) {
+      const n = family && family.efforts ? family.efforts.length : 0;
+      const curIdx = n > 0 ? Math.max(0, family.efforts.indexOf(effort)) : 0;
+      thinkingSliderShell.setAttribute("aria-valuemax", String(Math.max(0, n - 1)));
+      thinkingSliderShell.setAttribute("aria-valuenow", String(curIdx));
+    }
+
+    if (thinkingStopsRow) {
+      if (thinkingStopsRow.children) {
+        Array.from(thinkingStopsRow.children).forEach((ch) => {
+          if (typeof ch.remove === "function") ch.remove();
+        });
+      }
+      if (!family || !family.efforts || !family.efforts.length) {
+        if (typeof document.createElement === "function" && typeof thinkingStopsRow.appendChild === "function") {
+          const note = document.createElement("div");
+          note.className = "thinking-auto-note";
+          note.textContent = (family && family.staticNote) || "Auto · Adaptive effort";
+          thinkingStopsRow.appendChild(note);
+        }
+      } else if (typeof document.createElement === "function" && typeof thinkingStopsRow.appendChild === "function") {
+        family.efforts.forEach((eff, idx) => {
+          const em = EFFORT_META[eff] || { short: eff };
+          const btn = document.createElement("button");
+          btn.type = "button";
+          const isActive = eff === effort;
+          btn.className = "thinking-stop-btn" + (isActive ? " active" : "");
+          btn.textContent = eff === "xhigh" ? "Extra" : em.short;
+          btn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            selectThinkingIndex(idx);
+          });
+          thinkingStopsRow.appendChild(btn);
+        });
+      }
+    }
+
+    syncThinkingSliderVisual();
+    requestAnimationFrame(() => syncThinkingSliderVisual());
+  }
+
+  function renderModelMenu() {
+    if (!modelMenuPopover) return;
+    const { family: activeFam, effort: activeEff } = parseModelSpec(modelProvider);
+    modelMenuPopover.innerHTML = "";
+    MODEL_GROUPS.forEach((grp, gIdx) => {
+      if (gIdx > 0) {
+        const sep = document.createElement("div");
+        sep.className = "mac-menu-sep";
+        modelMenuPopover.appendChild(sep);
+      }
+      const lbl = document.createElement("div");
+      lbl.className = "mac-menu-group-label";
+      lbl.textContent = grp.label;
+      modelMenuPopover.appendChild(lbl);
+
+      grp.items.forEach((fam) => {
+        const isSel = activeFam && activeFam.id === fam.id;
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "mac-menu-item" + (isSel ? " selected" : "");
+        btn.setAttribute("role", "option");
+        btn.setAttribute("aria-selected", isSel ? "true" : "false");
+        btn.innerHTML =
+          `<span class="mac-menu-item-left">` +
+          `<span class="mac-menu-check" aria-hidden="true">✓</span>` +
+          `<span class="mac-menu-item-name">${fam.name}</span>` +
+          `</span>` +
+          `<span class="mac-menu-item-hint">${fam.hint}</span>`;
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          const nextEff = clampEffortForFamily(fam, activeEff);
+          const nextSpec = buildModelSpec(fam, nextEff);
+          applyModelProviderUI(nextSpec);
+          setModelMenuOpen(false);
+          if (bridge) bridge.sendAction("config", { modelProvider: nextSpec });
+        });
+        modelMenuPopover.appendChild(btn);
+      });
+    });
+  }
+
+  function setModelMenuOpen(open) {
+    modelMenuOpen = Boolean(open);
+    if (modelMenuOpen) {
+      setVoiceMenuOpen(false);
+      renderModelMenu();
+    }
+    if (modelMenuPopover) modelMenuPopover.classList.toggle("open", modelMenuOpen);
+    if (modelPickerTrigger) modelPickerTrigger.setAttribute("aria-expanded", modelMenuOpen ? "true" : "false");
+    schedulePopoverLayoutSync();
+  }
+
   function applyModelProviderUI(spec) {
-    const next = typeof spec === "string" && spec.trim() ? spec.trim() : "google-oauth:gemini-4-hydrogen-low";
+    const next = typeof spec === "string" && spec.trim() ? spec.trim() : "google-oauth:gemini-helium-low";
     modelProvider = next;
-    if (modelSelect) {
+    if (modelSelect && modelSelect.options) {
       let exists = false;
       for (const opt of Array.from(modelSelect.options)) {
         if (opt.value === next) {
@@ -1179,17 +1769,33 @@
           break;
         }
       }
-      if (!exists) {
+      if (!exists && typeof document.createElement === "function" && typeof modelSelect.appendChild === "function") {
         const customOpt = document.createElement("option");
         customOpt.value = next;
         customOpt.textContent = next;
         modelSelect.appendChild(customOpt);
       }
       modelSelect.value = next;
+    } else if (modelSelect) {
+      modelSelect.value = next;
     }
+
+    const { family, effort } = parseModelSpec(next);
+    if (modelPickerLabel) modelPickerLabel.textContent = family.name;
+    if (modelPickerDot && modelPickerDot.dataset) modelPickerDot.dataset.family = family.dot || "gemini";
     if (modelTierBadge) {
-      modelTierBadge.textContent = formatModelBadge(next);
+      modelTierBadge.textContent = family.badge || formatModelBadge(next);
+      if (modelTierBadge.dataset) modelTierBadge.dataset.tier = family.tier || "ultra";
     }
+    updateThinkingBarUI(family, effort);
+    if (modelMenuOpen) renderModelMenu();
+  }
+
+  if (modelPickerTrigger) {
+    modelPickerTrigger.addEventListener("click", (e) => {
+      e.stopPropagation();
+      setModelMenuOpen(!modelMenuOpen);
+    });
   }
 
   if (modelSelect) {
@@ -1309,6 +1915,8 @@
         macWindow.classList.remove("gear-open");
         if (btnGear) btnGear.setAttribute("aria-expanded", "false");
       }
+      if (modelMenuOpen) setModelMenuOpen(false);
+      if (voiceMenuOpen) setVoiceMenuOpen(false);
     }
     if (nextVis === popoverVisible) {
       schedulePopoverLayoutSync();
@@ -1703,5 +2311,7 @@
     });
   }
 
+  applyModelProviderUI(modelProvider);
+  applyVoicePresetUI(voicePreset);
   schedulePopoverLayoutSync();
 })();

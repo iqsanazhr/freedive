@@ -85,15 +85,31 @@ function resolveTrayIconPath() {
 const SETTINGS_PATH = path.join(ROOT_DIR, "spacedive_settings.json");
 const SPACEDIVE_TOML_PATH = path.join(os.homedir(), ".config", "spacedive", "config.toml");
 const MODEL_CHOICES = [
+  { id: "google-oauth:gemini-helium-minimal", label: "Gemini Helium (Minimal) · Instant [Ultra]" },
+  { id: "google-oauth:gemini-helium-low", label: "Gemini Helium (Low) · Ultra-Fast [Ultra]" },
+  { id: "google-oauth:gemini-helium-medium", label: "Gemini Helium (Medium) [Ultra]" },
+  { id: "google-oauth:gemini-helium-high", label: "Gemini Helium (High) [Ultra]" },
+  { id: "google-oauth:gemini-helium-xhigh", label: "Gemini Helium (XHigh) [Ultra]" },
   { id: "google-oauth:gemini-4-hydrogen-low", label: "Gemini 4 Hydrogen (Low) · Fast [Ultra]" },
   { id: "google-oauth:gemini-4-hydrogen-medium", label: "Gemini 4 Hydrogen (Medium) [Ultra]" },
-  { id: "google-oauth:gemini-helium-low", label: "Gemini Helium (Low) [Ultra]" },
+  { id: "google-oauth:gemini-4-hydrogen-high", label: "Gemini 4 Hydrogen (High) [Ultra]" },
+  { id: "google-oauth:gemini-4-hydrogen-xhigh", label: "Gemini 4 Hydrogen (XHigh) [Ultra]" },
+  { id: "google-oauth:gemini-4-carbon-low", label: "Gemini 4 Carbon (Low) [Ultra]" },
   { id: "google-oauth:gemini-4-carbon-medium", label: "Gemini 4 Carbon (Medium) [Ultra]" },
+  { id: "google-oauth:gemini-4-carbon-high", label: "Gemini 4 Carbon (High) [Ultra]" },
+  { id: "google-oauth:gemini-4-neon-low", label: "Gemini 4 Neon (Low) [Ultra]" },
   { id: "google-oauth:gemini-4-neon-medium", label: "Gemini 4 Neon (Medium) · Reasoning [Ultra]" },
   { id: "google-oauth:gemini-4-neon-high", label: "Gemini 4 Neon (High) · Deep [Ultra]" },
+  { id: "google-oauth:gemini-4-neon-xhigh", label: "Gemini 4 Neon (XHigh) · Max [Ultra]" },
+  { id: "google-oauth:gemini-pro-orchestrator", label: "Orchestrator (Carbon) [Ultra]" },
+  { id: "google-oauth:gemini-pro-orchestrator-neon", label: "Orchestrator (Neon) [Ultra]" },
   { id: "google-oauth:claude-sonnet-5-5-low", label: "Claude Sonnet 5.5 (Low) [Ultra]" },
+  { id: "google-oauth:claude-sonnet-5-5-medium", label: "Claude Sonnet 5.5 (Medium) [Ultra]" },
+  { id: "google-oauth:claude-sonnet-5-5-high", label: "Claude Sonnet 5.5 (High) [Ultra]" },
   { id: "google-oauth:claude-opus-5-5-low", label: "Claude Opus 5.5 (Low) [Ultra]" },
-  { id: "auto", label: "Auto (Hydrogen Fast + Neon Complex)" },
+  { id: "google-oauth:claude-opus-5-5-medium", label: "Claude Opus 5.5 (Medium) [Ultra]" },
+  { id: "google-oauth:claude-opus-5-5-high", label: "Claude Opus 5.5 (High) [Ultra]" },
+  { id: "auto", label: "Auto Smart (Helium + Neon)" },
   { id: "gemini:gemini-3.5-flash-lite", label: "Gemini 3.5 Flash Lite (API)" },
   { id: "gemini:gemini-2.5-flash", label: "Gemini 2.5 Flash (API)" },
   { id: "openai:gpt-6.1-sol", label: "GPT 6.1 Sol (OmniAI)" },
@@ -114,7 +130,7 @@ function syncModelToConfigToml(modelSpec) {
   if (isVerifyRun) return;
   try {
     if (!fs.existsSync(SPACEDIVE_TOML_PATH)) return;
-    const effective = !modelSpec || modelSpec === "auto" ? "google-oauth:gemini-4-hydrogen-low" : String(modelSpec).trim();
+    const effective = !modelSpec || modelSpec === "auto" ? "google-oauth:gemini-helium-low" : String(modelSpec).trim();
     if (!effective || !effective.includes(":")) return;
     let txt = fs.readFileSync(SPACEDIVE_TOML_PATH, "utf8");
     if (/^\s*provider\s*=\s*"[^"]*"/m.test(txt)) {
@@ -163,7 +179,7 @@ const SKIN_LABELS = {
 };
 const OVERLAY_TOP_BLEED_DIP = isVerifyRun ? 0 : 64;
 const POPOVER_WIDTH_DIP = 496;
-const POPOVER_DEFAULT_HEIGHT_DIP = 380;
+const POPOVER_DEFAULT_HEIGHT_DIP = 472;
 const Engine = require("./physics");
 
 function normalizeMode(mode, fallback = "drive") {
@@ -1636,7 +1652,7 @@ function positionPopoverNearTray() {
   const disp = screen.getDisplayNearestPoint(cursorDip) || screen.getPrimaryDisplay();
   const wa = disp.workArea;
   const [w, h] = popoverWin.getSize();
-  const x = Math.max(wa.x + 8, wa.x + wa.width - w + 8);
+  const x = Math.max(wa.x + 8, wa.x + wa.width - w - 8);
   const y = Math.max(wa.y + 8, wa.y + wa.height - h - 4);
   popoverWin.setPosition(x, y, false);
 }
@@ -2462,7 +2478,7 @@ ipcMain.on("spacedive:action", (_ev, msg) => {
       break;
     case "sync_popover_layout":
       if (popoverWin && !popoverWin.isDestroyed()) {
-        const nextH = Math.max(184, Math.min(620, Math.round(Number(msg.height) || POPOVER_DEFAULT_HEIGHT_DIP)));
+        const nextH = Math.max(184, Math.min(640, Math.round(Number(msg.height) || POPOVER_DEFAULT_HEIGHT_DIP)));
         const curBounds = popoverWin.getBounds();
         if (Math.abs(curBounds.height - nextH) >= 2) {
           const disp =
@@ -2471,9 +2487,14 @@ ipcMain.on("spacedive:action", (_ev, msg) => {
           const anchoredNearBottom = curBounds.y + curBounds.height >= wa.y + wa.height - 20;
           let nextY = anchoredNearBottom ? wa.y + wa.height - nextH - 4 : curBounds.y;
           nextY = Math.max(wa.y + 8, Math.min(nextY, wa.y + wa.height - nextH - 4));
-          const nextX = Math.max(wa.x + 8, Math.min(curBounds.x, wa.x + wa.width - POPOVER_WIDTH_DIP + 8));
+          const nextX = Math.max(wa.x + 8, Math.min(curBounds.x, wa.x + wa.width - POPOVER_WIDTH_DIP - 8));
           popoverWin.setBounds({ x: nextX, y: nextY, width: POPOVER_WIDTH_DIP, height: nextH }, false);
           popoverWin.setContentSize(POPOVER_WIDTH_DIP, nextH, false);
+          // Re-assert popoverWin above overlayWin & refresh Win32 frame hit-test region after height growth
+          if (popoverWin.isVisible()) {
+            forceOverlayClickThroughMain();
+            popoverWin.moveTop();
+          }
         }
         activePipState.visibleInDom = Boolean(msg.pipVisible);
         activePipState.rect = msg.pipRect || null;

@@ -968,10 +968,10 @@ def _select_smart_provider_for_task(cfg: Any) -> tuple[str | None, str | None]:
                     oauth_primary = cur_p
             if oauth_primary:
                 oauth_fb = (
-                    "google-oauth:gemini-4-hydrogen-low"
+                    "google-oauth:gemini-helium-low"
                     if (
-                        oauth_primary != "google-oauth:gemini-4-hydrogen-low"
-                        and _is_provider_allowed("google-oauth:gemini-4-hydrogen-low", cfg)
+                        oauth_primary != "google-oauth:gemini-helium-low"
+                        and _is_provider_allowed("google-oauth:gemini-helium-low", cfg)
                     )
                     else None
                 )
@@ -4837,7 +4837,7 @@ async def _patched_session_call(self: Any, op: str, **args: Any) -> Any:
         cfg = getattr(self, "cfg", None)
         if raw_prov.lower() == "auto":
             self._win_user_pinned_provider = ""
-            eff = "google-oauth:gemini-4-hydrogen-low"
+            eff = "google-oauth:gemini-helium-low"
             if cfg is not None:
                 cfg.provider = eff
                 cfg.grounder = eff

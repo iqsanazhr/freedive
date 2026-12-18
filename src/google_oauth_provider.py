@@ -42,6 +42,11 @@ ACP_PLANNER_PREAMBLE = (
     "- WAJIB berbahasa Indonesia yang natural, ramah, dan ringkas pada setiap isi `say \"...\"`, `done \"...\"`, dan `answer \"...\"` (kecuali pengguna secara eksplisit meminta bahasa lain). Tetap gunakan verb DSL berbahasa Inggris (`click`, `press`, `type`, `open`, `say`, `done`, dll.).\n"
 )
 
+MINIMAL_THINKING_DIRECTIVE = (
+    "- THINKING MODE = MINIMAL: Respond immediately with minimal internal reasoning, "
+    "zero chain-of-thought preamble, and direct concise DSL commands.\n"
+)
+
 
 def find_agy_bin() -> str | None:
     """Locate the installed `agy` CLI binary without modifying or installing anything."""
@@ -72,8 +77,9 @@ def is_google_oauth_available() -> bool:
     return find_agy_bin() is not None
 
 
-def _format_messages(messages: list[Message]) -> str:
-    parts: list[str] = [ACP_PLANNER_PREAMBLE]
+def _format_messages(messages: list[Message], *, minimal_thinking: bool = False) -> str:
+    preamble = ACP_PLANNER_PREAMBLE + (MINIMAL_THINKING_DIRECTIVE if minimal_thinking else "")
+    parts: list[str] = [preamble]
     system_blocks = [m.content.strip() for m in messages if m.role == "system" and m.content.strip()]
     if system_blocks:
         parts.append("=== SYSTEM INSTRUCTIONS ===\n" + "\n\n".join(system_blocks))
@@ -248,6 +254,9 @@ class _AgyAcpClient:
 
             try:
                 # 2. Switch to requested Google OAuth Plan Ultra model
+                #    Supports `gemini-helium-minimal` natively when exposed by backend,
+                #    gracefully falling back to `gemini-helium-low` + minimal thinking directive otherwise.
+                minimal_mode = bool(model and model.lower().endswith("-minimal"))
                 if model:
                     set_id = self._next_id()
                     await self._send(
@@ -261,7 +270,23 @@ class _AgyAcpClient:
                     set_resp = await self._read_until_id(set_id, timeout=SESSION_TIMEOUT_S)
                     if "error" in set_resp:
                         err_msg = set_resp["error"].get("message", str(set_resp["error"]))
-                        raise ProviderError(f"agy ACP set_model({model!r}) failed: {err_msg}")
+                        if minimal_mode and "unknown model" in err_msg.lower():
+                            fallback_model = model[:-8] + "-low"
+                            fb_id = self._next_id()
+                            await self._send(
+                                {
+                                    "jsonrpc": "2.0",
+                                    "id": fb_id,
+                                    "method": "session/set_model",
+                                    "params": {"sessionId": session_id, "modelId": fallback_model},
+                                }
+                            )
+                            fb_resp = await self._read_until_id(fb_id, timeout=SESSION_TIMEOUT_S)
+                            if "error" in fb_resp:
+                                fb_err = fb_resp["error"].get("message", str(fb_resp["error"]))
+                                raise ProviderError(f"agy ACP set_model({fallback_model!r}) failed: {fb_err}")
+                        else:
+                            raise ProviderError(f"agy ACP set_model({model!r}) failed: {err_msg}")
 
                 # 3. Build multimodal prompt (images + formatted messages)
                 prompt_blocks: list[dict[str, Any]] = []
@@ -273,7 +298,9 @@ class _AgyAcpClient:
                             "mimeType": frame.mime,
                         }
                     )
-                prompt_blocks.append({"type": "text", "text": _format_messages(messages)})
+                prompt_blocks.append(
+                    {"type": "text", "text": _format_messages(messages, minimal_thinking=minimal_mode)}
+                )
 
                 prompt_id = self._next_id()
                 await self._send(

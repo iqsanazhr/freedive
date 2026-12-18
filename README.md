@@ -77,6 +77,32 @@
 
 ---
 
+## Interface Showcase: Control Center Menu, Settings & Cosmic Thinking Bar
+
+### `Alt+Space` Control Center Menu (Light & Dark Liquid Glass)
+
+<p align="center">
+  <img src="assets/showcase/control-center-menu-v06.png" alt="Spacedive Alt+Space Control Center Menu in Apple Light and Dark Liquid Glass" width="100%">
+  <br>
+  <em><b>Native macOS Tahoe-inspired Control Center:</b> Instant natural-language prompt bar, built-in local mic voice capture, 4-mode execution switcher (<code>Dry-run</code>, <code>Background</code>, <code>Drive</code>, <code>Guide</code>), live step telemetry, and <code>Esc ×2</code> hardware kill-switch indicator.</em>
+</p>
+
+### Settings Popover, MacBook Model Picker & Animated Thinking Effort Bar
+
+<p align="center">
+  <img src="assets/showcase/settings-thinking-bar-v06.png" alt="Spacedive Settings Drawer with MacBook Liquid Glass Model Dropdown and Cosmic Plasma Thinking Bar" width="100%">
+  <br>
+  <em><b>Grouped Google OAuth Ultra Plan Picker &amp; Settings Drawer:</b> Clean MacBook-style Liquid Glass dropdown grouping all Google OAuth Ultra families (<code>Gemini Helium</code>, <code>Gemini 4 Hydrogen / Carbon / Neon</code>, <code>Orchestrator</code>, <code>Claude Sonnet / Opus 5.5</code>), <code>Auto Smart (Helium + Neon)</code>, and API fallbacks alongside Mascot Skin, Color, Cursor Speed, Voice TTS, and behavior switches.</em>
+</p>
+
+<p align="center">
+  <img src="assets/showcase/settings-thinking-bar-v06.gif" alt="Animated Cosmic Plasma Stardust and Liquid-Chrome Auto Thinking Effort Bar" width="72%">
+  <br>
+  <em><b>Interactive Thinking Effort Bar (<code>Minimal → Extra</code> &amp; <code>Auto</code>):</b> Draggable &amp; clickable cosmic plasma stardust slider with tier-adaptive glow (<code>Cyan → Blue → Indigo → Violet → Nebula Purple</code>) and orb ripple burst, morphing into a gleaming <b>Liquid-Chrome</b> metallic bar in <code>Auto Smart (Helium + Neon)</code> mode—automatically paused at <code>0%</code> idle CPU when the drawer closes.</em>
+</p>
+
+---
+
 ## Live Windows 11 Build 26300 Empirical Benchmarks
 
 Measured live on **Windows 11 `x64` Build 26300 (`2880×1800` @ `200%` HiDPI)** over end-to-end MCP `stdio` JSON-RPC and native IPC:
@@ -182,6 +208,12 @@ Switch modes live from the **`Alt+Space`** Control Center, system tray menu, CLI
 
 ### 120Hz Cursor Skins, Palettes & Alice Voice Orb
 
+<p align="center">
+  <img src="assets/showcase/mascot-skins-showcase-v06.png" alt="Spacedive 120Hz Hardware-Accelerated Mascot Skins and 6 Liquid Gemini Palettes" width="100%">
+  <br>
+  <em><b>Four 120Hz Canvas2D Cursor Mascots &amp; 6 Liquid Gemini Palettes:</b> Zero per-frame <code>ctx.filter</code> overhead with analytical critically-damped springs and 6-state flight choreography (<code>idle</code>, <code>dive</code>, <code>sonar</code>, <code>hold</code>, <code>done</code>, <code>error</code>).</em>
+</p>
+
 All four cursor skins render on a crisp HiDPI Canvas2D stage at `120Hz` with **zero per-frame `ctx.filter`** (pre-baked anisotropic offscreen sprites) and full 6-state choreography (`idle`, `dive`, `sonar`, `hold`, `done`, `error`):
 
 | Skin | `--skin` ID | Visual Signature |
@@ -192,7 +224,12 @@ All four cursor skins render on a crisp HiDPI Canvas2D stage at `120Hz` with **z
 | **Pelagic Manta** | `manta` | Bioluminescent pelagic manta ray with 3-stage traveling-wave wing camber, exact `0.00 px` affine tail-wake alignment, and 3D rostral sonar sweeps. |
 
 - **6 Liquid Gemini Palettes (`--color`):** `cyan` (*Sapphire Cyan*), `violet` (*Amethyst Iris*), `emerald` (*Emerald Jade*), `rose` (*Coral Rose*), `amber` (*Solar Topaz*), and `graphite` (*Titanium Obsidian*).
-- **Alice Top-Center Liquid Voice Sphere (`SpacediveVoiceSync.exe`):** On-demand WASAPI 3-band audio analyzer (`0` idle mic sessions when inactive, Windows 11 Mic LED OFF) + MTA UIA live transcript reader displaying smooth Catmull-Rom harmonic waves and real-time bilingual `YOU` & `ALICE` captions (with automatic `3.2 s` post-utterance auto-hide so captions never linger over top toolbars).
+
+<p align="center">
+  <img src="assets/showcase/alice-voice-orb-v06.gif" alt="Alice Top-Center Liquid Voice Sphere with Live Harmonic Waves and Bilingual Captions" width="84%">
+  <br>
+  <em><b>Alice Top-Center Liquid Voice Sphere (<code>SpacediveVoiceSync.exe</code>):</b> On-demand WASAPI 3-band harmonic voice orb (<code>0</code> idle mic sessions) with live bilingual <code>YOU</code> / <code>Thinking</code> / <code>ALICE</code> Liquid Glass captions and automatic <code>3.2 s</code> post-utterance auto-hide.</em>
+</p>
 
 ---
 

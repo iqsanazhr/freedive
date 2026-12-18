@@ -1,9 +1,9 @@
 {
   "defaultMode": "drive",
-  "modelProvider": "google-oauth:gemini-helium-low",
+  "modelProvider": "google-oauth:gemini-helium-minimal",
   "speedLevel": 2,
   "mascotColor": "cyan",
-  "mascotSkin": "mach_drop",
+  "mascotSkin": "parawing",
   "showAliceVoiceOrb": true,
   "voiceReplyTts": true,
   "voicePreset": "gemini:Zephyr",

@@ -989,93 +989,725 @@
       color: #FFFFFF;
     }
 
-    /* Monochrome Apple Speed Level Buttons (replaces loud inline neon cyan) */
+    /* MacBook / Codex-Style Model Picker & Segmented Thinking Effort Bar */
     .model-picker-block {
-      padding: 1px 2px 5px;
+      padding: 1px 2px 6px;
       margin-bottom: 5px;
       border-bottom: 0.5px solid var(--hairline);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
     }
     .model-voice-grid {
       display: grid;
-      grid-template-columns: 1.25fr 1fr;
+      grid-template-columns: 1.32fr 1fr;
       gap: 6px;
       align-items: end;
     }
     .model-voice-col {
       min-width: 0;
+      position: relative;
     }
     .model-badge-pill {
-      font-size: 9.5px;
-      font-weight: 600;
-      letter-spacing: 0.01em;
+      font-size: 9.2px;
+      font-weight: 620;
+      letter-spacing: 0.015em;
       padding: 1.5px 6px;
       border-radius: 999px;
       background: rgba(0, 113, 227, 0.12);
       color: #0066CC;
       white-space: nowrap;
     }
+    .model-badge-pill[data-tier="smart"] {
+      background: rgba(16, 185, 129, 0.13);
+      color: #047857;
+    }
+    .model-badge-pill[data-tier="api"] {
+      background: rgba(100, 116, 139, 0.14);
+      color: #475569;
+    }
     body.dark-drawer .model-badge-pill {
       background: rgba(56, 189, 248, 0.16);
       color: #7DD3FC;
     }
-    .model-select-wrap {
+    body.dark-drawer .model-badge-pill[data-tier="smart"] {
+      background: rgba(52, 211, 153, 0.16);
+      color: #6EE7B7;
+    }
+    body.dark-drawer .model-badge-pill[data-tier="api"] {
+      background: rgba(148, 163, 184, 0.18);
+      color: #CBD5E1;
+    }
+
+    /* Hidden native selects kept in sync for backward compatibility */
+    .sr-native-select {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
+      pointer-events: none;
+    }
+
+    .mac-picker-wrap {
       position: relative;
       margin-top: 4px;
     }
-    .model-select {
+    .mac-picker-btn {
       width: 100%;
-      height: 28px;
-      padding: 0 26px 0 9px;
-      border-radius: 8px;
-      border: 0.5px solid rgba(0, 0, 0, 0.14);
-      background: rgba(15, 23, 42, 0.045);
+      height: 29px;
+      padding: 0 8px 0 9px;
+      border-radius: 8.5px;
+      border: 0.5px solid rgba(0, 0, 0, 0.13);
+      background: rgba(15, 23, 42, 0.042);
+      box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.72);
       color: var(--ink-primary);
       font-family: inherit;
-      font-size: 11.5px;
-      font-weight: 500;
-      outline: none;
-      appearance: none;
-      -webkit-appearance: none;
+      font-size: 11.4px;
+      font-weight: 530;
+      letter-spacing: -0.01em;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
       cursor: pointer;
+      outline: none;
       transition:
+        transform 120ms var(--ease-out),
         border-color 140ms var(--ease-out),
-        background-color 140ms var(--ease-out);
+        background-color 140ms var(--ease-out),
+        box-shadow 140ms var(--ease-out);
     }
-    .model-select:focus-visible {
+    .mac-picker-btn-left {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+      flex: 1;
+    }
+    .mac-picker-dot {
+      width: 6.5px;
+      height: 6.5px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      background: linear-gradient(135deg, #38BDF8 0%, #2563EB 100%);
+      box-shadow: 0 0 0 1.5px rgba(37, 99, 235, 0.14);
+    }
+    .mac-picker-dot[data-family="claude"] {
+      background: linear-gradient(135deg, #F59E0B 0%, #D97706 100%);
+      box-shadow: 0 0 0 1.5px rgba(217, 119, 6, 0.15);
+    }
+    .mac-picker-dot[data-family="neon"] {
+      background: linear-gradient(135deg, #A855F7 0%, #4F46E5 100%);
+      box-shadow: 0 0 0 1.5px rgba(79, 70, 229, 0.16);
+    }
+    .mac-picker-dot[data-family="auto"] {
+      background: linear-gradient(135deg, #34D399 0%, #059669 100%);
+      box-shadow: 0 0 0 1.5px rgba(5, 150, 105, 0.16);
+    }
+    .mac-picker-dot[data-family="api"] {
+      background: linear-gradient(135deg, #94A3B8 0%, #475569 100%);
+      box-shadow: 0 0 0 1.5px rgba(71, 85, 105, 0.14);
+    }
+    .mac-picker-dot[data-family="voice"] {
+      background: linear-gradient(135deg, #60A5FA 0%, #6366F1 100%);
+      box-shadow: 0 0 0 1.5px rgba(99, 102, 241, 0.14);
+    }
+    .mac-picker-label {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      text-align: left;
+    }
+    .mac-picker-chevrons {
+      width: 11px;
+      height: 11px;
+      flex-shrink: 0;
+      color: var(--ink-secondary);
+      opacity: 0.82;
+      transition: opacity 130ms var(--ease-out);
+    }
+    .mac-picker-btn:focus-visible {
       border-color: #0071E3;
-      box-shadow: 0 0 0 2px rgba(0, 113, 227, 0.18);
+      box-shadow: 0 0 0 2px rgba(0, 113, 227, 0.20);
+    }
+    .mac-picker-btn[aria-expanded="true"] {
+      border-color: rgba(0, 113, 227, 0.55);
+      background: rgba(0, 113, 227, 0.065);
     }
     @media (hover: hover) and (pointer: fine) {
-      .model-select:hover {
-        background: rgba(15, 23, 42, 0.075);
-        border-color: rgba(0, 0, 0, 0.22);
+      .mac-picker-btn:hover {
+        background: rgba(15, 23, 42, 0.072);
+        border-color: rgba(0, 0, 0, 0.20);
+      }
+      .mac-picker-btn:hover .mac-picker-chevrons {
+        opacity: 1;
       }
     }
-    body.dark-drawer .model-select {
-      background: rgba(255, 255, 255, 0.08);
-      border-color: rgba(255, 255, 255, 0.16);
+    .mac-picker-btn:active {
+      transform: scale(0.985);
+    }
+    body.dark-drawer .mac-picker-btn {
+      background: rgba(255, 255, 255, 0.075);
+      border-color: rgba(255, 255, 255, 0.14);
+      box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.10);
       color: #F5F5F7;
     }
-    body.dark-drawer .model-select option,
-    body.dark-drawer .model-select optgroup {
-      background: #1C1E24;
-      color: #F5F5F7;
+    body.dark-drawer .mac-picker-btn[aria-expanded="true"] {
+      border-color: rgba(56, 189, 248, 0.52);
+      background: rgba(56, 189, 248, 0.11);
     }
     @media (hover: hover) and (pointer: fine) {
-      body.dark-drawer .model-select:hover {
-        background: rgba(255, 255, 255, 0.12);
-        border-color: rgba(255, 255, 255, 0.26);
+      body.dark-drawer .mac-picker-btn:hover {
+        background: rgba(255, 255, 255, 0.115);
+        border-color: rgba(255, 255, 255, 0.24);
       }
     }
-    .model-select-chevron {
+
+    /* MacBook Liquid Glass Floating Menu Popover */
+    .mac-menu-popover {
       position: absolute;
-      right: 8px;
+      top: calc(100% + 5px);
+      left: 0;
+      width: 246px;
+      max-height: 274px;
+      overflow-y: auto;
+      padding: 5px;
+      border-radius: 12px;
+      background: rgba(252, 252, 255, 0.97);
+      backdrop-filter: blur(26px) saturate(185%);
+      border: 0.5px solid rgba(0, 0, 0, 0.13);
+      box-shadow:
+        0 18px 38px rgba(15, 23, 42, 0.20),
+        0 4px 12px rgba(15, 23, 42, 0.08),
+        inset 0 0.5px 0 rgba(255, 255, 255, 0.95);
+      z-index: 90;
+      transform-origin: top left;
+      opacity: 0;
+      transform: scale(0.95) translateY(-4px);
+      pointer-events: none;
+      transition:
+        opacity 150ms var(--ease-out),
+        transform 150ms var(--ease-out);
+    }
+    .mac-menu-popover.align-right {
+      left: auto;
+      right: 0;
+      width: 204px;
+      transform-origin: top right;
+    }
+    .mac-menu-popover.open {
+      opacity: 1;
+      transform: scale(1) translateY(0);
+      pointer-events: auto;
+    }
+    .mac-menu-popover::-webkit-scrollbar {
+      width: 5px;
+    }
+    .mac-menu-popover::-webkit-scrollbar-thumb {
+      background: rgba(15, 23, 42, 0.18);
+      border-radius: 99px;
+    }
+    body.dark-drawer .mac-menu-popover {
+      background: rgba(30, 32, 40, 0.97);
+      border-color: rgba(255, 255, 255, 0.16);
+      box-shadow:
+        0 20px 44px rgba(0, 0, 0, 0.62),
+        0 4px 12px rgba(0, 0, 0, 0.35),
+        inset 0 0.5px 0 rgba(255, 255, 255, 0.12);
+    }
+    body.dark-drawer .mac-menu-popover::-webkit-scrollbar-thumb {
+      background: rgba(255, 255, 255, 0.20);
+    }
+    .mac-menu-group-label {
+      padding: 4px 8px 3px;
+      font-size: 9.2px;
+      font-weight: 650;
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+      color: var(--ink-secondary);
+      opacity: 0.85;
+      user-select: none;
+    }
+    .mac-menu-sep {
+      height: 0.5px;
+      background: var(--hairline);
+      margin: 4px 6px;
+    }
+    .mac-menu-item {
+      width: 100%;
+      min-height: 27px;
+      padding: 4px 8px;
+      border: none;
+      border-radius: 7px;
+      background: transparent;
+      color: var(--ink-primary);
+      font-family: inherit;
+      font-size: 11.4px;
+      font-weight: 500;
+      letter-spacing: -0.008em;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      cursor: pointer;
+      text-align: left;
+      transition:
+        background-color 110ms var(--ease-out),
+        color 110ms var(--ease-out),
+        transform 110ms var(--ease-out);
+    }
+    .mac-menu-item-left {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+      flex: 1;
+    }
+    .mac-menu-check {
+      width: 12px;
+      font-size: 11px;
+      font-weight: 700;
+      color: #0071E3;
+      text-align: center;
+      flex-shrink: 0;
+      opacity: 0;
+    }
+    .mac-menu-item.selected .mac-menu-check {
+      opacity: 1;
+    }
+    .mac-menu-item.selected {
+      font-weight: 600;
+    }
+    .mac-menu-item-name {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .mac-menu-item-hint {
+      font-size: 9.6px;
+      font-weight: 480;
+      color: var(--ink-secondary);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    @media (hover: hover) and (pointer: fine) {
+      .mac-menu-item:hover,
+      .mac-menu-item.focused {
+        background: #0071E3;
+        color: #FFFFFF;
+      }
+      .mac-menu-item:hover .mac-menu-check,
+      .mac-menu-item.focused .mac-menu-check,
+      .mac-menu-item:hover .mac-menu-item-hint,
+      .mac-menu-item.focused .mac-menu-item-hint {
+        color: rgba(255, 255, 255, 0.92);
+      }
+    }
+    .mac-menu-item:active {
+      transform: scale(0.985);
+    }
+    body.dark-drawer .mac-menu-check {
+      color: #38BDF8;
+    }
+
+    /* Cosmic Plasma & Liquid-Chrome Thinking Level Bar (Reference-Matched) */
+    .thinking-bar-block {
+      padding: 6px 8px 6px;
+      border-radius: 10px;
+      background: rgba(15, 23, 42, 0.042);
+      border: 0.5px solid rgba(0, 0, 0, 0.09);
+      box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.75);
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    body.dark-drawer .thinking-bar-block {
+      background: rgba(14, 16, 22, 0.72);
+      border-color: rgba(255, 255, 255, 0.10);
+      box-shadow:
+        inset 0 1px 0 rgba(255, 255, 255, 0.06),
+        0 2px 10px rgba(0, 0, 0, 0.28);
+    }
+    .thinking-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 10.8px;
+      font-weight: 560;
+      letter-spacing: -0.008em;
+    }
+    .thinking-head-left {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      color: var(--ink-primary);
+    }
+    .thinking-level-label {
+      font-size: 10.8px;
+      font-weight: 650;
+      letter-spacing: -0.005em;
+      color: #0284C7;
+      transition: color 160ms var(--ease-out);
+    }
+    .thinking-level-label[data-tier="minimal"] { color: #0284C7; }
+    .thinking-level-label[data-tier="low"]     { color: #2563EB; }
+    .thinking-level-label[data-tier="medium"]  { color: #4F46E5; }
+    .thinking-level-label[data-tier="high"]    { color: #7C3AED; }
+    .thinking-level-label[data-tier="xhigh"]   { color: #9333EA; }
+    .thinking-level-label[data-tier="auto"]    { color: #475569; }
+    body.dark-drawer .thinking-level-label[data-tier="minimal"] { color: #38BDF8; }
+    body.dark-drawer .thinking-level-label[data-tier="low"]     { color: #60A5FA; }
+    body.dark-drawer .thinking-level-label[data-tier="medium"]  { color: #818CF8; }
+    body.dark-drawer .thinking-level-label[data-tier="high"]    { color: #A78BFA; }
+    body.dark-drawer .thinking-level-label[data-tier="xhigh"]   { color: #C084FC; text-shadow: 0 0 10px rgba(192, 132, 252, 0.55); }
+    body.dark-drawer .thinking-level-label[data-tier="auto"]    { color: #E2E8F0; }
+
+    /* Capsule Track */
+    .thinking-slider-shell {
+      position: relative;
+      height: 22px;
+      border-radius: 999px;
+      background: rgba(15, 23, 42, 0.09);
+      border: 0.5px solid rgba(15, 23, 42, 0.12);
+      box-shadow:
+        inset 0 1.5px 3px rgba(15, 23, 42, 0.14),
+        0 0.5px 0 rgba(255, 255, 255, 0.72);
+      overflow: hidden;
+      cursor: pointer;
+      touch-action: none;
+      user-select: none;
+    }
+    body.dark-drawer .thinking-slider-shell {
+      background: rgba(8, 10, 16, 0.85);
+      border-color: rgba(148, 163, 184, 0.20);
+      box-shadow:
+        inset 0 2px 5px rgba(0, 0, 0, 0.75),
+        0 0 0 0.5px rgba(255, 255, 255, 0.04);
+    }
+    .thinking-slider-shell.is-auto {
+      cursor: default;
+    }
+
+    /* Plasma Luminous Energy Fill (with Animated Flowing Nebula Gradient) */
+    .thinking-plasma-fill {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      left: 0;
+      width: 25%;
+      min-width: 22px;
+      border-radius: 999px;
+      background: linear-gradient(90deg, #0369A1 0%, #0EA5E9 35%, #38BDF8 65%, #0EA5E9 100%);
+      background-size: 220% 100%;
+      box-shadow:
+        inset 0 1px 1.5px rgba(255, 255, 255, 0.45),
+        inset 0 -1.5px 3px rgba(0, 0, 0, 0.25),
+        0 0 12px rgba(56, 189, 248, 0.45);
+      transition:
+        width 180ms var(--ease-out),
+        box-shadow 180ms var(--ease-out);
+      overflow: hidden;
+      animation: plasmaFlow 4.2s ease-in-out infinite alternate;
+      animation-play-state: paused;
+    }
+    #gearDrawer.open .thinking-plasma-fill {
+      animation-play-state: running;
+    }
+    .thinking-slider-shell.dragging .thinking-plasma-fill,
+    .thinking-slider-shell.dragging .thinking-orb-thumb {
+      transition: none;
+    }
+    .thinking-plasma-fill[data-tier="minimal"] {
+      background: linear-gradient(90deg, #075985 0%, #0EA5E9 38%, #7DD3FC 70%, #0284C7 100%);
+      background-size: 220% 100%;
+      box-shadow: inset 0 1px 1.5px rgba(255, 255, 255, 0.5), 0 0 12px rgba(56, 189, 248, 0.48);
+    }
+    .thinking-plasma-fill[data-tier="low"] {
+      background: linear-gradient(90deg, #1E3A8A 0%, #2563EB 36%, #60A5FA 68%, #1D4ED8 100%);
+      background-size: 220% 100%;
+      box-shadow: inset 0 1px 1.5px rgba(255, 255, 255, 0.45), 0 0 14px rgba(59, 130, 246, 0.52);
+    }
+    .thinking-plasma-fill[data-tier="medium"] {
+      background: linear-gradient(90deg, #312E81 0%, #4F46E5 35%, #818CF8 66%, #4338CA 100%);
+      background-size: 220% 100%;
+      box-shadow: inset 0 1px 1.5px rgba(255, 255, 255, 0.45), 0 0 15px rgba(99, 102, 241, 0.55);
+    }
+    .thinking-plasma-fill[data-tier="high"] {
+      background: linear-gradient(90deg, #3B0764 0%, #6D28D9 35%, #A855F7 68%, #7E22CE 100%);
+      background-size: 220% 100%;
+      box-shadow: inset 0 1px 1.5px rgba(255, 255, 255, 0.45), 0 0 16px rgba(147, 51, 234, 0.60);
+    }
+    .thinking-plasma-fill[data-tier="xhigh"] {
+      background: linear-gradient(90deg, #2E1065 0%, #6D28D9 28%, #A855F7 56%, #D8B4FE 76%, #7C3AED 100%);
+      background-size: 240% 100%;
+      box-shadow:
+        inset 0 1px 2px rgba(255, 255, 255, 0.55),
+        inset 0 -1.5px 3px rgba(30, 10, 60, 0.45),
+        0 0 20px rgba(168, 85, 247, 0.78);
+      animation-duration: 2.8s;
+    }
+
+    @keyframes plasmaFlow {
+      0%   { background-position: 0% 50%; }
+      100% { background-position: 100% 50%; }
+    }
+
+    /* Sculpted Liquid-Chrome Metallic Bar for Auto / Fixed Mode + Gleam Sweep */
+    .thinking-plasma-fill[data-tier="auto"] {
+      width: 100% !important;
+      background:
+        linear-gradient(122deg, rgba(255,255,255,0.92) 0%, rgba(203,213,225,0.45) 14%, rgba(30,41,59,0.55) 26%, rgba(248,250,252,0.95) 39%, rgba(100,116,139,0.52) 52%, rgba(241,245,249,0.94) 68%, rgba(51,65,85,0.50) 80%, rgba(255,255,255,0.90) 93%, rgba(71,85,105,0.68) 100%),
+        linear-gradient(180deg, #F8FAFC 0%, #CBD5E1 42%, #475569 52%, #94A3B8 82%, #E2E8F0 100%);
+      background-size: 100% 100%;
+      box-shadow:
+        inset 0 1.5px 2px rgba(255, 255, 255, 0.92),
+        inset 0 -2px 4px rgba(15, 23, 42, 0.55),
+        0 0 12px rgba(226, 232, 240, 0.35);
+      animation: none;
+    }
+
+    /* Liquid-Chrome Specular Sweep Beam (active only in Auto mode when drawer open) */
+    .thinking-chrome-sheen {
+      position: absolute;
+      top: -4px;
+      bottom: -4px;
+      left: -38%;
+      width: 34%;
+      background: linear-gradient(
+        108deg,
+        rgba(255, 255, 255, 0) 0%,
+        rgba(255, 255, 255, 0.25) 35%,
+        rgba(255, 255, 255, 0.88) 50%,
+        rgba(224, 242, 254, 0.30) 65%,
+        rgba(255, 255, 255, 0) 100%
+      );
+      pointer-events: none;
+      opacity: 0;
+      transform: translateX(0);
+    }
+    #gearDrawer.open .thinking-plasma-fill[data-tier="auto"] .thinking-chrome-sheen {
+      opacity: 1;
+      animation: chromeSweep 3.4s cubic-bezier(0.25, 0.8, 0.25, 1) infinite;
+    }
+    @keyframes chromeSweep {
+      0%   { transform: translateX(0); opacity: 0; }
+      12%  { opacity: 1; }
+      55%  { transform: translateX(460%); opacity: 1; }
+      68%  { transform: translateX(520%); opacity: 0; }
+      100% { transform: translateX(520%); opacity: 0; }
+    }
+
+    /* Dual-Layer Parallax Twinkling Stardust Particles (Zero Idle CPU when Drawer Closed!) */
+    .thinking-stardust,
+    .thinking-stardust::after {
+      position: absolute;
+      inset: 0 -24px;
+      pointer-events: none;
+    }
+    .thinking-stardust {
+      background-image:
+        radial-gradient(1.4px 1.4px at 7% 36%, rgba(255,255,255,0.96), transparent),
+        radial-gradient(1.7px 1.7px at 15% 68%, rgba(224,242,254,0.92), transparent),
+        radial-gradient(1.2px 1.2px at 24% 26%, rgba(255,255,255,0.88), transparent),
+        radial-gradient(1.9px 1.9px at 34% 58%, rgba(255,255,255,0.98), transparent),
+        radial-gradient(1.3px 1.3px at 45% 32%, rgba(233,213,255,0.92), transparent),
+        radial-gradient(1.6px 1.6px at 56% 72%, rgba(255,255,255,0.94), transparent),
+        radial-gradient(2.0px 2.0px at 66% 38%, rgba(255,255,255,0.98), transparent),
+        radial-gradient(1.3px 1.3px at 76% 64%, rgba(245,208,254,0.90), transparent),
+        radial-gradient(1.7px 1.7px at 85% 30%, rgba(255,255,255,0.96), transparent),
+        radial-gradient(1.4px 1.4px at 93% 62%, rgba(255,255,255,0.92), transparent);
+      opacity: 0.92;
+      animation: stardustDriftA 3.8s ease-in-out infinite alternate;
+      animation-play-state: paused;
+    }
+    .thinking-stardust::after {
+      content: "";
+      background-image:
+        radial-gradient(1.1px 1.1px at 11% 52%, rgba(255,255,255,0.95), transparent),
+        radial-gradient(1.5px 1.5px at 21% 74%, rgba(216,180,254,0.95), transparent),
+        radial-gradient(1.8px 1.8px at 39% 24%, rgba(255,255,255,0.98), transparent),
+        radial-gradient(1.2px 1.2px at 49% 60%, rgba(224,242,254,0.92), transparent),
+        radial-gradient(1.6px 1.6px at 62% 26%, rgba(255,255,255,0.95), transparent),
+        radial-gradient(1.4px 1.4px at 73% 70%, rgba(233,213,255,0.94), transparent),
+        radial-gradient(1.8px 1.8px at 82% 46%, rgba(255,255,255,0.98), transparent),
+        radial-gradient(1.1px 1.1px at 90% 24%, rgba(255,255,255,0.90), transparent);
+      opacity: 0.78;
+      animation: stardustDriftB 2.7s ease-in-out infinite alternate;
+      animation-play-state: paused;
+    }
+    #gearDrawer.open .thinking-stardust,
+    #gearDrawer.open .thinking-stardust::after {
+      animation-play-state: running;
+    }
+    .thinking-plasma-fill[data-tier="auto"] .thinking-stardust,
+    .thinking-plasma-fill[data-tier="auto"] .thinking-stardust::after {
+      opacity: 0;
+      animation-play-state: paused;
+    }
+    @keyframes stardustDriftA {
+      0%   { opacity: 0.58; transform: translateX(-8px) translateY(0.5px); }
+      50%  { opacity: 1.0;  transform: translateX(2px) translateY(-0.5px); }
+      100% { opacity: 0.72; transform: translateX(10px) translateY(0.5px); }
+    }
+    @keyframes stardustDriftB {
+      0%   { opacity: 0.96; transform: translateX(9px) translateY(-0.5px); }
+      50%  { opacity: 0.42; transform: translateX(0px) translateY(0.5px); }
+      100% { opacity: 0.94; transform: translateX(-9px) translateY(-0.5px); }
+    }
+
+    /* Specular glass gloss strip along top edge of tube */
+    .thinking-glass-gloss {
+      position: absolute;
+      top: 1px;
+      left: 6px;
+      right: 6px;
+      height: 6px;
+      border-radius: 999px;
+      background: linear-gradient(180deg, rgba(255, 255, 255, 0.42) 0%, rgba(255, 255, 255, 0.0) 100%);
+      pointer-events: none;
+      z-index: 3;
+    }
+
+    /* Subtle Auto Lock Badge on right side of Liquid-Chrome Bar */
+    .thinking-auto-lock {
+      position: absolute;
+      right: 6px;
       top: 50%;
       transform: translateY(-50%);
-      width: 12px;
-      height: 12px;
+      width: 14px;
+      height: 14px;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      color: rgba(15, 23, 42, 0.72);
+      z-index: 4;
       pointer-events: none;
+    }
+    .thinking-slider-shell.is-auto .thinking-auto-lock {
+      display: inline-flex;
+    }
+
+    /* Glowing White Pearl Orb Thumb + Breathing Halo + Tier-Switch Ripple */
+    .thinking-orb-thumb {
+      --orb-glow: rgba(59, 130, 246, 0.72);
+      position: absolute;
+      top: 50%;
+      left: 0;
+      width: 18px;
+      height: 18px;
+      border-radius: 50%;
+      background: radial-gradient(circle at 38% 34%, #FFFFFF 0%, #F8FAFC 68%, #E2E8F0 100%);
+      box-shadow:
+        0 0 10px rgba(255, 255, 255, 0.95),
+        0 0 18px var(--orb-glow),
+        0 1px 3px rgba(15, 23, 42, 0.35);
+      transform: translate(-9px, -50%);
+      pointer-events: none;
+      z-index: 4;
+      transition:
+        left 180ms var(--ease-out),
+        transform 140ms var(--ease-out),
+        opacity 140ms var(--ease-out),
+        box-shadow 180ms var(--ease-out);
+      animation: orbBreathe 2.4s ease-in-out infinite alternate;
+      animation-play-state: paused;
+    }
+    #gearDrawer.open .thinking-slider-shell:not(.is-auto) .thinking-orb-thumb {
+      animation-play-state: running;
+    }
+    .thinking-orb-thumb[data-tier="minimal"] { --orb-glow: rgba(56, 189, 248, 0.72); }
+    .thinking-orb-thumb[data-tier="low"]     { --orb-glow: rgba(59, 130, 246, 0.76); }
+    .thinking-orb-thumb[data-tier="medium"]  { --orb-glow: rgba(99, 102, 241, 0.80); }
+    .thinking-orb-thumb[data-tier="high"]    { --orb-glow: rgba(147, 51, 234, 0.84); }
+    .thinking-orb-thumb[data-tier="xhigh"]   { --orb-glow: rgba(192, 132, 252, 0.95); }
+
+    @keyframes orbBreathe {
+      0% {
+        box-shadow:
+          0 0 8px rgba(255, 255, 255, 0.90),
+          0 0 14px var(--orb-glow),
+          0 1px 3px rgba(15, 23, 42, 0.32);
+      }
+      100% {
+        box-shadow:
+          0 0 13px rgba(255, 255, 255, 1.0),
+          0 0 24px var(--orb-glow),
+          0 1px 3px rgba(15, 23, 42, 0.32);
+      }
+    }
+    .thinking-orb-burst {
+      position: absolute;
+      inset: -2px;
+      border-radius: 50%;
+      border: 1.5px solid rgba(255, 255, 255, 0.9);
+      opacity: 0;
+      transform: scale(0.95);
+      pointer-events: none;
+    }
+    .thinking-orb-thumb.burst .thinking-orb-burst {
+      animation: orbRipple 260ms var(--ease-out) forwards;
+    }
+    @keyframes orbRipple {
+      0%   { opacity: 0.85; transform: scale(0.95); }
+      100% { opacity: 0;    transform: scale(1.9); }
+    }
+    .thinking-slider-shell.is-auto .thinking-orb-thumb {
+      opacity: 0;
+      animation-play-state: paused;
+    }
+    .thinking-slider-shell:active:not(.is-auto) .thinking-orb-thumb {
+      transform: translate(-9px, -50%) scale(1.09);
+    }
+
+    /* Clickable Step Labels Underneath the Plasma Tube */
+    .thinking-stops-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 2px;
+      padding: 0 2px;
+    }
+    .thinking-stop-btn {
+      flex: 1;
+      border: none;
+      background: transparent;
+      padding: 1px 2px;
+      border-radius: 5px;
+      font-family: inherit;
+      font-size: 9.8px;
+      font-weight: 500;
       color: var(--ink-secondary);
+      cursor: pointer;
+      text-align: center;
+      white-space: nowrap;
+      transition: color 130ms var(--ease-out), background-color 130ms var(--ease-out);
+    }
+    .thinking-stop-btn:first-child { text-align: left; }
+    .thinking-stop-btn:last-child  { text-align: right; }
+    @media (hover: hover) and (pointer: fine) {
+      .thinking-stop-btn:hover {
+        color: var(--ink-primary);
+      }
+    }
+    .thinking-stop-btn.active {
+      color: var(--ink-primary);
+      font-weight: 650;
+    }
+    .thinking-auto-note {
+      width: 100%;
+      text-align: center;
+      font-size: 9.8px;
+      font-weight: 500;
+      color: var(--ink-secondary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
     .cmd-mic-btn {
       width: 24px;
@@ -1119,9 +1751,23 @@
       color: #0071E3;
     }
     @media (prefers-reduced-motion: reduce) {
-      .model-select,
+      .mac-picker-btn,
+      .mac-menu-popover,
+      .mac-menu-item,
+      .thinking-level-label,
+      .thinking-plasma-fill,
+      .thinking-orb-thumb,
+      .thinking-stop-btn,
       .cmd-mic-btn {
         transition: none;
+      }
+      .thinking-plasma-fill,
+      .thinking-stardust,
+      .thinking-stardust::after,
+      .thinking-chrome-sheen,
+      .thinking-orb-thumb,
+      .thinking-orb-burst {
+        animation: none !important;
       }
     }
 
@@ -1187,6 +1833,8 @@
     .drawer-footer-sep { height: 0.5px; background: var(--hairline); margin: 7px 2px 6px; }
 
     .drawer-actions {
+      position: relative;
+      z-index: 4;
       display: grid;
       grid-template-columns: 1fr 1fr 1fr;
       gap: 5px;
@@ -1479,32 +2127,56 @@
         <div class="model-voice-col">
           <div class="color-picker-head">
             <span>AI Model</span>
-            <span class="model-badge-pill" id="modelTierBadge">Ultra</span>
+            <span class="model-badge-pill" id="modelTierBadge" data-tier="ultra">Ultra</span>
           </div>
-          <div class="model-select-wrap">
-            <select id="modelSelect" class="model-select" aria-label="AI Model">
-              <optgroup label="Google OAuth (Plan Ultra)">
-                <option value="google-oauth:gemini-4-hydrogen-low">Gemini 4 Hydrogen (Low) · Fast</option>
-                <option value="google-oauth:gemini-4-hydrogen-medium">Gemini 4 Hydrogen (Medium)</option>
-                <option value="google-oauth:gemini-helium-low">Gemini Helium (Low)</option>
-                <option value="google-oauth:gemini-4-carbon-medium">Gemini 4 Carbon (Medium)</option>
-                <option value="google-oauth:gemini-4-neon-medium">Gemini 4 Neon (Medium) · Reasoning</option>
-                <option value="google-oauth:gemini-4-neon-high">Gemini 4 Neon (High) · Deep</option>
-                <option value="google-oauth:claude-sonnet-5-5-low">Claude Sonnet 5.5 (Low)</option>
-                <option value="google-oauth:claude-opus-5-5-low">Claude Opus 5.5 (Low)</option>
-              </optgroup>
-              <optgroup label="Smart Routing">
-                <option value="auto">Auto (Hydrogen + Neon)</option>
-              </optgroup>
-              <optgroup label="API Key Fallback">
-                <option value="gemini:gemini-3.5-flash-lite">Gemini 3.5 Flash Lite</option>
-                <option value="gemini:gemini-2.5-flash">Gemini 2.5 Flash</option>
-                <option value="openai:gpt-6.1-sol">GPT 6.1 Sol (OmniAI)</option>
-              </optgroup>
+          <div class="mac-picker-wrap">
+            <button
+              id="modelPickerTrigger"
+              class="mac-picker-btn"
+              type="button"
+              aria-haspopup="listbox"
+              aria-expanded="false"
+              aria-label="Select AI Model"
+            >
+              <span class="mac-picker-btn-left">
+                <span class="mac-picker-dot" id="modelPickerDot" data-family="gemini" aria-hidden="true"></span>
+                <span class="mac-picker-label" id="modelPickerLabel">Gemini Helium</span>
+              </span>
+              <svg class="mac-picker-chevrons" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                <path d="M3.5 4.5L6 2L8.5 4.5M3.5 7.5L6 10L8.5 7.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+            </button>
+            <div id="modelMenuPopover" class="mac-menu-popover" role="listbox" aria-label="AI Models"></div>
+            <select id="modelSelect" class="sr-native-select" aria-hidden="true" tabindex="-1">
+              <option value="google-oauth:gemini-helium-minimal">Gemini Helium (Minimal)</option>
+              <option value="google-oauth:gemini-helium-low">Gemini Helium (Low)</option>
+              <option value="google-oauth:gemini-helium-medium">Gemini Helium (Medium)</option>
+              <option value="google-oauth:gemini-helium-high">Gemini Helium (High)</option>
+              <option value="google-oauth:gemini-helium-xhigh">Gemini Helium (XHigh)</option>
+              <option value="google-oauth:gemini-4-hydrogen-low">Gemini 4 Hydrogen (Low)</option>
+              <option value="google-oauth:gemini-4-hydrogen-medium">Gemini 4 Hydrogen (Medium)</option>
+              <option value="google-oauth:gemini-4-hydrogen-high">Gemini 4 Hydrogen (High)</option>
+              <option value="google-oauth:gemini-4-hydrogen-xhigh">Gemini 4 Hydrogen (XHigh)</option>
+              <option value="google-oauth:gemini-4-carbon-low">Gemini 4 Carbon (Low)</option>
+              <option value="google-oauth:gemini-4-carbon-medium">Gemini 4 Carbon (Medium)</option>
+              <option value="google-oauth:gemini-4-carbon-high">Gemini 4 Carbon (High)</option>
+              <option value="google-oauth:gemini-4-neon-low">Gemini 4 Neon (Low)</option>
+              <option value="google-oauth:gemini-4-neon-medium">Gemini 4 Neon (Medium)</option>
+              <option value="google-oauth:gemini-4-neon-high">Gemini 4 Neon (High)</option>
+              <option value="google-oauth:gemini-4-neon-xhigh">Gemini 4 Neon (XHigh)</option>
+              <option value="google-oauth:gemini-pro-orchestrator">Orchestrator (Carbon)</option>
+              <option value="google-oauth:gemini-pro-orchestrator-neon">Orchestrator (Neon)</option>
+              <option value="google-oauth:claude-sonnet-5-5-low">Claude Sonnet 5.5 (Low)</option>
+              <option value="google-oauth:claude-sonnet-5-5-medium">Claude Sonnet 5.5 (Medium)</option>
+              <option value="google-oauth:claude-sonnet-5-5-high">Claude Sonnet 5.5 (High)</option>
+              <option value="google-oauth:claude-opus-5-5-low">Claude Opus 5.5 (Low)</option>
+              <option value="google-oauth:claude-opus-5-5-medium">Claude Opus 5.5 (Medium)</option>
+              <option value="google-oauth:claude-opus-5-5-high">Claude Opus 5.5 (High)</option>
+              <option value="auto">Auto Smart (Helium + Neon)</option>
+              <option value="gemini:gemini-3.5-flash-lite">Gemini 3.5 Flash Lite</option>
+              <option value="gemini:gemini-2.5-flash">Gemini 2.5 Flash</option>
+              <option value="openai:gpt-6.1-sol">GPT 6.1 Sol (OmniAI)</option>
             </select>
-            <svg class="model-select-chevron" viewBox="0 0 12 12" fill="none" aria-hidden="true">
-              <path d="M3 4.5L6 7.5L9 4.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
-            </svg>
           </div>
         </div>
         <div class="model-voice-col">
@@ -1512,30 +2184,65 @@
             <span>Voice</span>
             <span class="color-picker-label" id="voicePresetLabel">Zephyr</span>
           </div>
-          <div class="model-select-wrap">
-            <select id="voiceSelect" class="model-select" aria-label="Voice Preset">
-              <optgroup label="Gemini TTS (Natural)">
-                <option value="gemini:Zephyr">Zephyr (Gemini)</option>
-                <option value="gemini:Aoede">Aoede (Gemini)</option>
-                <option value="gemini:Puck">Puck (Gemini)</option>
-                <option value="gemini:Kore">Kore (Gemini)</option>
-              </optgroup>
-              <optgroup label="Neural Fast (Free)">
-                <option value="edge:en-US-AvaMultilingualNeural">Ava (Neural)</option>
-                <option value="edge:id-ID-GadisNeural">Gadis (ID)</option>
-                <option value="edge:id-ID-ArdiNeural">Ardi (ID)</option>
-                <option value="edge:en-US-BrianMultilingualNeural">Brian (Neural)</option>
-                <option value="edge:en-US-EmmaMultilingualNeural">Emma (Neural)</option>
-              </optgroup>
-              <optgroup label="Offline">
-                <option value="system">System Instant</option>
-              </optgroup>
+          <div class="mac-picker-wrap">
+            <button
+              id="voicePickerTrigger"
+              class="mac-picker-btn"
+              type="button"
+              aria-haspopup="listbox"
+              aria-expanded="false"
+              aria-label="Select Voice Preset"
+            >
+              <span class="mac-picker-btn-left">
+                <span class="mac-picker-dot" data-family="voice" aria-hidden="true"></span>
+                <span class="mac-picker-label" id="voicePickerLabel">Zephyr</span>
+              </span>
+              <svg class="mac-picker-chevrons" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                <path d="M3.5 4.5L6 2L8.5 4.5M3.5 7.5L6 10L8.5 7.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+            </button>
+            <div id="voiceMenuPopover" class="mac-menu-popover align-right" role="listbox" aria-label="Voice Presets"></div>
+            <select id="voiceSelect" class="sr-native-select" aria-hidden="true" tabindex="-1">
+              <option value="gemini:Zephyr">Zephyr (Gemini)</option>
+              <option value="gemini:Aoede">Aoede (Gemini)</option>
+              <option value="gemini:Puck">Puck (Gemini)</option>
+              <option value="gemini:Kore">Kore (Gemini)</option>
+              <option value="edge:en-US-AvaMultilingualNeural">Ava (Neural)</option>
+              <option value="edge:id-ID-GadisNeural">Gadis (ID)</option>
+              <option value="edge:id-ID-ArdiNeural">Ardi (ID)</option>
+              <option value="edge:en-US-BrianMultilingualNeural">Brian (Neural)</option>
+              <option value="edge:en-US-EmmaMultilingualNeural">Emma (Neural)</option>
+              <option value="system">System Instant</option>
             </select>
-            <svg class="model-select-chevron" viewBox="0 0 12 12" fill="none" aria-hidden="true">
-              <path d="M3 4.5L6 7.5L9 4.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
-            </svg>
           </div>
         </div>
+      </div>
+
+      <!-- Cosmic Plasma & Liquid-Chrome Thinking Level Slider Bar -->
+      <div class="thinking-bar-block" id="thinkingBarBlock">
+        <div class="thinking-head">
+          <span class="thinking-head-left">
+            <span>Thinking</span>
+          </span>
+          <span class="thinking-level-label" id="thinkingStatusLabel" data-tier="low">Low</span>
+        </div>
+        <div class="thinking-slider-shell" id="thinkingSliderShell" role="slider" tabindex="0" aria-label="Thinking Level" aria-valuemin="0" aria-valuemax="4" aria-valuenow="1">
+          <div class="thinking-plasma-fill" id="thinkingPlasmaFill" data-tier="low">
+            <div class="thinking-stardust" aria-hidden="true"></div>
+            <div class="thinking-chrome-sheen" aria-hidden="true"></div>
+          </div>
+          <div class="thinking-glass-gloss" aria-hidden="true"></div>
+          <div class="thinking-orb-thumb" id="thinkingOrbThumb" data-tier="low" aria-hidden="true">
+            <span class="thinking-orb-burst" aria-hidden="true"></span>
+          </div>
+          <span class="thinking-auto-lock" aria-hidden="true">
+            <svg width="11" height="11" viewBox="0 0 12 12" fill="none">
+              <rect x="2.5" y="5.5" width="7" height="5" rx="1.4" stroke="currentColor" stroke-width="1.25"/>
+              <path d="M4.2 5.5V4a1.8 1.8 0 0 1 3.6 0v1.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/>
+            </svg>
+          </span>
+        </div>
+        <div class="thinking-stops-row" id="thinkingStopsRow"></div>
       </div>
     </div>
     <div class="drawer-columns">
