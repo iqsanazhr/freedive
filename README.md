@@ -101,6 +101,14 @@
   <em><b>Interactive Thinking Effort Bar (<code>Minimal → Extra</code> &amp; <code>Auto</code>):</b> Draggable &amp; clickable cosmic plasma stardust slider with tier-adaptive glow (<code>Cyan → Blue → Indigo → Violet → Nebula Purple</code>) and orb ripple burst, morphing into a gleaming <b>Liquid-Chrome</b> metallic bar in <code>Auto Smart (Helium + Neon)</code> mode—automatically paused at <code>0%</code> idle CPU when the drawer closes.</em>
 </p>
 
+### Dedicated `Providers & API Keys` Preferences Window (DPAPI Vault + Custom Models)
+
+<p align="center">
+  <img src="assets/showcase/providers-keys-window-v06.png" alt="Spacedive macOS-style Providers and API Keys Preferences Window in Light and Dark Mode" width="100%">
+  <br>
+  <em><b>macOS System Settings–Style Preferences Window (<code>Manage Providers &amp; Keys…</code>):</b> Opens as an independent 2-pane sidebar window (never auto-hiding while copying keys from your browser) with dedicated <b>Google Ultra</b> OAuth login, <b>API Keys</b> encrypted via <b>Windows DPAPI</b> outside the Git repo (<code>~/.config/spacedive/secrets.json</code>), and a segmented <b>Custom Models</b> manager that syncs instantly into the AI Model picker.</em>
+</p>
+
 ---
 
 ## Live Windows 11 Build 26300 Empirical Benchmarks

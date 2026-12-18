@@ -102,6 +102,7 @@
   let currentMode = "drive";
   let lastSyncedDefaultMode = null;
   let modelProvider = "google-oauth:gemini-helium-low";
+  let customModelsList = [];
   let modelMenuOpen = false;
   let voiceMenuOpen = false;
   let mascotColor = "cyan";
@@ -1483,6 +1484,24 @@
         }
       }
     }
+    for (const cm of customModelsList) {
+      if (cm && cm.spec && cm.spec.toLowerCase() === low) {
+        return {
+          family: {
+            id: `custom:${cm.spec}`,
+            name: cm.name || cm.spec,
+            hint: cm.vendor || "Custom",
+            dot: "api",
+            tier: cm.vendor === "google-oauth" ? "ultra" : "api",
+            badge: cm.vendor === "google-oauth" ? "Ultra" : "Custom",
+            exactSpec: cm.spec,
+            efforts: [],
+            staticNote: `Custom · ${cm.spec}`,
+          },
+          effort: "",
+        };
+      }
+    }
     return {
       family: {
         id: "custom",
@@ -1745,6 +1764,62 @@
         modelMenuPopover.appendChild(btn);
       });
     });
+
+    if (customModelsList.length > 0) {
+      const sepC = document.createElement("div");
+      sepC.className = "mac-menu-sep";
+      modelMenuPopover.appendChild(sepC);
+      const lblC = document.createElement("div");
+      lblC.className = "mac-menu-group-label";
+      lblC.textContent = "Custom Models";
+      modelMenuPopover.appendChild(lblC);
+      customModelsList.forEach((cm) => {
+        const isSel = modelProvider.toLowerCase() === String(cm.spec || "").toLowerCase();
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "mac-menu-item" + (isSel ? " selected" : "");
+        btn.setAttribute("role", "option");
+        btn.setAttribute("aria-selected", isSel ? "true" : "false");
+        btn.innerHTML =
+          `<span class="mac-menu-item-left">` +
+          `<span class="mac-menu-check" aria-hidden="true">✓</span>` +
+          `<span class="mac-menu-item-name"></span>` +
+          `</span>` +
+          `<span class="mac-menu-item-hint"></span>`;
+        btn.querySelector(".mac-menu-item-name").textContent = cm.name || cm.spec;
+        btn.querySelector(".mac-menu-item-hint").textContent = cm.vendor || "Custom";
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          applyModelProviderUI(cm.spec);
+          setModelMenuOpen(false);
+          if (bridge) bridge.sendAction("config", { modelProvider: cm.spec });
+        });
+        modelMenuPopover.appendChild(btn);
+      });
+    }
+
+    // Bottom macOS Preferences link -> opens dedicated Providers & API Keys window
+    const sepP = document.createElement("div");
+    sepP.className = "mac-menu-sep";
+    modelMenuPopover.appendChild(sepP);
+    const manageBtn = document.createElement("button");
+    manageBtn.type = "button";
+    manageBtn.className = "mac-menu-item";
+    manageBtn.setAttribute("role", "option");
+    manageBtn.setAttribute("aria-selected", "false");
+    manageBtn.innerHTML =
+      `<span class="mac-menu-item-left">` +
+      `<span class="mac-menu-check" aria-hidden="true" style="opacity:0.78">⚙</span>` +
+      `<span class="mac-menu-item-name">Providers &amp; API Keys…</span>` +
+      `</span>` +
+      `<span class="mac-menu-item-hint">Setup</span>`;
+    manageBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      setModelMenuOpen(false);
+      setGearOpen(false);
+      if (bridge) bridge.sendAction("open_providers");
+    });
+    modelMenuPopover.appendChild(manageBtn);
   }
 
   function setModelMenuOpen(open) {
@@ -2032,6 +2107,10 @@
       if (typeof cfg.mouseTakeoverYield === "boolean") {
         mouseTakeoverYield = cfg.mouseTakeoverYield;
         syncSwitchAria("miTakeover", swTakeover, mouseTakeoverYield);
+      }
+      if (Array.isArray(cfg.customModels)) {
+        customModelsList = cfg.customModels;
+        if (modelMenuOpen) renderModelMenu();
       }
       if (typeof cfg.screenRecording === "boolean") {
         applyScreenRecordingState(cfg.screenRecording);

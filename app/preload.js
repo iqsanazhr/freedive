@@ -17,4 +17,6 @@ contextBridge.exposeInMainWorld("spacediveBridge", {
       "spacedive:overlay-hit",
       rect ? { interactive: Boolean(interactive), rect } : Boolean(interactive)
     ),
+  invokeProviders: (op, payload) =>
+    ipcRenderer.invoke("spacedive:providers-op", { op, ...(payload || {}) }),
 });

@@ -1,0 +1,1233 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Spacedive — Providers &amp; API Keys</title>
+  <style>
+    @font-face {
+      font-family: "SpacediveSF";
+      src: url("../assets/fonts/InterVariable.ttf") format("truetype");
+      font-weight: 100 900;
+      font-style: normal;
+      font-display: block;
+    }
+
+    :root {
+      --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+      --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+
+      /* macOS Sequoia / Tahoe Light System Settings Palette */
+      --win-bg: #F5F5F7;
+      --sidebar-bg: rgba(235, 237, 242, 0.86);
+      --sidebar-border: rgba(0, 0, 0, 0.085);
+      --sidebar-hover: rgba(0, 0, 0, 0.048);
+      --sidebar-active: rgba(0, 0, 0, 0.082);
+      --header-bg: rgba(245, 245, 247, 0.82);
+
+      --group-bg: #FFFFFF;
+      --group-border: rgba(0, 0, 0, 0.08);
+      --group-shadow:
+        0 1px 2px rgba(0, 0, 0, 0.04),
+        0 0 0 0.5px rgba(0, 0, 0, 0.055);
+
+      --input-bg: rgba(118, 118, 128, 0.075);
+      --input-bg-focus: #FFFFFF;
+      --input-border: rgba(0, 0, 0, 0.10);
+
+      --btn-sec-bg: #FFFFFF;
+      --btn-sec-hover: #FAFAFC;
+      --btn-sec-shadow:
+        0 0.5px 1px rgba(0, 0, 0, 0.11),
+        0 0 0 0.5px rgba(0, 0, 0, 0.09);
+
+      --seg-track: rgba(118, 118, 128, 0.11);
+      --seg-thumb: #FFFFFF;
+      --seg-thumb-shadow:
+        0 1px 3px rgba(0, 0, 0, 0.12),
+        0 0.5px 1px rgba(0, 0, 0, 0.06);
+
+      --ink-primary: #1D1D1F;
+      --ink-secondary: rgba(60, 60, 67, 0.68);
+      --ink-tertiary: rgba(60, 60, 67, 0.44);
+      --hairline: rgba(0, 0, 0, 0.075);
+
+      --accent: #0071E3;
+      --accent-hover: #0077ED;
+      --accent-ring: rgba(0, 113, 227, 0.24);
+      --accent-soft: rgba(0, 113, 227, 0.10);
+
+      --ok-dot: #28CD41;
+      --ok-ink: #15803D;
+      --ok-bg: rgba(40, 205, 65, 0.12);
+      --warn-dot: #FF9F0A;
+      --warn-ink: #B45309;
+      --warn-bg: rgba(255, 159, 10, 0.14);
+      --danger-ink: #D70015;
+      --danger-bg: rgba(215, 0, 21, 0.09);
+    }
+
+    body.dark-theme {
+      --win-bg: #1E1F24;
+      --sidebar-bg: rgba(25, 26, 31, 0.94);
+      --sidebar-border: rgba(255, 255, 255, 0.08);
+      --sidebar-hover: rgba(255, 255, 255, 0.055);
+      --sidebar-active: rgba(255, 255, 255, 0.11);
+      --header-bg: rgba(30, 31, 36, 0.84);
+
+      --group-bg: #272930;
+      --group-border: rgba(255, 255, 255, 0.085);
+      --group-shadow:
+        0 1px 3px rgba(0, 0, 0, 0.22),
+        0 0 0 0.5px rgba(255, 255, 255, 0.075),
+        inset 0 0.5px 0 rgba(255, 255, 255, 0.06);
+
+      --input-bg: rgba(0, 0, 0, 0.28);
+      --input-bg-focus: rgba(0, 0, 0, 0.40);
+      --input-border: rgba(255, 255, 255, 0.13);
+
+      --btn-sec-bg: rgba(255, 255, 255, 0.095);
+      --btn-sec-hover: rgba(255, 255, 255, 0.14);
+      --btn-sec-shadow:
+        0 0.5px 1px rgba(0, 0, 0, 0.35),
+        0 0 0 0.5px rgba(255, 255, 255, 0.12),
+        inset 0 0.5px 0 rgba(255, 255, 255, 0.10);
+
+      --seg-track: rgba(0, 0, 0, 0.30);
+      --seg-thumb: #3A3D47;
+      --seg-thumb-shadow:
+        0 1px 3px rgba(0, 0, 0, 0.36),
+        inset 0 0.5px 0 rgba(255, 255, 255, 0.14);
+
+      --ink-primary: #F5F5F7;
+      --ink-secondary: rgba(235, 235, 245, 0.66);
+      --ink-tertiary: rgba(235, 235, 245, 0.40);
+      --hairline: rgba(255, 255, 255, 0.08);
+
+      --accent: #0A84FF;
+      --accent-hover: #2994FF;
+      --accent-ring: rgba(10, 132, 255, 0.30);
+      --accent-soft: rgba(10, 132, 255, 0.16);
+
+      --ok-dot: #30D158;
+      --ok-ink: #6EE7B7;
+      --ok-bg: rgba(48, 209, 88, 0.16);
+      --warn-dot: #FFD60A;
+      --warn-ink: #FCD34D;
+      --warn-bg: rgba(255, 214, 10, 0.15);
+      --danger-ink: #FF6961;
+      --danger-bg: rgba(255, 69, 58, 0.14);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: transparent;
+      font-family: "SpacediveSF", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      font-optical-sizing: auto;
+      font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+      color: var(--ink-primary);
+      -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
+      user-select: none;
+    }
+
+    .tnum {
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Outer Shadow Margin for Frameless Transparent Electron Window */
+    .pref-stage {
+      width: 100%;
+      height: 100%;
+      padding: 12px;
+      display: flex;
+    }
+
+    /* Authentic macOS Sequoia / Tahoe 2-Pane Preferences Window */
+    .pref-window {
+      width: 100%;
+      height: 100%;
+      border-radius: 16px;
+      background: var(--win-bg);
+      box-shadow:
+        0 0 0 0.5px rgba(0, 0, 0, 0.15),
+        0 16px 34px -10px rgba(15, 23, 42, 0.24),
+        0 4px 12px -2px rgba(15, 23, 42, 0.10),
+        inset 0 1px 0 rgba(255, 255, 255, 0.85);
+      display: grid;
+      grid-template-columns: 196px 1fr;
+      overflow: hidden;
+      position: relative;
+      opacity: 1;
+      transform: scale(1);
+      transition:
+        opacity 180ms var(--ease-out),
+        transform 180ms var(--ease-out);
+    }
+
+    @starting-style {
+      .pref-window {
+        opacity: 0;
+        transform: scale(0.97);
+      }
+    }
+
+    body.dark-theme .pref-window {
+      box-shadow:
+        0 0 0 0.5px rgba(255, 255, 255, 0.16),
+        0 20px 44px -8px rgba(0, 0, 0, 0.65),
+        inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    }
+
+    /* ============================================================
+       LEFT SIDEBAR (macOS Vibrancy Navigation Rail)
+       ============================================================ */
+    .pref-sidebar {
+      background: var(--sidebar-bg);
+      backdrop-filter: blur(28px) saturate(180%);
+      border-right: 0.5px solid var(--sidebar-border);
+      display: flex;
+      flex-direction: column;
+      padding: 0 10px 12px;
+      min-width: 0;
+    }
+
+    .sidebar-drag {
+      height: 46px;
+      display: flex;
+      align-items: center;
+      padding: 0 6px;
+      -webkit-app-region: drag;
+      flex-shrink: 0;
+    }
+
+    /* Authentic MacBook Traffic-Light Dots */
+    .tl-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      -webkit-app-region: no-drag;
+    }
+    .tl-btn {
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
+      border: 0.5px solid rgba(0, 0, 0, 0.16);
+      padding: 0;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      color: rgba(77, 0, 0, 0);
+      transition: transform 120ms var(--ease-out), color 120ms ease;
+    }
+    .tl-close { background: #FF5F57; }
+    .tl-min   { background: #FEBC2E; opacity: 0.42; cursor: default; }
+    .tl-zoom  { background: #28C840; opacity: 0.42; cursor: default; }
+    .tl-close svg {
+      width: 6px;
+      height: 6px;
+      stroke: currentColor;
+      stroke-width: 1.9;
+      stroke-linecap: round;
+    }
+    @media (hover: hover) and (pointer: fine) {
+      .tl-group:hover .tl-close { color: rgba(77, 0, 0, 0.72); }
+      .tl-close:hover { transform: scale(1.06); }
+    }
+    .tl-close:active { transform: scale(0.92); }
+
+    .sidebar-kicker {
+      font-size: 10px;
+      font-weight: 650;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: var(--ink-tertiary);
+      padding: 4px 8px 6px;
+    }
+
+    .nav-list {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .nav-item {
+      width: 100%;
+      height: 33px;
+      padding: 0 8px;
+      border: none;
+      border-radius: 8px;
+      background: transparent;
+      color: var(--ink-primary);
+      font-family: inherit;
+      font-size: 12.4px;
+      font-weight: 500;
+      letter-spacing: -0.008em;
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      cursor: pointer;
+      text-align: left;
+      transition:
+        background-color 140ms var(--ease-out),
+        transform 120ms var(--ease-out),
+        color 140ms ease;
+    }
+    @media (hover: hover) and (pointer: fine) {
+      .nav-item:hover:not(.active) {
+        background: var(--sidebar-hover);
+      }
+    }
+    .nav-item:active {
+      transform: scale(0.98);
+    }
+    .nav-item.active {
+      background: var(--sidebar-active);
+      font-weight: 600;
+    }
+
+    /* Apple System Settings Squircle Icons (20x20, radius 5.5px) */
+    .nav-icon {
+      width: 20px;
+      height: 20px;
+      border-radius: 5.5px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: #FFFFFF;
+      flex-shrink: 0;
+      box-shadow:
+        0 1px 2px rgba(0, 0, 0, 0.16),
+        inset 0 0.5px 0 rgba(255, 255, 255, 0.38);
+    }
+    .nav-icon.ic-google {
+      background: linear-gradient(180deg, #3B82F6 0%, #1D4ED8 100%);
+    }
+    .nav-icon.ic-keys {
+      background: linear-gradient(180deg, #64748B 0%, #334155 100%);
+    }
+    .nav-icon.ic-models {
+      background: linear-gradient(180deg, #8B5CF6 0%, #6D28D9 100%);
+    }
+    .nav-label {
+      flex: 1;
+      min-width: 0;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .nav-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--ok-dot);
+      flex-shrink: 0;
+    }
+    .nav-dot.warn { background: var(--warn-dot); }
+    .nav-badge {
+      font-size: 10.5px;
+      font-weight: 560;
+      color: var(--ink-tertiary);
+      padding: 0 3px;
+      flex-shrink: 0;
+    }
+
+    .sidebar-spacer { flex: 1; }
+
+    /* Active Model Summary Pill in Sidebar Footer */
+    .sidebar-active-card {
+      padding: 8px 9px;
+      border-radius: 9px;
+      background: var(--group-bg);
+      box-shadow: var(--group-shadow);
+      margin-bottom: 9px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .sac-kicker {
+      font-size: 9.5px;
+      font-weight: 640;
+      letter-spacing: 0.03em;
+      text-transform: uppercase;
+      color: var(--ink-tertiary);
+    }
+    .sac-name {
+      font-size: 11.4px;
+      font-weight: 600;
+      color: var(--ink-primary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .sac-spec {
+      font-size: 9.8px;
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      color: var(--ink-secondary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .sidebar-vault-foot {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 2px 6px 0;
+      font-size: 10.4px;
+      font-weight: 520;
+      color: var(--ink-secondary);
+    }
+    .sidebar-vault-foot svg {
+      color: var(--ok-dot);
+      flex-shrink: 0;
+    }
+
+    /* ============================================================
+       RIGHT DETAIL PANE (Clean macOS Inset Grouped Canvas)
+       ============================================================ */
+    .pref-main {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      background: var(--win-bg);
+    }
+
+    .main-header {
+      height: 46px;
+      padding: 0 22px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      border-bottom: 0.5px solid var(--hairline);
+      background: var(--header-bg);
+      -webkit-app-region: drag;
+      flex-shrink: 0;
+    }
+    .pane-heading {
+      font-size: 14px;
+      font-weight: 640;
+      letter-spacing: -0.018em;
+      color: var(--ink-primary);
+    }
+    .header-meta {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11px;
+      font-weight: 560;
+      color: var(--ink-secondary);
+      -webkit-app-region: no-drag;
+    }
+    .header-meta .dot {
+      width: 6.5px;
+      height: 6.5px;
+      border-radius: 50%;
+      background: var(--ok-dot);
+    }
+    .header-meta.warn .dot { background: var(--warn-dot); }
+
+    .pane-viewport {
+      flex: 1;
+      overflow-y: auto;
+      padding: 18px 22px 20px;
+      position: relative;
+    }
+    .pane-viewport::-webkit-scrollbar { width: 5px; }
+    .pane-viewport::-webkit-scrollbar-thumb {
+      background: rgba(128, 128, 128, 0.24);
+      border-radius: 99px;
+    }
+
+    /* Pane Switch Transitions (Origin-subtle, blur-masked; 0ms when keyboard-initiated!) */
+    .pane {
+      display: none;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .pane.is-active {
+      display: flex;
+      opacity: 1;
+      transform: translateY(0) scale(1);
+      filter: blur(0);
+      transition:
+        opacity 160ms var(--ease-out),
+        transform 160ms var(--ease-out),
+        filter 160ms ease;
+    }
+    .pane.is-entering {
+      opacity: 0;
+      transform: translateY(3px) scale(0.99);
+      filter: blur(1.5px);
+    }
+    .pane[data-instant="true"] {
+      transition-duration: 0ms !important;
+      filter: none !important;
+    }
+
+    /* Inset Grouped Section Caption */
+    .group-header {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 0 4px 6px;
+    }
+    .group-title {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--ink-secondary);
+      letter-spacing: -0.005em;
+    }
+    .group-path {
+      font-size: 10.2px;
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      color: var(--ink-tertiary);
+    }
+
+    /* Authentic macOS Inset Grouped Container */
+    .inset-group {
+      border-radius: 10px;
+      background: var(--group-bg);
+      box-shadow: var(--group-shadow);
+      overflow: hidden;
+    }
+
+    .inset-row {
+      padding: 11px 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      position: relative;
+    }
+    .inset-row + .inset-row::before {
+      content: "";
+      position: absolute;
+      top: 0;
+      left: 14px;
+      right: 14px;
+      height: 0.5px;
+      background: var(--hairline);
+    }
+    .inset-row.stack {
+      flex-direction: column;
+      align-items: stretch;
+      gap: 6px;
+    }
+
+    .row-copy {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+    }
+    .row-title {
+      font-size: 12.5px;
+      font-weight: 560;
+      letter-spacing: -0.01em;
+      color: var(--ink-primary);
+    }
+    .row-sub {
+      font-size: 11px;
+      line-height: 1.4;
+      color: var(--ink-secondary);
+    }
+    .row-value-mono {
+      font-size: 11px;
+      color: var(--ink-secondary);
+      text-align: right;
+    }
+
+    /* Google Account Hero Card */
+    .oauth-hero {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .google-emblem {
+      width: 38px;
+      height: 38px;
+      border-radius: 10px;
+      background: var(--input-bg);
+      box-shadow: inset 0 0 0 0.5px var(--hairline);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    /* Field Header Inside Inset Row */
+    .field-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .field-label {
+      font-size: 12px;
+      font-weight: 580;
+      color: var(--ink-primary);
+    }
+    .field-label span {
+      font-weight: 450;
+      color: var(--ink-tertiary);
+    }
+    .key-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 10.4px;
+      font-weight: 560;
+      color: var(--ink-tertiary);
+    }
+    .key-badge.is-set {
+      color: var(--ok-ink);
+    }
+    .key-badge.is-set::before {
+      content: "";
+      width: 5.5px;
+      height: 5.5px;
+      border-radius: 50%;
+      background: var(--ok-dot);
+    }
+
+    /* Unified macOS Input Well (Eye Toggle Integrated Cleanly Inside!) */
+    .input-well {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .input-shell {
+      width: 100%;
+      min-width: 0;
+      height: 30px;
+      flex-shrink: 0;
+      border-radius: 7px;
+      background: var(--input-bg);
+      box-shadow: inset 0 0 0 0.5px var(--input-border);
+      display: flex;
+      align-items: center;
+      padding: 0 4px 0 10px;
+      transition:
+        background-color 140ms var(--ease-out),
+        box-shadow 140ms var(--ease-out);
+    }
+    .input-shell.plain {
+      padding: 0 10px;
+    }
+    .input-well > .input-shell {
+      flex: 1;
+      width: auto;
+    }
+    .input-shell:focus-within {
+      background: var(--input-bg-focus);
+      box-shadow:
+        inset 0 0 0 1px var(--accent),
+        0 0 0 3px var(--accent-ring);
+    }
+    .mac-input {
+      flex: 1;
+      min-width: 0;
+      height: 100%;
+      border: none;
+      background: transparent;
+      color: var(--ink-primary);
+      font-family: inherit;
+      font-size: 12px;
+      outline: none;
+      user-select: text;
+    }
+    .mac-input.mono {
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 11.4px;
+    }
+    .mac-input::placeholder {
+      color: var(--ink-tertiary);
+    }
+
+    .inline-eye {
+      width: 24px;
+      height: 24px;
+      border-radius: 5px;
+      border: none;
+      background: transparent;
+      color: var(--ink-tertiary);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      flex-shrink: 0;
+      transition: color 130ms ease, background-color 130ms ease, transform 110ms var(--ease-out);
+    }
+    @media (hover: hover) and (pointer: fine) {
+      .inline-eye:hover {
+        color: var(--ink-primary);
+        background: var(--sidebar-hover);
+      }
+    }
+    .inline-eye:active { transform: scale(0.93); }
+
+    /* Authentic macOS Buttons (Strict Hierarchy: 1 Primary per Pane!) */
+    .mac-btn {
+      height: 28px;
+      padding: 0 12px;
+      border-radius: 7px;
+      border: none;
+      background: var(--btn-sec-bg);
+      box-shadow: var(--btn-sec-shadow);
+      color: var(--ink-primary);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 560;
+      letter-spacing: -0.008em;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      white-space: nowrap;
+      flex-shrink: 0;
+      transition:
+        transform 130ms var(--ease-out),
+        background-color 140ms ease,
+        color 140ms ease,
+        opacity 140ms ease;
+    }
+    .mac-btn.primary {
+      background: var(--accent);
+      color: #FFFFFF;
+      box-shadow:
+        0 1px 2px rgba(0, 113, 227, 0.28),
+        inset 0 0.5px 0 rgba(255, 255, 255, 0.30);
+    }
+    .mac-btn.quiet {
+      background: transparent;
+      box-shadow: none;
+      color: var(--ink-secondary);
+      padding: 0 8px;
+      font-size: 11.4px;
+    }
+    .mac-btn.quiet-link {
+      background: transparent;
+      box-shadow: none;
+      color: var(--accent);
+      padding: 0 6px;
+      font-size: 11.6px;
+    }
+    .mac-btn.quiet-danger {
+      background: transparent;
+      box-shadow: none;
+      color: var(--ink-tertiary);
+      padding: 0 7px;
+      height: 26px;
+      font-size: 11px;
+    }
+    .mac-btn:disabled {
+      opacity: 0.38;
+      cursor: default;
+      pointer-events: none;
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      .mac-btn:hover { background: var(--btn-sec-hover); }
+      .mac-btn.primary:hover { background: var(--accent-hover); }
+      .mac-btn.quiet:hover { background: var(--sidebar-hover); color: var(--ink-primary); }
+      .mac-btn.quiet-link:hover { background: var(--accent-soft); }
+      .mac-btn.quiet-danger:hover { background: var(--danger-bg); color: var(--danger-ink); }
+    }
+    .mac-btn:active { transform: scale(0.97); }
+
+    /* Blur-masked button label swap (Emil Design Eng) */
+    .btn-label {
+      display: inline-block;
+      transition: filter 160ms ease, opacity 160ms ease;
+    }
+    .btn-label.is-swapping {
+      filter: blur(2px);
+      opacity: 0.65;
+    }
+
+    .pane-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 2px 2px 0;
+    }
+    .foot-note {
+      font-size: 11px;
+      color: var(--ink-tertiary);
+    }
+
+    /* ============================================================
+       AUTHENTIC macOS SEGMENTED CONTROL (Zero Native <select>!)
+       ============================================================ */
+    .seg-control {
+      position: relative;
+      display: grid;
+      grid-template-columns: repeat(5, 1fr);
+      padding: 2px;
+      border-radius: 7.5px;
+      background: var(--seg-track);
+      box-shadow: inset 0 0.5px 1px rgba(0, 0, 0, 0.08);
+    }
+    .seg-thumb {
+      position: absolute;
+      top: 2px;
+      bottom: 2px;
+      left: 2px;
+      width: calc((100% - 4px) / 5);
+      border-radius: 5.5px;
+      background: var(--seg-thumb);
+      box-shadow: var(--seg-thumb-shadow);
+      pointer-events: none;
+      transform: translateX(100%);
+      transition: transform 180ms var(--ease-out);
+    }
+    .seg-btn {
+      position: relative;
+      z-index: 1;
+      height: 24px;
+      border: none;
+      background: transparent;
+      color: var(--ink-secondary);
+      font-family: inherit;
+      font-size: 11.2px;
+      font-weight: 540;
+      cursor: pointer;
+      border-radius: 5.5px;
+      transition: color 140ms ease, transform 110ms var(--ease-out);
+    }
+    .seg-btn.active {
+      color: var(--ink-primary);
+      font-weight: 600;
+    }
+    .seg-btn:active { transform: scale(0.97); }
+
+    /* Two-column form inside Custom Model inset group */
+    .form-two-col {
+      display: grid;
+      grid-template-columns: 1.25fr 1fr;
+      gap: 10px;
+    }
+
+    /* Custom Models Saved List */
+    .custom-list {
+      max-height: 148px;
+      overflow-y: auto;
+    }
+    .custom-list::-webkit-scrollbar { width: 4px; }
+    .custom-list::-webkit-scrollbar-thumb {
+      background: rgba(128, 128, 128, 0.22);
+      border-radius: 99px;
+    }
+    .custom-empty {
+      padding: 16px 14px;
+      font-size: 11.4px;
+      color: var(--ink-tertiary);
+      text-align: center;
+    }
+    .custom-row {
+      padding: 9px 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      position: relative;
+    }
+    .custom-row + .custom-row::before {
+      content: "";
+      position: absolute;
+      top: 0;
+      left: 14px;
+      right: 14px;
+      height: 0.5px;
+      background: var(--hairline);
+    }
+    .custom-meta {
+      display: flex;
+      flex-direction: column;
+      gap: 1.5px;
+      min-width: 0;
+    }
+    .custom-name {
+      font-size: 12.2px;
+      font-weight: 580;
+      color: var(--ink-primary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .custom-spec {
+      font-size: 10.4px;
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      color: var(--ink-tertiary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .custom-acts {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .active-tag {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      height: 24px;
+      padding: 0 9px;
+      border-radius: 6px;
+      background: var(--ok-bg);
+      color: var(--ok-ink);
+      font-size: 11px;
+      font-weight: 600;
+    }
+    .row-use-btn {
+      height: 24px;
+      padding: 0 10px;
+      border-radius: 6px;
+      border: none;
+      background: var(--btn-sec-bg);
+      box-shadow: var(--btn-sec-shadow);
+      color: var(--ink-primary);
+      font-family: inherit;
+      font-size: 11px;
+      font-weight: 560;
+      cursor: pointer;
+      transition: background-color 130ms ease, transform 110ms var(--ease-out);
+    }
+    @media (hover: hover) and (pointer: fine) {
+      .row-use-btn:hover { background: var(--btn-sec-hover); }
+    }
+    .row-use-btn:active { transform: scale(0.96); }
+
+    .row-del-btn {
+      width: 24px;
+      height: 24px;
+      border-radius: 6px;
+      border: none;
+      background: transparent;
+      color: var(--ink-tertiary);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      transition: background-color 130ms ease, color 130ms ease, transform 110ms var(--ease-out);
+    }
+    @media (hover: hover) and (pointer: fine) {
+      .row-del-btn:hover {
+        background: var(--danger-bg);
+        color: var(--danger-ink);
+      }
+    }
+    .row-del-btn:active { transform: scale(0.94); }
+
+    /* Sonner-inspired Floating Pill Toast (Interruptible CSS Transition) */
+    .pref-toast {
+      position: absolute;
+      bottom: 16px;
+      left: calc(196px + (100% - 196px) / 2);
+      transform: translateX(-50%) scale(0.95) translateY(8px);
+      padding: 7px 14px;
+      border-radius: 999px;
+      background: rgba(29, 29, 31, 0.92);
+      color: #F5F5F7;
+      font-size: 11.4px;
+      font-weight: 560;
+      letter-spacing: -0.008em;
+      box-shadow:
+        0 8px 22px rgba(0, 0, 0, 0.22),
+        0 0 0 0.5px rgba(255, 255, 255, 0.14);
+      opacity: 0;
+      pointer-events: none;
+      transition:
+        opacity 170ms var(--ease-out),
+        transform 170ms var(--ease-out);
+      z-index: 20;
+      white-space: nowrap;
+    }
+    body.dark-theme .pref-toast {
+      background: rgba(245, 245, 247, 0.95);
+      color: #1D1D1F;
+    }
+    .pref-toast.show {
+      opacity: 1;
+      transform: translateX(-50%) scale(1) translateY(0);
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .pref-window, .tl-btn, .nav-item, .pane, .input-shell, .inline-eye,
+      .mac-btn, .btn-label, .seg-thumb, .seg-btn, .row-use-btn, .row-del-btn, .pref-toast {
+        transition-duration: 0ms !important;
+        filter: none !important;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="pref-stage">
+    <div class="pref-window">
+      <!-- LEFT SIDEBAR -->
+      <aside class="pref-sidebar" aria-label="Provider Categories">
+        <div class="sidebar-drag">
+          <div class="tl-group">
+            <button class="tl-btn tl-close" id="btnClosePref" title="Close (Esc)" aria-label="Close">
+              <svg viewBox="0 0 8 8" fill="none"><path d="M1.6 1.6L6.4 6.4M6.4 1.6L1.6 6.4"/></svg>
+            </button>
+            <span class="tl-btn tl-min" aria-hidden="true"></span>
+            <span class="tl-btn tl-zoom" aria-hidden="true"></span>
+          </div>
+        </div>
+
+        <div class="sidebar-kicker">Providers</div>
+        <nav class="nav-list" role="tablist" aria-orientation="vertical">
+          <button class="nav-item" id="navGoogle" role="tab" aria-selected="false" data-pane="google" type="button">
+            <span class="nav-icon ic-google" aria-hidden="true">
+              <svg width="11" height="11" viewBox="0 0 16 16" fill="none"><path d="M8 2.2A5.8 5.8 0 1 0 13.7 9H8.6V7h7.1c.1.4.1.8.1 1.2A7.8 7.8 0 1 1 8 .4c2.1 0 3.9.8 5.3 2.1L11.7 4A5.7 5.7 0 0 0 8 2.2Z" fill="currentColor"/></svg>
+            </span>
+            <span class="nav-label">Google Ultra</span>
+            <span class="nav-dot" id="navOAuthDot" title="Google OAuth status"></span>
+          </button>
+
+          <button class="nav-item active" id="navKeys" role="tab" aria-selected="true" data-pane="keys" type="button">
+            <span class="nav-icon ic-keys" aria-hidden="true">
+              <svg width="11" height="11" viewBox="0 0 16 16" fill="none"><circle cx="5.5" cy="8" r="3" stroke="currentColor" stroke-width="1.7"/><path d="M8.5 8h6M12.5 8v2.4M10.5 8v1.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+            </span>
+            <span class="nav-label">API Keys</span>
+            <span class="nav-badge tnum" id="navKeysCount">0/2</span>
+          </button>
+
+          <button class="nav-item" id="navModels" role="tab" aria-selected="false" data-pane="models" type="button">
+            <span class="nav-icon ic-models" aria-hidden="true">
+              <svg width="11" height="11" viewBox="0 0 16 16" fill="none"><rect x="2" y="2" width="5" height="5" rx="1.4" stroke="currentColor" stroke-width="1.5"/><rect x="9" y="2" width="5" height="5" rx="1.4" stroke="currentColor" stroke-width="1.5"/><rect x="2" y="9" width="5" height="5" rx="1.4" stroke="currentColor" stroke-width="1.5"/><path d="M11.5 9v5M9 11.5h5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+            </span>
+            <span class="nav-label">Custom Models</span>
+            <span class="nav-badge tnum" id="navModelsCount">0</span>
+          </button>
+        </nav>
+
+        <div class="sidebar-spacer"></div>
+
+        <div class="sidebar-active-card" title="Currently active AI model in Spacedive">
+          <span class="sac-kicker">Active Model</span>
+          <span class="sac-name" id="sidebarModelName">Gemini 4 Hydrogen</span>
+          <span class="sac-spec" id="sidebarModelSpec">google-oauth:gemini-4-hydrogen-low</span>
+        </div>
+
+        <div class="sidebar-vault-foot">
+          <svg width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <rect x="3" y="7" width="10" height="7" rx="2" stroke="currentColor" stroke-width="1.6"/>
+            <path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+          </svg>
+          <span id="vaultChip">DPAPI Encrypted</span>
+        </div>
+      </aside>
+
+      <!-- RIGHT DETAIL PANE -->
+      <main class="pref-main">
+        <header class="main-header">
+          <h1 class="pane-heading" id="paneHeading">API Keys</h1>
+          <div class="header-meta" id="headerMeta">
+            <span class="dot"></span>
+            <span id="headerMetaText">Encrypted Local Vault</span>
+          </div>
+        </header>
+
+        <div class="pane-viewport">
+          <!-- PANE 1: GOOGLE OAUTH (ULTRA PLAN) -->
+          <section class="pane" id="paneGoogle" role="tabpanel" aria-labelledby="navGoogle">
+            <div>
+              <div class="group-header">
+                <span class="group-title">Account</span>
+                <span class="group-path" id="oauthDetailMeta">Hermes Google OAuth</span>
+              </div>
+              <div class="inset-group">
+                <div class="inset-row">
+                  <div class="oauth-hero">
+                    <span class="google-emblem" aria-hidden="true">
+                      <svg width="18" height="18" viewBox="0 0 24 24" fill="none">
+                        <path d="M21.8 12.2c0-.7-.1-1.4-.2-2H12v3.9h5.5a4.7 4.7 0 0 1-2 3.1v2.6h3.3c1.9-1.8 3-4.4 3-7.6Z" fill="#4285F4"/>
+                        <path d="M12 22c2.8 0 5.1-.9 6.8-2.5l-3.3-2.6c-.9.6-2.1 1-3.5 1-2.7 0-5-1.8-5.8-4.3H2.8v2.7A10 10 0 0 0 12 22Z" fill="#34A853"/>
+                        <path d="M6.2 13.6A6 6 0 0 1 5.9 12c0-.6.1-1.1.3-1.6V7.7H2.8A10 10 0 0 0 2 12c0 1.6.4 3.1 1.1 4.4l3.1-2.8Z" fill="#FBBC05"/>
+                        <path d="M12 6.1c1.5 0 2.9.5 4 1.5l3-3A10 10 0 0 0 2.8 7.7l3.4 2.7C7 7.9 9.3 6.1 12 6.1Z" fill="#EA4335"/>
+                      </svg>
+                    </span>
+                    <div class="row-copy">
+                      <span class="row-title">Google Ultra Plan</span>
+                      <span class="row-sub" id="oauthStatusText">Connected · Ultra session ready</span>
+                    </div>
+                  </div>
+                  <button class="mac-btn" id="btnOAuthVerify" type="button">
+                    <span class="btn-label">Verify</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div>
+              <div class="group-header">
+                <span class="group-title">Included Models</span>
+                <span class="group-path">No API key required</span>
+              </div>
+              <div class="inset-group">
+                <div class="inset-row">
+                  <span class="row-title">Gemini Helium</span>
+                  <span class="row-value-mono">Minimal · Low · Medium · High · Extra</span>
+                </div>
+                <div class="inset-row">
+                  <span class="row-title">Gemini 4 Series</span>
+                  <span class="row-value-mono">Hydrogen · Carbon · Neon</span>
+                </div>
+                <div class="inset-row">
+                  <span class="row-title">Reasoning &amp; Code</span>
+                  <span class="row-value-mono">Orchestrator · Claude 5.5</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="pane-footer">
+              <span class="foot-note">OAuth tokens stay in your local system session.</span>
+              <button class="mac-btn primary" id="btnOAuthLogin" type="button">
+                <span class="btn-label">Sign In with Google</span>
+              </button>
+            </div>
+          </section>
+
+          <!-- PANE 2: API KEYS (ENCRYPTED LOCAL VAULT) -->
+          <section class="pane is-active" id="paneKeys" role="tabpanel" aria-labelledby="navKeys">
+            <div>
+              <div class="group-header">
+                <span class="group-title">Local Encrypted Vault</span>
+                <span class="group-path">~/.config/spacedive/secrets.json</span>
+              </div>
+
+              <div class="inset-group">
+                <!-- Gemini API Key -->
+                <div class="inset-row stack">
+                  <div class="field-top">
+                    <label class="field-label" for="inpGeminiKey">Gemini API Key <span>· Models &amp; Voice TTS</span></label>
+                    <span class="key-badge tnum" id="geminiKeyStatus">Not set</span>
+                  </div>
+                  <div class="input-well">
+                    <div class="input-shell">
+                      <input id="inpGeminiKey" class="mac-input mono" type="password" placeholder="AIza… paste Gemini API key" autocomplete="off" spellcheck="false" />
+                      <button class="inline-eye" id="btnToggleGemEye" type="button" title="Show or hide key" aria-label="Show or hide Gemini API key">
+                        <svg width="13.5" height="13.5" viewBox="0 0 16 16" fill="none"><path d="M1.5 8s2.4-4.2 6.5-4.2S14.5 8 14.5 8s-2.4 4.2-6.5 4.2S1.5 8 1.5 8Z" stroke="currentColor" stroke-width="1.3"/><circle cx="8" cy="8" r="2" stroke="currentColor" stroke-width="1.3"/></svg>
+                      </button>
+                    </div>
+                    <button class="mac-btn quiet-danger" id="btnClearGemini" type="button">Clear</button>
+                  </div>
+                </div>
+
+                <!-- OpenAI / OmniAI Key -->
+                <div class="inset-row stack">
+                  <div class="field-top">
+                    <label class="field-label" for="inpOpenaiKey">OpenAI / OmniAI Key <span>· Compatible</span></label>
+                    <span class="key-badge tnum" id="openaiKeyStatus">Not set</span>
+                  </div>
+                  <div class="input-well">
+                    <div class="input-shell">
+                      <input id="inpOpenaiKey" class="mac-input mono" type="password" placeholder="sk-… OpenAI, OmniAI, or OpenRouter key" autocomplete="off" spellcheck="false" />
+                      <button class="inline-eye" id="btnToggleOaiEye" type="button" title="Show or hide key" aria-label="Show or hide OpenAI API key">
+                        <svg width="13.5" height="13.5" viewBox="0 0 16 16" fill="none"><path d="M1.5 8s2.4-4.2 6.5-4.2S14.5 8 14.5 8s-2.4 4.2-6.5 4.2S1.5 8 1.5 8Z" stroke="currentColor" stroke-width="1.3"/><circle cx="8" cy="8" r="2" stroke="currentColor" stroke-width="1.3"/></svg>
+                      </button>
+                    </div>
+                    <button class="mac-btn quiet-danger" id="btnClearOpenai" type="button">Clear</button>
+                  </div>
+                </div>
+
+                <!-- Custom OpenAI Base URL -->
+                <div class="inset-row stack">
+                  <div class="field-top">
+                    <label class="field-label" for="inpOpenaiBase">Custom Base URL <span>· Optional</span></label>
+                    <span class="key-badge">OpenAI-compatible endpoint</span>
+                  </div>
+                  <div class="input-shell plain">
+                    <input id="inpOpenaiBase" class="mac-input mono" type="text" placeholder="https://api.openai.com/v1 or http://localhost:11434/v1" autocomplete="off" spellcheck="false" />
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="pane-footer">
+              <button class="mac-btn quiet-link" id="btnGetGeminiKey" type="button">Get Gemini API Key ↗</button>
+              <button class="mac-btn primary" id="btnSaveKeys" type="button">
+                <span class="btn-label">Save Keys</span>
+              </button>
+            </div>
+          </section>
+
+          <!-- PANE 3: CUSTOM MODELS -->
+          <section class="pane" id="paneModels" role="tabpanel" aria-labelledby="navModels">
+            <div>
+              <div class="group-header">
+                <span class="group-title">Add Custom Model</span>
+                <span class="group-path">Syncs to AI Model menu</span>
+              </div>
+              <div class="inset-group">
+                <div class="inset-row stack">
+                  <span class="field-label">Provider</span>
+                  <div class="seg-control" id="vendorSegControl" role="radiogroup" aria-label="Model Provider">
+                    <div class="seg-thumb" id="vendorSegThumb" aria-hidden="true"></div>
+                    <button class="seg-btn" data-vendor="google-oauth" data-idx="0" type="button">Google</button>
+                    <button class="seg-btn active" data-vendor="gemini" data-idx="1" type="button">Gemini</button>
+                    <button class="seg-btn" data-vendor="openai" data-idx="2" type="button">OpenAI</button>
+                    <button class="seg-btn" data-vendor="anthropic" data-idx="3" type="button">Anthropic</button>
+                    <button class="seg-btn" data-vendor="ollama" data-idx="4" type="button">Ollama</button>
+                  </div>
+                </div>
+
+                <div class="inset-row stack">
+                  <div class="form-two-col">
+                    <div class="row-copy" style="gap: 5px;">
+                      <label class="field-label" for="inpCustomId">Model ID</label>
+                      <div class="input-shell plain">
+                        <input id="inpCustomId" class="mac-input mono" type="text" placeholder="gemini-2.5-pro" autocomplete="off" spellcheck="false" />
+                      </div>
+                    </div>
+                    <div class="row-copy" style="gap: 5px;">
+                      <label class="field-label" for="inpCustomName">Display Label <span>· Optional</span></label>
+                      <div class="input-shell plain">
+                        <input id="inpCustomName" class="mac-input" type="text" placeholder="Gemini 2.5 Pro" autocomplete="off" spellcheck="false" />
+                      </div>
+                    </div>
+                  </div>
+                  <div style="display: flex; justify-content: flex-end; margin-top: 2px;">
+                    <button class="mac-btn primary" id="btnAddCustom" type="button">
+                      <span class="btn-label">Add Model</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div>
+              <div class="group-header">
+                <span class="group-title">Saved Models</span>
+                <span class="group-path tnum" id="savedModelsMeta">0 configured</span>
+              </div>
+              <div class="inset-group">
+                <div class="custom-list" id="customModelsList">
+                  <div class="custom-empty">No custom models added yet.</div>
+                </div>
+              </div>
+            </div>
+          </section>
+        </div>
+      </main>
+
+      <div class="pref-toast" id="prefToast" role="status" aria-live="polite">Saved</div>
+    </div>
+  </div>
+
+  <script src="providers.js"></script>
+</body>
+</html>

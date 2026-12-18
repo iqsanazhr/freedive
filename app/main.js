@@ -9,7 +9,7 @@
  * - Tier A 0% CPU 120Hz Live DWM Thumbnail PiP for occluded background targets inside popoverWin.
  */
 
-const { app, BrowserWindow, Tray, Menu, globalShortcut, ipcMain, screen, desktopCapturer, shell } = require("electron");
+const { app, BrowserWindow, Tray, Menu, globalShortcut, ipcMain, screen, desktopCapturer, shell, safeStorage } = require("electron");
 const { spawn } = require("child_process");
 const fs = require("fs");
 const os = require("os");
@@ -83,7 +83,10 @@ function resolveTrayIconPath() {
   return null;
 }
 const SETTINGS_PATH = path.join(ROOT_DIR, "spacedive_settings.json");
-const SPACEDIVE_TOML_PATH = path.join(os.homedir(), ".config", "spacedive", "config.toml");
+const SPACEDIVE_CFG_DIR = path.join(os.homedir(), ".config", "spacedive");
+const SPACEDIVE_TOML_PATH = path.join(SPACEDIVE_CFG_DIR, "config.toml");
+const SPACEDIVE_SECRETS_PATH = path.join(SPACEDIVE_CFG_DIR, "secrets.json");
+const SPACEDIVE_CUSTOM_MODELS_PATH = path.join(SPACEDIVE_CFG_DIR, "custom_models.json");
 const MODEL_CHOICES = [
   { id: "google-oauth:gemini-helium-minimal", label: "Gemini Helium (Minimal) · Instant [Ultra]" },
   { id: "google-oauth:gemini-helium-low", label: "Gemini Helium (Low) · Ultra-Fast [Ultra]" },
@@ -219,6 +222,8 @@ function appendBridgeLog(rawLine) {
 
 let overlayWin = null;
 let popoverWin = null;
+let providersWin = null;
+let cachedCustomModels = [];
 let tray = null;
 let rebuildTrayMenuFn = null;
 let bridgeProc = null;
@@ -1159,6 +1164,7 @@ function getTaskbarBottomInsetDip() {
 function broadcastConfig() {
   const payload = {
     ...appConfig,
+    customModels: cachedCustomModels,
     taskbarInsetDip: getTaskbarBottomInsetDip(),
     topBleedDip: OVERLAY_TOP_BLEED_DIP,
     screenRecording: Boolean(isScreenRecording),
@@ -1170,6 +1176,9 @@ function broadcastConfig() {
   }
   if (popoverWin && !popoverWin.isDestroyed()) {
     popoverWin.webContents.send("spacedive:state", payload);
+  }
+  if (providersWin && !providersWin.isDestroyed()) {
+    providersWin.webContents.send("spacedive:state", payload);
   }
 }
 
@@ -1792,7 +1801,14 @@ function createSystemTray() {
         },
       };
     });
-    const modelItems = MODEL_CHOICES.map((mc) => ({
+    const allModelChoices = [
+      ...MODEL_CHOICES,
+      ...cachedCustomModels.map((cm) => ({
+        id: cm.spec,
+        label: `${cm.name || cm.spec} [Custom]`,
+      })),
+    ];
+    const modelItems = allModelChoices.map((mc) => ({
       label: mc.label,
       type: "radio",
       checked: appConfig.modelProvider === mc.id,
@@ -1805,11 +1821,14 @@ function createSystemTray() {
         rebuildMenu();
       },
     }));
+    modelItems.push({ type: "separator" });
+    modelItems.push({ label: "Manage Providers & API Keys…", click: () => openProvidersWindow() });
     const menu = Menu.buildFromTemplate([
       { label: "Show / Hide Spacedive Menu (Alt+Space)", click: () => togglePopover() },
       { label: "Run Pelagic Manta Dive Showcase", click: () => runPelagicDiveShowcase() },
       { type: "separator" },
       { label: "AI Model", submenu: modelItems },
+      { label: "Providers & API Keys…", click: () => openProvidersWindow() },
       { label: "Mascot Skin", submenu: skinItems },
       { label: "Mascot Color", submenu: colorItems },
       {
@@ -2546,9 +2565,371 @@ ipcMain.on("spacedive:action", (_ev, msg) => {
       broadcastConfig();
       if (rebuildTrayMenuFn) rebuildTrayMenuFn();
       break;
+    case "open_providers":
+      if (popoverWin && !popoverWin.isDestroyed() && popoverWin.isVisible()) {
+        popoverWin.hide();
+      }
+      openProvidersWindow();
+      break;
     case "quit":
       quitSpacedive();
       break;
+  }
+});
+
+// =========================================================================
+// Secure Local Vault (~/.config/spacedive/secrets.json via Windows DPAPI),
+// Custom Models & Dedicated macOS "Providers & Keys" Preferences Window
+// =========================================================================
+function maskKeyPreview(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  if (s.length <= 8) return "••••";
+  return `${s.slice(0, 4)}••••${s.slice(-4)}`;
+}
+
+function decryptVaultField(entry) {
+  if (!entry || typeof entry !== "object") return "";
+  try {
+    if (entry.enc === "dpapi" && entry.b64 && safeStorage && safeStorage.isEncryptionAvailable()) {
+      return safeStorage.decryptString(Buffer.from(entry.b64, "base64"));
+    }
+    if (entry.enc === "plain" && typeof entry.val === "string") {
+      return entry.val;
+    }
+  } catch {}
+  return "";
+}
+
+function encryptVaultField(plain) {
+  const s = String(plain || "").trim();
+  if (!s) return null;
+  try {
+    if (safeStorage && safeStorage.isEncryptionAvailable()) {
+      const buf = safeStorage.encryptString(s);
+      return { enc: "dpapi", b64: buf.toString("base64") };
+    }
+  } catch {}
+  return { enc: "plain", val: s };
+}
+
+function readVaultSecretsRaw() {
+  try {
+    if (!fs.existsSync(SPACEDIVE_SECRETS_PATH)) return {};
+    const parsed = JSON.parse(fs.readFileSync(SPACEDIVE_SECRETS_PATH, "utf8"));
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function loadVaultSecretsIntoEnv() {
+  const vault = readVaultSecretsRaw();
+  const gem = decryptVaultField(vault.geminiApiKey);
+  const oai = decryptVaultField(vault.openaiApiKey);
+  const baseUrl = typeof vault.openaiBaseUrl === "string" ? vault.openaiBaseUrl.trim() : "";
+  if (gem) {
+    process.env.GEMINI_API_KEY = gem;
+    process.env.SPACEDIVE_TTS_API_KEY = gem;
+  }
+  if (oai) {
+    process.env.OPENAI_API_KEY = oai;
+    process.env.OMNIAI_API_KEY = oai;
+  }
+  if (baseUrl) {
+    process.env.OPENAI_BASE_URL = baseUrl;
+  }
+}
+
+function saveVaultSecrets(patch) {
+  fs.mkdirSync(SPACEDIVE_CFG_DIR, { recursive: true });
+  const vault = readVaultSecretsRaw();
+  let ttsKeyChanged = false;
+
+  if (patch.clearGemini) {
+    delete vault.geminiApiKey;
+    delete process.env.GEMINI_API_KEY;
+    delete process.env.SPACEDIVE_TTS_API_KEY;
+    ttsKeyChanged = true;
+  } else if (typeof patch.geminiApiKey === "string" && patch.geminiApiKey.trim()) {
+    const val = patch.geminiApiKey.trim();
+    vault.geminiApiKey = encryptVaultField(val);
+    process.env.GEMINI_API_KEY = val;
+    process.env.SPACEDIVE_TTS_API_KEY = val;
+    ttsKeyChanged = true;
+  }
+
+  if (patch.clearOpenai) {
+    delete vault.openaiApiKey;
+    delete process.env.OPENAI_API_KEY;
+    delete process.env.OMNIAI_API_KEY;
+  } else if (typeof patch.openaiApiKey === "string" && patch.openaiApiKey.trim()) {
+    const val = patch.openaiApiKey.trim();
+    vault.openaiApiKey = encryptVaultField(val);
+    process.env.OPENAI_API_KEY = val;
+    process.env.OMNIAI_API_KEY = val;
+  }
+
+  if (typeof patch.openaiBaseUrl === "string") {
+    const u = patch.openaiBaseUrl.trim();
+    if (u) {
+      vault.openaiBaseUrl = u;
+      process.env.OPENAI_BASE_URL = u;
+    } else {
+      delete vault.openaiBaseUrl;
+      delete process.env.OPENAI_BASE_URL;
+    }
+  }
+
+  fs.writeFileSync(SPACEDIVE_SECRETS_PATH, JSON.stringify(vault, null, 2), "utf8");
+
+  // Restart local TTS worker cleanly so new Gemini key takes effect immediately
+  if (ttsKeyChanged && voiceTtsProc && !voiceTtsProc.killed) {
+    try {
+      voiceTtsProc.kill();
+      voiceTtsProc = null;
+    } catch {}
+  }
+}
+
+function loadCustomModelsFromDisk() {
+  try {
+    if (!fs.existsSync(SPACEDIVE_CUSTOM_MODELS_PATH)) {
+      cachedCustomModels = [];
+      return cachedCustomModels;
+    }
+    const raw = JSON.parse(fs.readFileSync(SPACEDIVE_CUSTOM_MODELS_PATH, "utf8"));
+    if (Array.isArray(raw)) {
+      cachedCustomModels = raw
+        .filter((x) => x && typeof x.spec === "string" && x.spec.includes(":"))
+        .map((x) => ({
+          spec: x.spec.trim(),
+          name: String(x.name || x.spec.split(":").slice(1).join(":")).trim(),
+          vendor: String(x.vendor || x.spec.split(":")[0]).trim(),
+        }));
+      return cachedCustomModels;
+    }
+  } catch {}
+  cachedCustomModels = [];
+  return cachedCustomModels;
+}
+
+function saveCustomModelsToDisk(list) {
+  fs.mkdirSync(SPACEDIVE_CFG_DIR, { recursive: true });
+  cachedCustomModels = list;
+  fs.writeFileSync(SPACEDIVE_CUSTOM_MODELS_PATH, JSON.stringify(list, null, 2), "utf8");
+  broadcastConfig();
+  if (rebuildTrayMenuFn) rebuildTrayMenuFn();
+}
+
+function resolveAgyBinaryPath() {
+  const envBin = String(process.env.SPACEDIVE_AGY_BIN || "").trim();
+  if (envBin && fs.existsSync(envBin)) return envBin;
+  const localApp = String(process.env.LOCALAPPDATA || "").trim();
+  const candidates = [
+    localApp ? path.join(localApp, "agy", "bin", "agy.exe") : "",
+    path.join(os.homedir(), "AppData", "Local", "agy", "bin", "agy.exe"),
+  ].filter(Boolean);
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  return "";
+}
+
+function probeGoogleOAuthStatus() {
+  return new Promise((resolve) => {
+    const agyBin = resolveAgyBinaryPath();
+    if (!agyBin) {
+      resolve({ installed: false, signedIn: false, binPath: "", detail: "agy CLI not found" });
+      return;
+    }
+    // Check if agy models succeeds (non-destructive, zero secrets read)
+    try {
+      const child = spawn(agyBin, ["models"], {
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let out = "";
+      let err = "";
+      const timer = setTimeout(() => {
+        try { child.kill(); } catch {}
+        resolve({ installed: true, signedIn: true, binPath: agyBin, detail: "agy CLI ready" });
+      }, 4500);
+      child.stdout.on("data", (d) => { out += d.toString("utf8"); });
+      child.stderr.on("data", (d) => { err += d.toString("utf8"); });
+      child.on("close", (code) => {
+        clearTimeout(timer);
+        const signedIn = code === 0 && /gemini-/i.test(out);
+        resolve({
+          installed: true,
+          signedIn,
+          binPath: agyBin,
+          detail: signedIn ? "Google Ultra Plan active" : (err.trim().slice(0, 120) || "Sign in required"),
+        });
+      });
+      child.on("error", () => {
+        clearTimeout(timer);
+        resolve({ installed: false, signedIn: false, binPath: "", detail: "Failed to run agy" });
+      });
+    } catch {
+      resolve({ installed: true, signedIn: false, binPath: agyBin, detail: "Probe error" });
+    }
+  });
+}
+
+async function getProvidersSnapshot(includeOAuthProbe = false) {
+  const vault = readVaultSecretsRaw();
+  const gemVal = decryptVaultField(vault.geminiApiKey) || String(process.env.GEMINI_API_KEY || "").trim();
+  const oaiVal = decryptVaultField(vault.openaiApiKey) || String(process.env.OPENAI_API_KEY || process.env.OMNIAI_API_KEY || "").trim();
+  const baseUrl = (typeof vault.openaiBaseUrl === "string" && vault.openaiBaseUrl.trim()) || String(process.env.OPENAI_BASE_URL || "").trim();
+
+  const oauth = includeOAuthProbe
+    ? await probeGoogleOAuthStatus()
+    : {
+        installed: Boolean(resolveAgyBinaryPath()),
+        signedIn: Boolean(resolveAgyBinaryPath()),
+        binPath: resolveAgyBinaryPath(),
+        detail: resolveAgyBinaryPath() ? "Google Ultra Plan ready" : "agy CLI not installed",
+      };
+
+  return {
+    lightTheme: Boolean(appConfig.lightTheme),
+    modelProvider: appConfig.modelProvider,
+    dpapiAvailable: Boolean(safeStorage && safeStorage.isEncryptionAvailable()),
+    vaultPath: SPACEDIVE_SECRETS_PATH,
+    oauth,
+    keys: {
+      geminiSet: Boolean(gemVal),
+      geminiPreview: maskKeyPreview(gemVal),
+      geminiSource: vault.geminiApiKey ? "vault" : gemVal ? "env" : "none",
+      openaiSet: Boolean(oaiVal),
+      openaiPreview: maskKeyPreview(oaiVal),
+      openaiSource: vault.openaiApiKey ? "vault" : oaiVal ? "env" : "none",
+      openaiBaseUrl: baseUrl,
+    },
+    customModels: cachedCustomModels,
+  };
+}
+
+function openProvidersWindow() {
+  if (providersWin && !providersWin.isDestroyed()) {
+    if (providersWin.isMinimized()) providersWin.restore();
+    providersWin.show();
+    providersWin.focus();
+    return;
+  }
+  const cursorDip = screen.getCursorScreenPoint();
+  const disp = screen.getDisplayNearestPoint(cursorDip) || screen.getPrimaryDisplay();
+  const wa = disp.workArea;
+  const winW = 684;
+  const winH = 480;
+  const x = Math.round(wa.x + (wa.width - winW) / 2);
+  const y = Math.round(wa.y + (wa.height - winH) / 2);
+
+  providersWin = new BrowserWindow({
+    x,
+    y,
+    width: winW,
+    height: winH,
+    minWidth: 640,
+    minHeight: 450,
+    title: "Spacedive — Providers & API Keys",
+    show: false,
+    frame: false,
+    transparent: true,
+    hasShadow: false,
+    resizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    icon: resolveWindowIconPath(),
+    webPreferences: {
+      preload: path.join(__dirname, "preload.js"),
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
+
+  providersWin.setMenuBarVisibility(false);
+  providersWin.loadFile(path.join(__dirname, "providers.html"));
+  providersWin.once("ready-to-show", () => {
+    if (providersWin && !providersWin.isDestroyed()) {
+      providersWin.show();
+      providersWin.focus();
+    }
+  });
+  providersWin.on("closed", () => {
+    providersWin = null;
+  });
+}
+
+ipcMain.handle("spacedive:providers-op", async (_ev, msg) => {
+  const op = msg && typeof msg.op === "string" ? msg.op : "";
+  try {
+    switch (op) {
+      case "get_snapshot":
+        return { ok: true, data: await getProvidersSnapshot(Boolean(msg.probeOAuth)) };
+      case "check_oauth":
+        return { ok: true, data: await getProvidersSnapshot(true) };
+      case "login_oauth": {
+        const agyBin = resolveAgyBinaryPath();
+        if (!agyBin) {
+          return { ok: false, error: "Antigravity CLI (agy) belum terpasang di komputer ini." };
+        }
+        // Spawn agy login in a clean visible interactive terminal window so the user completes OAuth in browser
+        spawn("powershell.exe", ["-NoProfile", "-Command", `& '${agyBin}' login`], {
+          detached: true,
+          stdio: "ignore",
+          windowsHide: false,
+        }).unref();
+        return { ok: true, started: true };
+      }
+      case "save_keys":
+        saveVaultSecrets(msg);
+        return { ok: true, data: await getProvidersSnapshot(false) };
+      case "add_custom_model": {
+        const vendor = String(msg.vendor || "gemini").trim().toLowerCase().replace(/[^a-z0-9_-]/g, "");
+        const modelId = String(msg.modelId || "").trim();
+        if (!vendor || !modelId) {
+          return { ok: false, error: "Provider dan Model ID wajib diisi." };
+        }
+        const spec = modelId.includes(":") ? modelId : `${vendor}:${modelId}`;
+        const name = String(msg.name || "").trim() || modelId;
+        const filtered = cachedCustomModels.filter((m) => m.spec.toLowerCase() !== spec.toLowerCase());
+        filtered.push({ spec, name, vendor: spec.split(":")[0] });
+        saveCustomModelsToDisk(filtered);
+        return { ok: true, data: await getProvidersSnapshot(false) };
+      }
+      case "remove_custom_model": {
+        const spec = String(msg.spec || "").trim().toLowerCase();
+        const next = cachedCustomModels.filter((m) => m.spec.toLowerCase() !== spec);
+        saveCustomModelsToDisk(next);
+        return { ok: true, data: await getProvidersSnapshot(false) };
+      }
+      case "select_model": {
+        const spec = String(msg.spec || "").trim();
+        if (spec) {
+          appConfig.modelProvider = spec;
+          syncModelToConfigToml(spec);
+          savePersistedSettings();
+          broadcastConfig();
+          sendToBridge({ op: "set_provider", provider: spec });
+          if (rebuildTrayMenuFn) rebuildTrayMenuFn();
+        }
+        return { ok: true, data: await getProvidersSnapshot(false) };
+      }
+      case "open_external": {
+        const url = String(msg.url || "").trim();
+        if (url.startsWith("https://")) shell.openExternal(url);
+        return { ok: true };
+      }
+      case "close_window":
+        if (providersWin && !providersWin.isDestroyed()) providersWin.close();
+        return { ok: true };
+      default:
+        return { ok: false, error: `Unknown op: ${op}` };
+    }
+  } catch (err) {
+    return { ok: false, error: err ? String(err.message || err) : "Operation failed" };
   }
 });
 
@@ -2580,6 +2961,8 @@ app.on("second-instance", (_ev, cmdLine, _workingDir, additionalData) => {
 
 app.whenReady().then(() => {
   win32.ensureKillOnCloseJob();
+  loadVaultSecretsIntoEnv();
+  loadCustomModelsFromDisk();
   createOverlayWindow();
   createPopoverWindow();
   createSystemTray();
