@@ -162,6 +162,23 @@ Measured live on **Windows 11 `x64` Build 26300 (`2880×1800` @ `200%` HiDPI)** 
 | **CapCut v9.5 `draft_content.json` Inspector** | **`0.78–1.12 ms`** | **`6.5 ms` warm** | Direct read-only inspection of `root_meta_info.json` & `draft_content.json` (canvas resolution, FPS, duration, track/clip/text counts). |
 | **TradingView `1:1` HiDPI `chart_crop`** | **`~38 ms`** | **`45.8 ms` warm** | Native `240×1800` physical right-edge price-axis strip stamped with `spacedive_observe` `Y` ruler ticks (`phys_per_frame_y = 1.5`) & zero overlay occlusion. |
 | **Settled 9-Process Tree Idle Overhead** | **`0.00%` Kinetic Sleep** | **`0.034–0.053 CPU-s/s`** | `requestAnimationFrame` & temporal capture halt completely when settled (`overlayWin = 0.000`, `gpu-process = 0.000`, `SpacediveUia.exe = 0.000`, `0` idle mic sessions). |
+| **Google Ultra OAuth AI (`gemini-helium-minimal`)** | **`2.74–3.07 s` TTFT (warm)** | **`2.87–3.20 s` full turn** | Persistent `agy acp` subprocess (`~130 ms` token stream) for fast visual & UI planning with zero API key needed. |
+| **Google Ultra OAuth AI (`gemini-helium-low`)** | **`3.10 s` TTFT (warm)** | **`3.20 s` full turn** | Persistent `agy acp` subprocess (`~100 ms` token stream) for structured multi-step desktop workflows. |
+
+### OpenAI Skydive (macOS) vs. Spacedive v0.6.0 (Windows 11 Native)
+
+Transparent architectural and latency comparison combining OpenAI's published Skydive benchmarks with live Windows 11 Build 26300 measurements on Spacedive:
+
+| Dimension | OpenAI Skydive (macOS) | Spacedive v0.6.0 (Windows 11 Native) | Key Takeaway |
+|---|---|---|---|
+| **Core Architecture** | Continuous H.264 video + raw audio stream to `GPT-6.1 Terra` | **Two-Gear Adaptive:** Gear 1 Native Windows 11 OS Fast-Path + Gear 2 Closed-Loop Visual Stream (`[BEFORE \| AFTER]`) | Skydive streams video continuously; Spacedive executes OS tasks natively and invokes vision only when needed |
+| **Daily OS Actions** *(Media, Volume, Brightness, Window Snap, Explorer, Office)* | Cloud visual click loop via video stream (`~200–500 ms` + continuous video token burn) | **`0.04–16 ms` native** (`<5–35 ms` MCP), **`0` screenshots**, **`0` VLM tokens** | **Spacedive is orders of magnitude faster** and burns zero quota on OS tasks |
+| **UI Control & Toolbar Discovery** | Visual inference over cloud video stream | **`0.19 ms`** warm `CUIAutomation8` · **`<22 ms`** `Mixed-Omni` SoM `#N` · **`<150–350 ms`** `1:1` HiDPI `inspect_menu` | **Spacedive reads native OS accessibility trees** & `★ ACTIVE` tool states directly |
+| **Single-Step Cloud Visual AI Turn** | **`~200–400 ms`/action** (*17× faster* Default / *26× faster* Fastest vs. legacy screenshot CUA; >300 clicks/min) | **`2.74–3.07 s` TTFT / `2.87–3.20 s` turn** (`gemini-helium-minimal` warm OAuth) · **`3.10 s / 3.20 s`** (`gemini-helium-low`) | **Skydive leads pure cloud visual click loops** via its persistent H.264 server stream (Spacedive's upcoming persistent session-reuse / Live WebSocket path targets `<1 s`) |
+| **Overlay, Cursor & Local Frame Verify** | Live macOS visual overlay + instant mouse/voice interrupt | **`120Hz` (`8.33 ms`)** overlay · **`<6 ms`** diff · **`<12 ms`** `[BEFORE \| AFTER + 100px Grid]` · **`<8.5 ms`** `Esc ×2` kill-switch | Both offer real-time overlays & instant user takeover; Spacedive adds deterministic `stroke_coverage_pct` verification |
+| **Voice Mode** | Native raw audio token stream in ChatGPT macOS app | **Native AGY Voice Mode** (`<1 ms` transcript sync via `SpacediveVoiceSync.exe`, `0` idle mic sessions) + built-in local mic | Skydive excels at native audio-to-video barge-in; Spacedive gives zero idle mic drain & bilingual EN/ID control |
+| **Quota & Idle Efficiency** | Fastest mode consumes Pro/Business quota rapidly (continuous video stream) | **`0.00%` idle CPU/GPU** (*Kinetic Sleep*) & **`0` tokens** when idle or in Gear 1 | **Spacedive preserves quota** by avoiding always-on video streaming |
+| **Platform & Pricing** | **macOS only** · ChatGPT Pro/Business (**$100–$500/month**) | **Windows 11 Native (Open Source MIT)** · **Free (`$0` AI Studio / Ollama)**, **Google Ultra OAuth**, or **BYOK** | **Spacedive brings native computer-use to Windows 11** starting at `$0` |
 
 ---
 
