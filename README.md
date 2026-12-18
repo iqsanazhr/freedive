@@ -11,6 +11,7 @@
   <img src="https://img.shields.io/badge/OS_Symbiosis-8_Domains_%7C_%3C1--16ms-10B981" alt="Windows 11 Deep OS Symbiosis">
   <img src="https://img.shields.io/badge/Overlay-120Hz_Kinetic_Sleep_(0.00%25_Idle)-6366F1" alt="120Hz Kinetic Sleep">
   <img src="https://img.shields.io/badge/MCP-10_Tools_Flat_Schema-2563EB" alt="10 MCP Tools">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-16A34A" alt="MIT License"></a>
 </p>
 
 <p align="center">
@@ -108,6 +109,23 @@
   <br>
   <em><b>macOS System Settings–Style Preferences Window (<code>Manage Providers &amp; Keys…</code>):</b> Opens as an independent 2-pane sidebar window (never auto-hiding while copying keys from your browser) with dedicated <b>Google Ultra</b> OAuth login, <b>API Keys</b> encrypted via <b>Windows DPAPI</b> outside the Git repo (<code>~/.config/spacedive/secrets.json</code>), and a segmented <b>Custom Models</b> manager that syncs instantly into the AI Model picker.</em>
 </p>
+
+---
+
+## Recommended AI Models (`Gemini Helium` & `Auto Smart`)
+
+For the best balance of speed, accuracy, and cost efficiency on Windows 11 desktop control, **Gemini Helium** is recommended as your primary base model—either tuned manually via the **Thinking Effort Bar** or left on **Auto Smart**:
+
+| Option | Thinking Level / Mode | Best Used For |
+|---|---|---|
+| **`Gemini Helium` *(Recommended Base)*** | **`Minimal`** | Ultra-fast daily OS actions, instant UI clicks, media/window controls, and simple single-step queries. |
+| **`Gemini Helium`** | **`Low`** | Everyday desktop navigation, structured forms, File Explorer/Office automation, and quick web workflows. |
+| **`Gemini Helium`** | **`Medium`** | Multi-app workflows, icon toolbar discovery (`canvas.inspect_menu`), and iterative GUI verification. |
+| **`Gemini Helium`** | **`High`** | Complex multi-stage visual tasks, freehand `120Hz` canvas drawing (MS Paint / Figma), and CapCut NLE editing. |
+| **`Gemini Helium`** | **`Extra`** | Maximum reasoning depth for precision TradingView chart analysis (Supply/Demand & Risk/Reward), intricate layouts, and tricky debugging. |
+| **`Auto Smart (Helium + Neon)`** | **`Auto` *(Hands-Free)*** | Zero manual tuning—runs fast daily/UIA tasks on **Gemini Helium** and automatically escalates complex visual, creative, or deep-reasoning tasks to **Gemini 4 Neon**. |
+
+> **Tip:** Switch between `Gemini Helium` thinking tiers (`Minimal → Extra`) or `Auto Smart (Helium + Neon)` directly from the `Alt+Space` Settings drawer, or register additional API / local models (Gemini API, OpenAI/OmniAI, Anthropic, Ollama) in **Providers & API Keys → Custom Models**.
 
 ---
 
@@ -390,3 +408,9 @@ api_key = "env:GEMINI_API_KEY"
 - **Active Control Endpoint & Port Discovery:** `~/.spacedive/control-8765.json` & `~/.spacedive/spacedive-active-port.txt`
 - **Sanitized Windows 11 Apps Catalog (`shell:AppsFolder`):** `~/.spacedive/apps_catalog.json`
 - **Parameterized Semantic Skill Memory:** `~/.spacedive/spacedive-skills.json`
+
+---
+
+## License
+
+This project is licensed under the **MIT License** — see the [LICENSE](LICENSE) file for full details.
