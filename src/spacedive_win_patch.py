@@ -182,6 +182,7 @@ _ORIG_CLIENT_FOCUS = _dispatch_mod.SessionBrain.client_focus
 _ORIG_BRAIN_FOCUSED = _loop_mod.Brain._focused
 _ORIG_BRAIN_PLAN = _loop_mod.Brain._plan
 _ORIG_BRAIN_NOT_RUN = _loop_mod.Brain._not_run
+_ORIG_BRAIN_VERIFY_DONE = getattr(_loop_mod.Brain, "_verify_done", None)
 _ORIG_SESSION_NOTE_FOCUS_MOVED = _dispatch_mod.SessionBrain._note_focus_moved
 _ORIG_SESSION_BRAIN_TURN = _dispatch_mod.SessionBrain._turn
 _ORIG_SESSION_BRAIN_DISPATCH = _dispatch_mod.SessionBrain._dispatch
@@ -199,7 +200,48 @@ _ORIG_OPEN_LINK_ERROR = _open_links_mod.link_error
 _ORIG_PARSE_LINE = _commands_mod.parse_line
 _ORIG_GRID_TO_FRAME = _commands_mod.grid_to_frame
 _ORIG_FORMAT_COMMAND = _commands_mod.format_command
+_ORIG_MODEL_SPACE = _commands_mod.model_space
+_ORIG_COORDINATE_SPACE = _commands_mod.coordinate_space
 _ORIG_LOCAL_RISKY_PATTERN = _local_decide_mod.RISKY.pattern
+_ORIG_GET_PROVIDER: Any = None
+_ORIG_KEY_VENDOR: Any = getattr(_cli_mod, "_key_vendor", None)
+_ORIG_REQUIRE_KEY: Any = getattr(_session_mod.Session, "require_key", None)
+_GOOGLE_OAUTH_VENDORS = frozenset({"google-oauth", "agy", "antigravity", "gemini-ultra"})
+
+
+def _patched_key_vendor(spec: str) -> str | None:
+    vendor, _ = _config_mod.split_spec(spec)
+    if vendor in _GOOGLE_OAUTH_VENDORS:
+        return None
+    if callable(_ORIG_KEY_VENDOR):
+        return _ORIG_KEY_VENDOR(spec)
+    return None
+
+
+def _patched_require_key(self: Any, spec: str) -> None:
+    vendor, _ = _config_mod.split_spec(spec)
+    if vendor in _GOOGLE_OAUTH_VENDORS:
+        return
+    if callable(_ORIG_REQUIRE_KEY):
+        return _ORIG_REQUIRE_KEY(self, spec)
+    return None
+
+
+def _load_google_oauth_module() -> Any:
+    src_dir = str(Path(__file__).resolve().parent)
+    if src_dir not in sys.path:
+        sys.path.insert(0, src_dir)
+    import google_oauth_provider as _go_mod
+
+    return _go_mod
+
+
+def _patched_get_provider(spec: str, config: Any = None) -> Any:
+    vendor, model = _config_mod.split_spec(spec)
+    if vendor in _GOOGLE_OAUTH_VENDORS:
+        go_mod = _load_google_oauth_module()
+        return go_mod.create(model, config)
+    return _ORIG_GET_PROVIDER(spec, config)
 
 SPACEDIVE_STATE_DIR = Path.home() / ".spacedive"
 SPACEDIVE_CONFIG_PATH = Path.home() / ".config" / "spacedive" / "config.toml"
@@ -802,30 +844,62 @@ MAX_CANVAS_SAMPLES = 4096
 _SKILL_STORE_INSTANCE: Any = None
 _SKILL_STORE_LOCK = threading.Lock()
 
-_COMPLEX_OR_CREATIVE_TASK_RE = re.compile(
+_OPEN_PICTURES_FOLDER_RE = re.compile(
+    r"^(?:tolong\s+|coba\s+|mohon\s+|please\s+)?(?:buka|open)\s+(?:folder\s+)?(?:gambar|pictures)\s*[.!?]*$",
+    re.I,
+)
+
+_CREATIVE_CANVAS_TASK_RE = re.compile(
     r"\b(?:"
     r"gambar(?:lah|kan)?|menggambar|lukis(?:lah|kan)?|melukis|sketsa|"
-    r"buat(?:lah|kan)?|membuat|bikin(?:lah|kan)?|membikin|desain|mendesain|"
-    r"edit|mengedit|potong|memotong|trim|filter|efek|indikator|zona|"
-    r"support|demand|supply|fibonacci|trendline|menu|toolbar|warna|"
-    r"kuas|brush(?:es)?|shapes?|kotak|lingkaran|panah|diagram|"
-    r"draw(?:ing)?|paint(?:ing)?|sketch(?:ing)?|design(?:ing)?|canvas|"
-    r"lalu|kemudian|setelah\s+itu|habis\s+itu|and\s+then"
+    r"paint(?:ing)?|mspaint|figma|capcut|tradingview|whiteboard|excalidraw|"
+    r"blender|photoshop|illustrator|kanvas|canvas|draw(?:ing)?|sketch(?:ing)?|"
+    r"supply|demand|fibonacci|trendline|kuas|brush(?:es)?|freehand|"
+    r"ripple[\s_-]+trim|color[\s_-]+grad(?:e|ing)"
     r")\b",
     re.I,
 )
 
+_UTILITY_OR_STANDARD_UIA_TASK_RE = re.compile(
+    r"\b(?:"
+    r"kalkulator|calculator|calc|calculatorapp|notepad|settings|pengaturan|setelan|"
+    r"explorer|file\s+explorer|spotify|whatsapp|telegram|excel|word|powerpoint|"
+    r"browser|chrome|msedge|edge|firefox|"
+    r"hitung(?:lah|kan)?|jumlahkan|kalikan|bagikan|kurangi|dikali|dibagi|ditambah|dikurangi"
+    r")\b",
+    re.I,
+)
 
-def _is_complex_or_creative_task(text: str) -> bool:
-    """Detect drawing, creative, menu/toolbar discovery, chart analysis, or multi-step GUI tasks."""
+_CREATIVE_CANVAS_APPS_RE = re.compile(
+    r"(?:mspaint|\bpaint\b|figma|capcut|tradingview|whiteboard|excalidraw|blender|photoshop|illustrator|krita|effectcraft|figcraft|filmcraft)",
+    re.I,
+)
+
+_COMPLEX_OR_CREATIVE_TASK_RE = _CREATIVE_CANVAS_TASK_RE
+
+
+def _is_creative_canvas_app(fg_app: str) -> bool:
+    if not isinstance(fg_app, str) or not fg_app.strip():
+        return False
+    return bool(_CREATIVE_CANVAS_APPS_RE.search(fg_app.strip()))
+
+
+def _is_complex_or_creative_task(text: str, fg_app: str = "") -> bool:
+    """Strictly detect genuine visual/canvas/creative/pro workflows (MS Paint, Figma, CapCut, TradingView, Whiteboard)
+    while keeping utility & standard UIA apps (Calculator, Notepad, Settings, Explorer, Office, Browser, arithmetic)
+    on Gear 1 Fast Precision (`gemini-3.5-flash-lite` + Tier-1 Native UIA `#N` + `<5ms` Instant Grammar)."""
     if not isinstance(text, str):
         return False
     clean = " ".join(text.strip().split())
-    if not clean:
+    if not clean or _OPEN_PICTURES_FOLDER_RE.match(clean):
         return False
-    if len(clean.split()) >= 10:
+    has_creative = bool(_CREATIVE_CANVAS_TASK_RE.search(clean))
+    has_utility = bool(_UTILITY_OR_STANDARD_UIA_TASK_RE.search(clean))
+    if has_creative:
         return True
-    return bool(_COMPLEX_OR_CREATIVE_TASK_RE.search(clean))
+    if has_utility:
+        return False
+    return _is_creative_canvas_app(fg_app)
 
 
 def _get_env_or_winreg_api_key(env_name: str) -> str:
@@ -870,9 +944,38 @@ def _is_provider_allowed(spec: str, cfg: Any) -> bool:
 
 
 def _select_smart_provider_for_task(cfg: Any) -> tuple[str | None, str | None]:
-    """Select `(primary_provider, fallback_gemini_provider)` whose API key is actually present at runtime."""
+    """Select `(primary_provider, fallback_provider)` using Google OAuth Plan Ultra first, then API keys."""
     if cfg is None:
         return None, None
+
+    # 1. Prefer Google OAuth Plan Ultra (`google-oauth:` via `agy acp`) when available & allowed
+    with suppress(Exception):
+        go_mod = _load_google_oauth_module()
+        if go_mod.is_google_oauth_available():
+            oauth_primary: str | None = None
+            for cand in (
+                "google-oauth:gemini-4-neon-medium",
+                "google-oauth:gemini-4-carbon-medium",
+                "google-oauth:gemini-4-hydrogen-medium",
+                "google-oauth:gemini-4-hydrogen-low",
+            ):
+                if _is_provider_allowed(cand, cfg):
+                    oauth_primary = cand
+                    break
+            if oauth_primary is None:
+                cur_p = str(getattr(cfg, "provider", "") or "")
+                if cur_p.startswith(("google-oauth:", "agy:", "gemini-ultra:")) and _is_provider_allowed(cur_p, cfg):
+                    oauth_primary = cur_p
+            if oauth_primary:
+                oauth_fb = (
+                    "google-oauth:gemini-4-hydrogen-low"
+                    if (
+                        oauth_primary != "google-oauth:gemini-4-hydrogen-low"
+                        and _is_provider_allowed("google-oauth:gemini-4-hydrogen-low", cfg)
+                    )
+                    else None
+                )
+                return oauth_primary, oauth_fb
 
     openai_envs = list((getattr(cfg, "key_envs", None) or {}).get("openai") or ["OMNIAI_API_KEY", "OPENAI_API_KEY"])
     if "OMNIAI_API_KEY" not in openai_envs:
@@ -946,6 +1049,30 @@ def _act_lines_need_visual_echo(lines: Any, mode: str | None) -> bool:
             continue
         verb = m.group(1).lower()
         if verb in _VERIFY_ACT_GUI_VERBS:
+            return True
+    return False
+
+
+def _act_lines_auto_verify_canvas(lines: Any, mode: str | None, fg_app: str = "") -> bool:
+    """Auto-enable `[BEFORE | AFTER + Grid]` visual echo when `verify` was not explicitly requested
+    ONLY for creative canvas stroke/CAD lines (`draw_path`, `two_point`, or `drag` inside a creative canvas app)."""
+    eff_mode = (mode or "").strip().lower()
+    if eff_mode in ("dry-run", "guide"):
+        return False
+    if not isinstance(lines, (list, tuple)) or not lines:
+        return False
+    in_canvas_app = _is_creative_canvas_app(fg_app)
+    for raw in lines:
+        s = str(raw or "").strip()
+        if not s or s.startswith("#") or s.startswith("//"):
+            continue
+        m = re.match(r"^([A-Za-z_]+)\b", s)
+        if not m:
+            continue
+        verb = m.group(1).lower()
+        if verb in ("draw_path", "two_point"):
+            return True
+        if verb == "drag" and in_canvas_app:
             return True
     return False
 
@@ -1835,7 +1962,7 @@ async def _patched_session_brain_turn(self: Any, turn: int):
                     hint = _format_win_uia_controls_hint(ax_res, self.space, latest_f.width, latest_f.height)
                     if hint:
                         self.hints.append(hint)
-                if not self.cfg.guide and not self.extra_images:
+                if not self.cfg.guide and not self.extra_images and (getattr(self, "table", None) is None or len(self.table) < 4):
                     fg_zoom = _maybe_crop_foreground_window_zoom(ax_res, latest_f)
                     if fg_zoom is not None:
                         self.extra_images.append(fg_zoom)
@@ -2307,12 +2434,208 @@ def parse_instant_os_intent(intent: Any) -> dict[str, Any] | None:
         return None
 
 
+_CALC_NON_CALC_APPS_RE = re.compile(
+    r"\b(?:excel|spreadsheet|word|powerpoint|notepad|python|vscode|cursor|antigravity|chrome|edge|browser|paint|figma|capcut|tradingview)\b",
+    re.I,
+)
+
+_ID_SPOKEN_DIGITS: dict[str, int] = {
+    "nol": 0,
+    "kosong": 0,
+    "zero": 0,
+    "satu": 1,
+    "one": 1,
+    "dua": 2,
+    "two": 2,
+    "tiga": 3,
+    "three": 3,
+    "empat": 4,
+    "four": 4,
+    "lima": 5,
+    "five": 5,
+    "enam": 6,
+    "six": 6,
+    "tujuh": 7,
+    "seven": 7,
+    "delapan": 8,
+    "eight": 8,
+    "sembilan": 9,
+    "nine": 9,
+    "sepuluh": 10,
+    "ten": 10,
+    "sebelas": 11,
+    "eleven": 11,
+    "twelve": 12,
+}
+
+_CALC_OP_SUBSTITUTIONS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\b(?:multiplied\s+by|multiply\s+by|dikali\s+dengan|dikalikan|kalikan|dikali|kali|times)\b", re.I), " * "),
+    (re.compile(r"\b(?:divided\s+by|divide\s+by|dibagi\s+dengan|dibagikan|bagikan|dibagi|bagi|over)\b", re.I), " / "),
+    (re.compile(r"\b(?:added\s+to|ditambah\s+dengan|ditambahkan|tambahkan|jumlahkan|ditambah|tambah|plus)\b", re.I), " + "),
+    (re.compile(r"\b(?:subtracted\s+by|dikurangi\s+dengan|dikurangkan|kurangkan|kurangi|dikurangi|kurang|minus)\b", re.I), " - "),
+    (re.compile(r"\b(?:persen|percent)\b", re.I), "%"),
+)
+
+
+def _replace_spoken_number_words(expr: str) -> str:
+    """Convert simple Indonesian/English spoken number phrases (e.g. 'dua puluh lima' -> '25') into digits."""
+    tokens = expr.split()
+    if not tokens:
+        return expr
+    out: list[str] = []
+    i = 0
+    n = len(tokens)
+    num_connectors = {"puluh", "belas", "ratus", "ribu", "seratus", "seribu", "sebelas", "sepuluh"}
+    while i < n:
+        low_t = tokens[i].lower()
+        if low_t in _ID_SPOKEN_DIGITS or low_t in ("seratus", "seribu"):
+            total = 0
+            cur = 0
+            j = i
+            while j < n:
+                w = tokens[j].lower()
+                if w in _ID_SPOKEN_DIGITS:
+                    cur += _ID_SPOKEN_DIGITS[w]
+                    j += 1
+                elif w == "belas" and 1 <= cur <= 9:
+                    cur += 10
+                    j += 1
+                elif w == "puluh":
+                    cur = max(1, cur) * 10
+                    j += 1
+                elif w == "seratus":
+                    total += 100
+                    j += 1
+                elif w == "ratus":
+                    total += max(1, cur) * 100
+                    cur = 0
+                    j += 1
+                elif w == "seribu":
+                    total += 1000
+                    j += 1
+                elif w == "ribu":
+                    total += max(1, cur) * 1000
+                    cur = 0
+                    j += 1
+                elif w in num_connectors:
+                    j += 1
+                else:
+                    break
+            out.append(str(total + cur))
+            i = j
+            continue
+        out.append(tokens[i])
+        i += 1
+    return " ".join(out)
+
+
+def normalize_calculator_expression(raw: str, *, require_operator: bool = False) -> str | None:
+    """Normalize a symbolic or spoken ID/EN math expression (e.g. '25 kali 4', '248 * 35 =') into safe ASCII `25*4`."""
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s or len(s) > 120:
+        return None
+    s = re.sub(
+        r"(?:\s+(?:di|pada|pakai|menggunakan|dengan|in|on|using|with)\s+(?:aplikasi\s+)?(?:windows\s+)?(?:kalkulator|calculator|calc))\s*[=?.!]*$",
+        "",
+        s,
+        flags=re.I,
+    )
+    s = re.sub(r"(?:\s*(?:sama\s+dengan|equals?|berapa)\s*|[=?.!\s]+)$", "", s, flags=re.I).strip()
+    if not s:
+        return None
+    s = s.replace("×", "*").replace("÷", "/").replace("−", "-").replace("–", "-")
+    # Handle thousands commas (`1,000` -> `1000`) before Indonesian decimal commas (`12,5` -> `12.5`)
+    s = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", s)
+    s = re.sub(r"(?<=\d),(?=\d{1,2}(?!\d))", ".", s)
+    for rx, rep in _CALC_OP_SUBSTITUTIONS:
+        s = rx.sub(rep, s)
+    s = _replace_spoken_number_words(s)
+    # Replace `:`, `x`, or `X` between numbers/parentheses with `/` or `*`
+    s = re.sub(r"(?<=[\d)])\s*:\s*(?=[\d(])", "/", s)
+    s = re.sub(r"(?<=[\d)])\s*[xX]\s*(?=[\d(])", "*", s)
+    compact = "".join(s.split())
+    if not compact or len(compact) > 64:
+        return None
+    if not re.fullmatch(r"[0-9+\-*/().%]+", compact):
+        return None
+    if not re.search(r"\d", compact):
+        return None
+    if require_operator and not any(op in compact for op in ("+", "-", "*", "/", "%")):
+        return None
+    depth = 0
+    for ch in compact:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth < 0:
+                return None
+    if depth != 0:
+        return None
+    if re.search(r"[*/+%]{2,}|--|\+\+|/\*|\*/", compact):
+        return None
+    return compact
+
+
+_INSTANT_CALC_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"^(?:buka\s+(?:aplikasi\s+)?(?:kalkulator|calculator|calc)\s+(?:lalu|kemudian|terus|dan|habis\s+itu|setelah\s+itu)\s+)?"
+        r"(?:hitung(?:lah|kan)?|kalkulasi(?:kan)?|jumlahkan|kalikan|bagikan|kurangi)\s+(.+)$",
+        re.I,
+    ),
+    re.compile(
+        r"^(?:open\s+(?:windows\s+)?(?:calculator|calc)\s+(?:and|then|and\s+then)\s+)?"
+        r"(?:calculate|compute|evaluate)\s+(.+)$",
+        re.I,
+    ),
+    re.compile(
+        r"^(?:berapa(?:\s+hasil(?:\s+dari)?)?|what\s+is)\s+(.+?)\s+(?:di|pada|in|on|with)\s+(?:aplikasi\s+)?(?:kalkulator|calculator|calc)$",
+        re.I,
+    ),
+    re.compile(
+        r"^(?:kalkulator|calculator|calc)\s*[:,-]?\s*([0-9(][0-9a-zA-Z\s+\-*/:xX×÷.,()%]+)$",
+        re.I,
+    ),
+)
+
+
+def match_instant_calculator_command(text: str) -> _instant_mod.Intent | None:
+    """Match `<0.2ms` Calculator arithmetic requests (including `'buka kalkulator lalu hitung 25 kali 4'`)."""
+    if not isinstance(text, str):
+        return None
+    raw = text.strip()
+    if not raw or "\n" in raw or len(raw) > 140:
+        return None
+    s = raw.replace("’", "'").rstrip(".!? ").strip()
+    for _ in range(2):
+        s = _BILINGUAL_POLITE_PREFIX.sub("", s).strip()
+        s = _BILINGUAL_POLITE_SUFFIX.sub("", s).rstrip(".!? ").strip()
+    if not s or _CALC_NON_CALC_APPS_RE.search(s):
+        return None
+    for rx in _INSTANT_CALC_PATTERNS:
+        m = rx.match(s)
+        if m:
+            expr = normalize_calculator_expression(m.group(1), require_operator=True)
+            if expr is not None:
+                return _make_os_intent("app", "calculate", target="Calculator", value=expr)
+    return None
+
+
 def match_instant_os_command(text: str) -> _instant_mod.Intent | None:
     """Match Bilingual (`ID` + `EN`) Windows 11 OS commands in `<0.2ms` (`0` VLM tokens)."""
     if not isinstance(text, str):
         return None
     raw = text.strip()
-    if not raw or "\n" in raw or len(raw) > 140 or _OS_SEQUENTIAL_GUARD.search(raw):
+    if not raw or "\n" in raw or len(raw) > 140:
+        return None
+    # 0. Instant Calculator Whole-Expression Fast-Path (checked BEFORE `_OS_SEQUENTIAL_GUARD` so
+    #    `"buka kalkulator lalu hitung 25 kali 4"` executes in one `<40ms` atomic UIA-verified burst!)
+    calc_intent = match_instant_calculator_command(raw)
+    if calc_intent is not None:
+        return calc_intent
+    if _OS_SEQUENTIAL_GUARD.search(raw):
         return None
     s = raw.replace("’", "'").rstrip(".!? ").strip()
     for _ in range(2):
@@ -3326,13 +3649,45 @@ def _patched_format_command(cmd: Command) -> str:
     return _ORIG_FORMAT_COMMAND(cmd)
 
 
+def _norm1000_to_frame_float(value: float, size: int) -> float:
+    clamped = max(0.0, min(float(GRID), float(value)))
+    return round(max(0.0, min(float(max(1, size) - 1), (clamped / float(GRID)) * float(size))), 1)
+
+
+def _patched_model_space(model: str) -> str:
+    res = _ORIG_MODEL_SPACE(model)
+    if res == NORM1000:
+        return NORM1000
+    name = (model or "").strip().lower().rsplit("/", 1)[-1]
+    if re.match(r"(?:gpt-(?:4\.1|5|6)|o[34]|omni|computer-use)(?:$|[-.:])", name):
+        return NORM1000
+    return res
+
+
+def _patched_coordinate_space(provider: Any, override: str | None = None) -> str:
+    if override and override != "auto":
+        return _ORIG_COORDINATE_SPACE(provider, override)
+    space = getattr(provider, "coordinate_space", None)
+    if space in _commands_mod.COORDINATE_SPACES:
+        return space
+    pname = str(getattr(provider, "name", "") or "").strip().lower()
+    pmodel = str(getattr(provider, "model", "") or "").strip()
+    if pname.startswith(("openai:", "openai-responses:")):
+        return NORM1000
+    if pmodel and _patched_model_space(pmodel) == NORM1000:
+        return NORM1000
+    return _ORIG_COORDINATE_SPACE(provider, override)
+
+
 def _patched_grid_to_frame(cmd: Command, width: int, height: int) -> Any:
+    if getattr(cmd, "_win_grid_scaled", False):
+        return cmd
     if cmd.verb == "draw_path":
         try:
             strokes = parse_canvas_strokes(str(cmd.args.get("path") or ""))
             scaled_json = [
                 [
-                    [_commands_mod.grid_to_px(int(round(px)), width), _commands_mod.grid_to_px(int(round(py)), height)]
+                    [_norm1000_to_frame_float(px, width), _norm1000_to_frame_float(py, height)]
                     for px, py in st
                 ]
                 for st in strokes
@@ -3341,15 +3696,19 @@ def _patched_grid_to_frame(cmd: Command, width: int, height: int) -> Any:
             p0 = scaled_json[0][0]
             out = Command(
                 "draw_path",
-                {"path": new_path, "x": p0[0], "y": p0[1], "strokes": len(scaled_json)},
+                {"path": new_path, "x": int(round(p0[0])), "y": int(round(p0[1])), "strokes": len(scaled_json)},
                 f"draw_path {quote(new_path)}",
                 cmd.index,
                 source=cmd.raw,
             )
+            out._win_grid_scaled = True  # type: ignore[attr-defined]
             return out
         except Exception as exc:
             return _commands_mod.Rejected(cmd.raw, f"draw_path grid scaling failed: {exc}", cmd.index)
-    return _ORIG_GRID_TO_FRAME(cmd, width, height)
+    out_orig = _ORIG_GRID_TO_FRAME(cmd, width, height)
+    if isinstance(out_orig, Command):
+        out_orig._win_grid_scaled = True  # type: ignore[attr-defined]
+    return out_orig
 
 
 def _patched_instant_match(
@@ -3405,6 +3764,187 @@ def _extract_point_action_and_target(instruction: str) -> tuple[str, str]:
 
 
 _SOM_TAG_RE = re.compile(r"(?:click|press|tap)?\s*#(\d{1,3})\b", re.I)
+
+_CALC_BUTTON_PREFIX_RE = re.compile(
+    r"^(?:tombol|button|angka|number|digit|simbol|symbol|operator|key|tanda)\s+",
+    re.I,
+)
+_CALC_APP_SUFFIX_RE = re.compile(
+    r"\s+(?:di|pada|in|on)\s+(?:aplikasi\s+)?(?:windows\s+)?(?:kalkulator|calculator|calc)$",
+    re.I,
+)
+
+# Exact Windows 11 Calculator (`CalculatorApp.exe`) UIA `AutomationId` + Bilingual Title Map
+CALCULATOR_UIA_BUTTON_MAP: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    "0": (("num0Button",), ("zero", "nol", "0")),
+    "nol": (("num0Button",), ("zero", "nol", "0")),
+    "zero": (("num0Button",), ("zero", "nol", "0")),
+    "1": (("num1Button",), ("one", "satu", "1")),
+    "satu": (("num1Button",), ("one", "satu", "1")),
+    "one": (("num1Button",), ("one", "satu", "1")),
+    "2": (("num2Button",), ("two", "dua", "2")),
+    "dua": (("num2Button",), ("two", "dua", "2")),
+    "two": (("num2Button",), ("two", "dua", "2")),
+    "3": (("num3Button",), ("three", "tiga", "3")),
+    "tiga": (("num3Button",), ("three", "tiga", "3")),
+    "three": (("num3Button",), ("three", "tiga", "3")),
+    "4": (("num4Button",), ("four", "empat", "4")),
+    "empat": (("num4Button",), ("four", "empat", "4")),
+    "four": (("num4Button",), ("four", "empat", "4")),
+    "5": (("num5Button",), ("five", "lima", "5")),
+    "lima": (("num5Button",), ("five", "lima", "5")),
+    "five": (("num5Button",), ("five", "lima", "5")),
+    "6": (("num6Button",), ("six", "enam", "6")),
+    "enam": (("num6Button",), ("six", "enam", "6")),
+    "six": (("num6Button",), ("six", "enam", "6")),
+    "7": (("num7Button",), ("seven", "tujuh", "7")),
+    "tujuh": (("num7Button",), ("seven", "tujuh", "7")),
+    "seven": (("num7Button",), ("seven", "tujuh", "7")),
+    "8": (("num8Button",), ("eight", "delapan", "8")),
+    "delapan": (("num8Button",), ("eight", "delapan", "8")),
+    "eight": (("num8Button",), ("eight", "delapan", "8")),
+    "9": (("num9Button",), ("nine", "sembilan", "9")),
+    "sembilan": (("num9Button",), ("nine", "sembilan", "9")),
+    "nine": (("num9Button",), ("nine", "sembilan", "9")),
+    "*": (("multiplyButton",), ("multiply by", "multiply", "kali")),
+    "x": (("multiplyButton",), ("multiply by", "multiply", "kali")),
+    "×": (("multiplyButton",), ("multiply by", "multiply", "kali")),
+    "kali": (("multiplyButton",), ("multiply by", "multiply", "kali")),
+    "dikali": (("multiplyButton",), ("multiply by", "multiply", "kali")),
+    "kalikan": (("multiplyButton",), ("multiply by", "multiply", "kali")),
+    "perkalian": (("multiplyButton",), ("multiply by", "multiply", "kali")),
+    "multiply": (("multiplyButton",), ("multiply by", "multiply", "kali")),
+    "multiply by": (("multiplyButton",), ("multiply by", "multiply", "kali")),
+    "times": (("multiplyButton",), ("multiply by", "multiply", "kali")),
+    "/": (("divideButton",), ("divide by", "divide", "bagi")),
+    ":": (("divideButton",), ("divide by", "divide", "bagi")),
+    "÷": (("divideButton",), ("divide by", "divide", "bagi")),
+    "bagi": (("divideButton",), ("divide by", "divide", "bagi")),
+    "dibagi": (("divideButton",), ("divide by", "divide", "bagi")),
+    "bagikan": (("divideButton",), ("divide by", "divide", "bagi")),
+    "pembagian": (("divideButton",), ("divide by", "divide", "bagi")),
+    "divide": (("divideButton",), ("divide by", "divide", "bagi")),
+    "divide by": (("divideButton",), ("divide by", "divide", "bagi")),
+    "+": (("plusButton",), ("plus", "tambah")),
+    "tambah": (("plusButton",), ("plus", "tambah")),
+    "ditambah": (("plusButton",), ("plus", "tambah")),
+    "jumlahkan": (("plusButton",), ("plus", "tambah")),
+    "penjumlahan": (("plusButton",), ("plus", "tambah")),
+    "plus": (("plusButton",), ("plus", "tambah")),
+    "add": (("plusButton",), ("plus", "tambah")),
+    "-": (("minusButton",), ("minus", "kurang")),
+    "−": (("minusButton",), ("minus", "kurang")),
+    "kurang": (("minusButton",), ("minus", "kurang")),
+    "dikurangi": (("minusButton",), ("minus", "kurang")),
+    "kurangi": (("minusButton",), ("minus", "kurang")),
+    "pengurangan": (("minusButton",), ("minus", "kurang")),
+    "minus": (("minusButton",), ("minus", "kurang")),
+    "subtract": (("minusButton",), ("minus", "kurang")),
+    "=": (("equalButton",), ("equals", "sama dengan")),
+    "sama dengan": (("equalButton",), ("equals", "sama dengan")),
+    "equals": (("equalButton",), ("equals", "sama dengan")),
+    "equal": (("equalButton",), ("equals", "sama dengan")),
+    "c": (("clearButton", "clearEntryButton"), ("clear", "clear entry", "bersihkan", "hapus")),
+    "ac": (("clearButton", "clearEntryButton"), ("clear", "clear entry", "bersihkan", "hapus")),
+    "clear": (("clearButton", "clearEntryButton"), ("clear", "clear entry", "bersihkan", "hapus")),
+    "all clear": (("clearButton", "clearEntryButton"), ("clear", "clear entry", "bersihkan", "hapus")),
+    "hapus": (("clearButton", "clearEntryButton"), ("clear", "clear entry", "bersihkan", "hapus")),
+    "bersihkan": (("clearButton", "clearEntryButton"), ("clear", "clear entry", "bersihkan", "hapus")),
+    "ce": (("clearEntryButton", "clearButton"), ("clear entry", "clear", "hapus entri")),
+    "clear entry": (("clearEntryButton", "clearButton"), ("clear entry", "clear", "hapus entri")),
+    "hapus entri": (("clearEntryButton", "clearButton"), ("clear entry", "clear", "hapus entri")),
+    "backspace": (("backSpaceButton",), ("backspace", "hapus")),
+    "del": (("backSpaceButton",), ("backspace",)),
+    ".": (("decimalSeparatorButton",), ("decimal separator", "pemisah desimal")),
+    ",": (("decimalSeparatorButton",), ("decimal separator", "pemisah desimal")),
+    "titik": (("decimalSeparatorButton",), ("decimal separator", "pemisah desimal")),
+    "koma": (("decimalSeparatorButton",), ("decimal separator", "pemisah desimal")),
+    "desimal": (("decimalSeparatorButton",), ("decimal separator", "pemisah desimal")),
+    "decimal": (("decimalSeparatorButton",), ("decimal separator", "pemisah desimal")),
+    "%": (("percentButton",), ("percent", "persen")),
+    "persen": (("percentButton",), ("percent", "persen")),
+    "percent": (("percentButton",), ("percent", "persen")),
+    "+/-": (("negateButton",), ("positive negative", "positif negatif")),
+    "±": (("negateButton",), ("positive negative", "positif negatif")),
+    "negate": (("negateButton",), ("positive negative", "positif negatif")),
+    "akar": (("squareRootButton",), ("square root", "akar kuadrat")),
+    "akar kuadrat": (("squareRootButton",), ("square root", "akar kuadrat")),
+    "sqrt": (("squareRootButton",), ("square root", "akar kuadrat")),
+    "square root": (("squareRootButton",), ("square root", "akar kuadrat")),
+    "kuadrat": (("xpower2Button",), ("square", "kuadrat")),
+    "square": (("xpower2Button",), ("square", "kuadrat")),
+}
+
+_CALC_SIGNATURE_AUTO_IDS: frozenset[str] = frozenset(
+    {
+        "num0button",
+        "num1button",
+        "num2button",
+        "num3button",
+        "num4button",
+        "num5button",
+        "num6button",
+        "num7button",
+        "num8button",
+        "num9button",
+        "multiplybutton",
+        "dividebutton",
+        "plusbutton",
+        "minusbutton",
+        "equalbutton",
+        "clearbutton",
+        "clearentrybutton",
+    }
+)
+
+
+def resolve_calculator_uia_element(target: str, cands: Sequence[dict[str, Any]]) -> dict[str, Any] | None:
+    """Resolve spoken/symbolic ID/EN calculator button instructions directly to Windows 11 Calculator's exact UIA button
+    (`AutomationId` `num0Button..num9Button`, `multiplyButton`, `divideButton`, `plusButton`, `minusButton`, `equalButton`,
+    `clearButton`/`clearEntryButton`) with 100% center-of-button hit accuracy when Calculator controls are present."""
+    if not target or not cands:
+        return None
+    has_calc_tree = any(
+        isinstance(c, dict) and str(c.get("id") or "").strip().lower() in _CALC_SIGNATURE_AUTO_IDS
+        for c in cands
+    )
+    if not has_calc_tree:
+        return None
+    cleaned = _CALC_APP_SUFFIX_RE.sub("", target.strip()).strip().strip("\"'`")
+    for _ in range(2):
+        cleaned = _CALC_BUTTON_PREFIX_RE.sub("", cleaned).strip().strip("\"'`")
+    key = " ".join(cleaned.lower().split())
+    spec = CALCULATOR_UIA_BUTTON_MAP.get(key)
+    if spec is None:
+        return None
+    auto_ids, titles = spec
+    # 1. Priority 1: Exact UIA `AutomationId` match in priority order (e.g. `clearButton` -> `clearEntryButton`)
+    for want_aid in auto_ids:
+        want_low = want_aid.lower()
+        for c in cands:
+            if (
+                isinstance(c, dict)
+                and c.get("enabled") is not False
+                and int(c.get("w", 0)) > 1
+                and int(c.get("h", 0)) > 1
+                and str(c.get("id") or "").strip().lower() == want_low
+            ):
+                return c
+    # 2. Priority 2: Localized Calculator button `Name` (`title` / `help`)
+    title_set = {t.lower() for t in titles}
+    for c in cands:
+        if (
+            isinstance(c, dict)
+            and c.get("enabled") is not False
+            and int(c.get("w", 0)) > 1
+            and int(c.get("h", 0)) > 1
+            and (
+                str(c.get("title") or "").strip().lower() in title_set
+                or str(c.get("help") or "").strip().lower() in title_set
+            )
+        ):
+            return c
+    return None
 
 
 class WindowsHybridPointer:
@@ -3639,9 +4179,10 @@ class WindowsHybridPointer:
         cands = [c for c in ((ax_res or {}).get("elements") or []) if isinstance(c, dict)] if isinstance(ax_res, dict) else []
 
         if cands:
+            calc_el = resolve_calculator_uia_element(clean_target, cands) or resolve_calculator_uia_element(norm_target, cands)
             low_clean = clean_target.strip().lower()
             low_norm = norm_target.strip().lower()
-            exact_el = next(
+            exact_el = calc_el or next(
                 (
                     c
                     for c in cands
@@ -4289,6 +4830,34 @@ async def _patched_session_call(self: Any, op: str, **args: Any) -> Any:
                         self._win_cached_ax = (time.monotonic(), seq_now, ax_res)
                         self._win_table_app = _current_session_app_key(self)
 
+    if op == "set_provider":
+        raw_prov = str(args.get("provider") or "").strip()
+        if not raw_prov:
+            return {"ok": False, "error": "missing provider"}
+        cfg = getattr(self, "cfg", None)
+        if raw_prov.lower() == "auto":
+            self._win_user_pinned_provider = ""
+            eff = "google-oauth:gemini-4-hydrogen-low"
+            if cfg is not None:
+                cfg.provider = eff
+                cfg.grounder = eff
+            if hasattr(self, "_grounder"):
+                self._grounder = None
+            return {"ok": True, "provider": "auto", "effective": eff}
+        if ":" not in raw_prov:
+            return {"ok": False, "error": f"invalid provider spec: {raw_prov!r}"}
+        self._win_user_pinned_provider = raw_prov
+        if cfg is not None:
+            if not _is_provider_allowed(raw_prov, cfg):
+                allowed = getattr(cfg, "allowed_providers", None)
+                if isinstance(allowed, list) and raw_prov not in allowed:
+                    allowed.append(raw_prov)
+            cfg.provider = raw_prov
+            cfg.grounder = raw_prov
+        if hasattr(self, "_grounder"):
+            self._grounder = None
+        return {"ok": True, "provider": raw_prov, "effective": raw_prov}
+
     if op == "run_task":
         txt = str(args.get("text") or "")
         if not getattr(self, "local", True) and _ID_DEICTIC_RE.search(txt) and getattr(self, "request_pointer", None) is None:
@@ -4298,10 +4867,15 @@ async def _patched_session_call(self: Any, op: str, **args: Any) -> Any:
                     self.request_pointer = _session_mod._point(st_pt)
 
         explicit_prov = args.get("provider")
-        if (
+        pinned_prov = str(getattr(self, "_win_user_pinned_provider", "") or "").strip()
+        fg_app_now = _current_session_app_key(self)
+        if pinned_prov and (explicit_prov is None or not str(explicit_prov).strip()):
+            args["provider"] = pinned_prov
+            self._win_pending_fallback_provider = None
+        elif (
             (explicit_prov is None or not str(explicit_prov).strip())
             and match_instant_os_command(txt) is None
-            and _is_complex_or_creative_task(txt)
+            and _is_complex_or_creative_task(txt, fg_app=fg_app_now)
         ):
             smart_prov, fb_prov = _select_smart_provider_for_task(getattr(self, "cfg", None))
             if smart_prov:
@@ -4312,9 +4886,13 @@ async def _patched_session_call(self: Any, op: str, **args: Any) -> Any:
         else:
             self._win_pending_fallback_provider = None
 
+    fg_for_verify = _current_session_app_key(self) if op == "act" else ""
+    effective_verify = want_verify or (
+        op == "act" and _act_lines_auto_verify_canvas(args.get("lines"), getattr(self, "mode", None), fg_app=fg_for_verify)
+    )
     do_temporal_echo = (
         op == "act"
-        and want_verify
+        and effective_verify
         and not getattr(self, "local", True)
         and resolve_platform(getattr(self, "platform", None)) == "windows"
         and ("temporal.echo" in getattr(self, "capabilities", ()) or "os.call" in getattr(self, "capabilities", ()))
@@ -4769,9 +5347,61 @@ def _patched_windows_backend_post(self: Any, e: Any) -> None:
         time.sleep(0.004)
 
 
+# VirtualKey chords for UWP/XAML `CalculatorApp.exe` (`CoreWindow` uses `VirtualKey` accelerators, not `VK_PACKET`)
+_CALC_CHAR_VK_CHORDS: dict[str, tuple[int, bool]] = {
+    "0": (0x30, False),
+    "1": (0x31, False),
+    "2": (0x32, False),
+    "3": (0x33, False),
+    "4": (0x34, False),
+    "5": (0x35, False),
+    "6": (0x36, False),
+    "7": (0x37, False),
+    "8": (0x38, False),
+    "9": (0x39, False),
+    "*": (0x6A, False),  # VK_MULTIPLY
+    "/": (0x6F, False),  # VK_DIVIDE
+    "+": (0x6B, False),  # VK_ADD
+    "-": (0x6D, False),  # VK_SUBTRACT
+    ".": (0x6E, False),  # VK_DECIMAL
+    ",": (0x6E, False),  # VK_DECIMAL
+    "=": (0x0D, False),  # VK_RETURN (evaluates in Calculator)
+    "\n": (0x0D, False),
+    "\r": (0x0D, False),
+    "c": (0x1B, False),  # VK_ESCAPE (Clear all)
+    "C": (0x1B, False),
+    "%": (0x35, True),   # Shift+5
+    "(": (0x39, True),   # Shift+9
+    ")": (0x30, True),   # Shift+0
+}
+
+
+def _is_foreground_windows_calculator() -> bool:
+    """Fast `<0.1ms` Win32 check whether the foreground window is Windows 11 Calculator (`Calculator` / `Kalkulator`)."""
+    if sys.platform != "win32":
+        return False
+    try:
+        u32 = _get_user32()
+        u32.GetForegroundWindow.argtypes = []
+        u32.GetForegroundWindow.restype = wintypes.HWND
+        fg = int(u32.GetForegroundWindow() or 0)
+        if not fg:
+            return False
+        cls = _win32_class_name(u32, fg).lower()
+        title = _win32_window_text_safe(u32, fg).lower()
+        if ("calculator" in title or "kalkulator" in title) and (
+            "applicationframe" in cls or "corewindow" in cls or "xaml" in cls or "calc" in cls
+        ):
+            return True
+        return False
+    except Exception:
+        return False
+
+
 async def _async_windows_post_unicode(executor: Any, text: str) -> str | None:
     """Async per-character `KEYEVENTF_UNICODE` typing (`await asyncio.sleep(0.014)`), checking `killswitch.stopped`
-    before EVERY character so `Esc x2` halts in `<14ms` instead of freezing asyncio `289ms`/chunk!"""
+    before EVERY character so `Esc x2` halts in `<14ms` instead of freezing asyncio `289ms`/chunk!
+    Automatically emits real `VirtualKey` accelerators when typing arithmetic expressions into Windows 11 Calculator."""
     import freefall.act.windows as _win_act
 
     norm = (text or "").replace("\r\n", "\n")
@@ -4780,35 +5410,50 @@ async def _async_windows_post_unicode(executor: Any, text: str) -> str | None:
     backend = executor.backend
     count_fn = executor.user_event_count if executor.live else None
     before = count_fn() if count_fn is not None else 0
+    use_calc_vks = (
+        all((c in _CALC_CHAR_VK_CHORDS or c == " ") for c in norm)
+        and _is_foreground_windows_calculator()
+    )
 
     for n, ch in enumerate(norm):
+        if use_calc_vks and ch == " ":
+            continue
         if executor.killswitch.stopped:
             return "stopped by kill switch"
         if count_fn is not None and count_fn() != before:
             return "typing interrupted by user input"
         if n:
-            await asyncio.sleep(0.014)
+            await asyncio.sleep(0.010 if use_calc_vks else 0.014)
             if executor.killswitch.stopped:
                 return "stopped by kill switch"
             if count_fn is not None and count_fn() != before:
                 return "typing interrupted by user input"
 
         inputs = []
-        vk = _win_act.VK_NAMES["return"] if ch in ("\n", "\r") else _win_act.VK_NAMES["tab"] if ch == "\t" else None
-        if vk is not None:
-            inputs.extend(backend._vk_inputs(vk, up=False))
-            inputs.extend(backend._vk_inputs(vk, up=True))
+        if use_calc_vks and ch in _CALC_CHAR_VK_CHORDS:
+            vk_code, need_shift = _CALC_CHAR_VK_CHORDS[ch]
+            if need_shift:
+                inputs.extend(backend._vk_inputs(0x10, up=False))
+            inputs.extend(backend._vk_inputs(vk_code, up=False))
+            inputs.extend(backend._vk_inputs(vk_code, up=True))
+            if need_shift:
+                inputs.extend(backend._vk_inputs(0x10, up=True))
         else:
-            units = ch.encode("utf-16-le")
-            for i in range(0, len(units), 2):
-                code_unit = units[i] | (units[i + 1] << 8)
-                inputs.append(_win_act._key_input(scan=code_unit, flags=_win_act.KEYEVENTF_UNICODE))
-                inputs.append(
-                    _win_act._key_input(
-                        scan=code_unit,
-                        flags=_win_act.KEYEVENTF_UNICODE | _win_act.KEYEVENTF_KEYUP,
+            vk = _win_act.VK_NAMES["return"] if ch in ("\n", "\r") else _win_act.VK_NAMES["tab"] if ch == "\t" else None
+            if vk is not None:
+                inputs.extend(backend._vk_inputs(vk, up=False))
+                inputs.extend(backend._vk_inputs(vk, up=True))
+            else:
+                units = ch.encode("utf-16-le")
+                for i in range(0, len(units), 2):
+                    code_unit = units[i] | (units[i + 1] << 8)
+                    inputs.append(_win_act._key_input(scan=code_unit, flags=_win_act.KEYEVENTF_UNICODE))
+                    inputs.append(
+                        _win_act._key_input(
+                            scan=code_unit,
+                            flags=_win_act.KEYEVENTF_UNICODE | _win_act.KEYEVENTF_KEYUP,
+                        )
                     )
-                )
         backend._dispatch(inputs)
 
     await asyncio.sleep(0.004)
@@ -4883,6 +5528,24 @@ async def _patched_executor_post_events(self: Any, res: Any) -> None:
         del res.events[posted:]
 
 
+async def _patched_brain_verify_done(self: Any, summary: str) -> float | None:
+    """Bypass visual screenshot-diff verification for pure conversational Q&A turns (`say` + `done`, no GUI actions)."""
+    turn_verbs = getattr(self, "_turn_verbs", None) or set()
+    confirmed = getattr(self, "confirmed", None) or []
+    acted = getattr(self, "_last_mutating_cmd", None) is not None
+    if (
+        not acted
+        and not confirmed
+        and turn_verbs
+        and turn_verbs <= {"say", "done", "note", "task"}
+        and ("say" in turn_verbs or "done" in turn_verbs)
+    ):
+        return 1.0
+    if callable(_ORIG_BRAIN_VERIFY_DONE):
+        return await _ORIG_BRAIN_VERIFY_DONE(self, summary)
+    return 1.0
+
+
 def apply() -> bool:
     """Idempotently patch runtime modules in memory for Windows 11 Spacedive."""
     global _APPLIED, _ORIG_WINDOWS_POST
@@ -4941,7 +5604,7 @@ def apply() -> bool:
     if "spacedive_bridge" in sys.modules:
         sys.modules["spacedive_bridge"]._ff_link_error = patched_link_error  # type: ignore[attr-defined]
 
-    # Register `draw_path` & `two_point` DSL verbs across parser, grid scaler & SafetyGate
+    # Register `draw_path` & `two_point` DSL verbs + `norm1000` coordinate scaling across parser, providers & SafetyGate
     _commands_mod.VERBS.update({"draw_path", "two_point"})
     _commands_mod.MUTATING.update({"draw_path", "two_point"})
     _commands_mod.GUIDE_VERBS.update({"draw_path", "two_point"})
@@ -4950,10 +5613,38 @@ def apply() -> bool:
     _commands_mod.parse_line = _patched_parse_line
     _commands_mod.format_command = _patched_format_command
     _commands_mod.grid_to_frame = _patched_grid_to_frame
+    _commands_mod.model_space = _patched_model_space
+    _commands_mod.coordinate_space = _patched_coordinate_space
     _dispatch_mod.parse_line = _patched_parse_line
     _loop_mod.parse_line = _patched_parse_line
+    _loop_mod.coordinate_space = _patched_coordinate_space
+    _resolve_mod.coordinate_space = _patched_coordinate_space
     globals()["parse_line"] = _patched_parse_line
     globals()["grid_to_frame"] = _patched_grid_to_frame
+    globals()["coordinate_space"] = _patched_coordinate_space
+    with suppress(Exception):
+        import freefall.providers as _providers_pkg
+        import freefall.providers.openai_responses as _oai_resp_mod
+        import freefall.providers.openai_compatible as _oai_comp_mod
+
+        global _ORIG_GET_PROVIDER
+        if _ORIG_GET_PROVIDER is None:
+            _ORIG_GET_PROVIDER = _providers_pkg.get_provider
+        for _v in _GOOGLE_OAUTH_VENDORS:
+            _providers_pkg.VENDORS.setdefault(_v, "gemini")
+        _providers_pkg.get_provider = _patched_get_provider
+        _session_mod.get_provider = _patched_get_provider
+        if hasattr(_resolve_mod, "get_provider"):
+            _resolve_mod.get_provider = _patched_get_provider
+        if hasattr(_cli_mod, "get_provider"):
+            _cli_mod.get_provider = _patched_get_provider
+        if hasattr(_cli_mod, "_key_vendor"):
+            _cli_mod._key_vendor = _patched_key_vendor
+        if hasattr(_session_mod.Session, "require_key"):
+            _session_mod.Session.require_key = _patched_require_key  # type: ignore[method-assign]
+
+        _oai_resp_mod.OpenAIResponses.coordinate_space = NORM1000  # type: ignore[attr-defined]
+        _oai_comp_mod.model_space = _patched_model_space  # type: ignore[attr-defined]
     if "spacedive_bridge" in sys.modules:
         sys.modules["spacedive_bridge"].parse_line = _patched_parse_line  # type: ignore[attr-defined]
 
@@ -4988,6 +5679,8 @@ def apply() -> bool:
     _dispatch_mod.SessionBrain._turn = _patched_session_brain_turn
     _dispatch_mod.SessionBrain._dispatch = _patched_session_brain_dispatch
     _loop_mod.Brain._plan = _patched_brain_plan
+    if hasattr(_loop_mod.Brain, "_verify_done"):
+        _loop_mod.Brain._verify_done = _patched_brain_verify_done
     _loop_mod.Brain._not_run = _patched_brain_not_run
     _loop_mod.Brain._focused = _patched_brain_focused
     _loop_mod.Brain._hit = _patched_brain_hit

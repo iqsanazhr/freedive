@@ -10,14 +10,20 @@ audio transcription request so standby memory overhead is ~0 MB.
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
 import sys
 from typing import Any
+import urllib.request
 import wave
 
 MODEL_ROOT = r"D:\VoiceStudio\runtime\VoiceStudio\models\models--csukuangfj--sherpa-onnx-whisper-tiny\snapshots"
+GEMINI_STT_URL = (
+    "https://generativelanguage.googleapis.com/v1beta/models/"
+    "gemini-3.5-flash-lite:generateContent"
+)
 
 HALLUCINATION_PATTERNS = re.compile(
     r"^(\[.*?\]|\(.*?\)|terima kasih\.?|thank you\.?|subtitle.*|you)$",
@@ -78,9 +84,109 @@ def get_or_load_recognizer() -> Any:
     return _RECOGNIZER
 
 
-def transcribe_wav(wav_path: str) -> str:
+def _read_stt_api_key() -> str:
+    for name in ("SPACEDIVE_TTS_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"):
+        v = os.environ.get(name, "").strip()
+        if v:
+            return v
+    if os.name == "nt":
+        try:
+            import winreg
+
+            for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+                sub = (
+                    "Environment"
+                    if root == winreg.HKEY_CURRENT_USER
+                    else r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"
+                )
+                try:
+                    with winreg.OpenKey(root, sub) as k:
+                        for name in ("SPACEDIVE_TTS_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"):
+                            try:
+                                val, _ = winreg.QueryValueEx(k, name)
+                                if isinstance(val, str) and val.strip():
+                                    return val.strip()
+                            except OSError:
+                                pass
+                except OSError:
+                    pass
+        except Exception:
+            pass
+    return ""
+
+
+def _wav_has_speech(wav_path: str) -> bool:
+    if not wav_path or not os.path.isfile(wav_path):
+        return False
+    import numpy as np
+
+    with wave.open(wav_path, "rb") as wf:
+        rate = wf.getframerate()
+        nframes = wf.getnframes()
+        if nframes < int(rate * 0.22):
+            return False
+        raw = wf.readframes(nframes)
+    pcm = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+    return float(np.max(np.abs(pcm))) >= 0.015
+
+
+def transcribe_wav_gemini(wav_path: str) -> str:
+    api_key = _read_stt_api_key()
+    if not api_key or not _wav_has_speech(wav_path):
+        return ""
+    with open(wav_path, "rb") as f:
+        wav_b64 = base64.b64encode(f.read()).decode("ascii")
+    payload = {
+        "contents": [
+            {
+                "role": "user",
+                "parts": [
+                    {"inlineData": {"mimeType": "audio/wav", "data": wav_b64}},
+                    {
+                        "text": (
+                            "Transkripsikan ucapan manusia pada audio ini secara persis kata demi kata dalam bahasa aslinya "
+                            "(Bahasa Indonesia / Inggris / istilah teknis komputer). "
+                            "Jika hanya noise/hening tanpa ucapan jelas, balas kosong. "
+                            "Balas HANYA teks transkrip tanpa tanda kutip atau penjelasan."
+                        )
+                    },
+                ],
+            }
+        ],
+        "generationConfig": {
+            "temperature": 0.0,
+            "maxOutputTokens": 160,
+            "thinkingConfig": {"thinkingLevel": "minimal"},
+        },
+    }
+    req = urllib.request.Request(
+        f"{GEMINI_STT_URL}?key={api_key}",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=12) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+    txt = "".join(str(p.get("text", "")) for p in parts if isinstance(p, dict) and not p.get("thought")).strip()
+    txt = re.sub(r"\s+", " ", txt).strip('"\' ')
+    if not txt or HALLUCINATION_PATTERNS.match(txt):
+        return ""
+    return txt
+
+
+def transcribe_wav(wav_path: str, *, use_gemini: bool = False) -> str:
     if not wav_path or not os.path.isfile(wav_path):
         return ""
+    if use_gemini:
+        try:
+            g_txt = transcribe_wav_gemini(wav_path)
+            if g_txt:
+                return g_txt
+            if not _wav_has_speech(wav_path):
+                return ""
+        except Exception:
+            pass
     rec = get_or_load_recognizer()
     if rec is None:
         return ""
@@ -122,23 +228,28 @@ def main() -> int:
         if not line or not line.startswith("{"):
             continue
         try:
+            import time as _t
+
             req = json.loads(line)
             wav_path = str(req.get("wav", ""))
             seq = int(req.get("seq", 0))
             is_final = bool(req.get("final", False))
-            text = transcribe_wav(wav_path)
-            if text:
-                ev_name = "you_stt" if is_final else "you_partial"
-                out = {
-                    "ev": ev_name,
-                    "seq": seq,
-                    "text": text,
-                    "final": is_final,
-                }
-                sys.stdout.write(json.dumps(out, ensure_ascii=False) + "\n")
-                sys.stdout.flush()
-        except Exception:
-            pass
+            t0 = _t.perf_counter()
+            text = transcribe_wav(wav_path, use_gemini=is_final)
+            elapsed_ms = round((_t.perf_counter() - t0) * 1000.0, 1)
+            ev_name = "you_stt" if is_final else "you_partial"
+            out = {
+                "ev": ev_name,
+                "seq": seq,
+                "text": text,
+                "final": is_final,
+                "ms": elapsed_ms,
+            }
+            sys.stdout.write(json.dumps(out, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+        except Exception as exc:
+            sys.stdout.write(json.dumps({"ev": "you_stt", "seq": 0, "text": "", "final": True, "error": str(exc)}) + "\n")
+            sys.stdout.flush()
     return 0
 
 

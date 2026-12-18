@@ -58,6 +58,23 @@
   </tr>
 </table>
 
+### Live TradingView Precision Charting Showcase (`GOLD 4H` Supply/Demand & Risk/Reward Setup)
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="assets/showcase/tradingview-supply-demand-demo-v06.gif" alt="Spacedive Live Autonomous TradingView GOLD 4H Supply and Demand Zone Mapping (3.2x Speed)" width="100%">
+      <br>
+      <sub><b>1. Autonomous Supply &amp; Demand Mapping (<code>mode="drive"</code>, 3.2× playback):</b> Natural-language command from the <code>Alt+Space</code> Control Center → reads the live <code>GOLD 4H</code> chart, selects TradingView's Rectangle CAD tool via UIA/toolbar inspection, draws the red Supply zone (<code>3,781–3,834</code>) and green Demand zone (<code>3,500–3,560</code>) with zero chart panning, and switches zone fill color autonomously.</sub>
+    </td>
+    <td width="50%" valign="top">
+      <img src="assets/showcase/tradingview-entry-rr-demo-v06.gif" alt="Spacedive Live Autonomous TradingView GOLD 4H Long Position Entry and Risk/Reward Calibration (2.8x Speed)" width="100%">
+      <br>
+      <sub><b>2. Autonomous Entry &amp; Risk/Reward Placement (<code>mode="drive"</code>, 2.8× playback):</b> Analyzes the mapped Demand zone directly on screen, selects TradingView's <code>Long Position</code> tool, plots entry near <code>3,550</code>, and calibrates Take Profit (<code>3,773</code>) and Stop Loss (<code>3,469</code>) to a clean <b><code>2.75</code> Risk/Reward</b> setup under <code>SafetyGate</code> observation.</sub>
+    </td>
+  </tr>
+</table>
+
 ---
 
 ## Live Windows 11 Build 26300 Empirical Benchmarks

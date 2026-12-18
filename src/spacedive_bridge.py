@@ -444,6 +444,7 @@ def _fallback_build_strip_jpeg(
     strip.save(buf, format="JPEG", quality=jpeg_quality)
     return base64.b64encode(buf.getvalue()).decode("ascii"), {
         "crop_frame": [x0, y0, x1 - x0, y1 - y0],
+        "crop_origin_frame": [x0, y0],
         "panel_size": [pw, ph],
         "show_grid": show_grid,
     }
@@ -1559,6 +1560,7 @@ _APP_PROC_HINTS: dict[str, tuple[str, ...]] = {
     "notepad": ("notepad",),
     "calculator": ("calculatorapp", "calc"),
     "calc": ("calculatorapp", "calc"),
+    "kalkulator": ("calculatorapp", "calc"),
     "chrome": ("chrome",),
     "google chrome": ("chrome",),
     "edge": ("msedge",),
@@ -1577,6 +1579,290 @@ _APP_PROC_HINTS: dict[str, tuple[str, ...]] = {
     "whatsapp": ("whatsapp",),
 }
 
+_DWMAPI: Any = None
+_UIA_CALC_TLS = threading.local()
+_CALC_DISPLAY_PREFIX_RE = re.compile(
+    r"^(?:display\s+is|tampilan\s+adalah|hasil\s+adalah|anzeige\s+ist|l'affichage\s+est|la\s+pantalla\s+muestra)\s+",
+    re.I,
+)
+_BIDI_STRIP_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]")
+
+
+class _ComGuid(ctypes.Structure):
+    _fields_ = [
+        ("Data1", ctypes.c_uint32),
+        ("Data2", ctypes.c_uint16),
+        ("Data3", ctypes.c_uint16),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+
+class _ComVariant(ctypes.Structure):
+    _fields_ = [
+        ("vt", ctypes.c_ushort),
+        ("wReserved1", ctypes.c_ushort),
+        ("wReserved2", ctypes.c_ushort),
+        ("wReserved3", ctypes.c_ushort),
+        ("llVal", ctypes.c_void_p),
+        ("pad", ctypes.c_void_p),
+    ]
+
+
+def _is_hwnd_dwm_cloaked(hwnd: int) -> bool:
+    """Return True when a Win11 UWP `ApplicationFrameWindow` is DWM-cloaked (suspended/closed in background)."""
+    global _DWMAPI
+    if not hwnd or sys.platform != "win32":
+        return False
+    try:
+        if _DWMAPI is None:
+            dwm = ctypes.WinDLL("dwmapi", use_last_error=True)
+            dwm.DwmGetWindowAttribute.argtypes = [
+                wintypes.HWND,
+                wintypes.DWORD,
+                ctypes.c_void_p,
+                wintypes.DWORD,
+            ]
+            dwm.DwmGetWindowAttribute.restype = ctypes.c_long
+            _DWMAPI = dwm
+        cloaked = wintypes.DWORD(0)
+        hr = _DWMAPI.DwmGetWindowAttribute(
+            wintypes.HWND(int(hwnd)),
+            14,  # DWMWA_CLOAKED
+            ctypes.byref(cloaked),
+            ctypes.sizeof(cloaked),
+        )
+        return hr == 0 and int(cloaked.value) != 0
+    except Exception:
+        return False
+
+
+def clean_calculator_display_text(raw_name: str) -> tuple[str, int | float | None]:
+    """Strip localized prefixes ('Display is 8,680' / 'Tampilan adalah 8.680') & bidi marks -> ('8,680', 8680)."""
+    cleaned = _BIDI_STRIP_RE.sub("", str(raw_name or "")).strip()
+    cleaned = _CALC_DISPLAY_PREFIX_RE.sub("", cleaned).strip()
+    num_val: int | float | None = None
+    if cleaned:
+        norm_num = cleaned.replace(",", "").replace(" ", "")
+        if re.fullmatch(r"[-+]?\d+", norm_num):
+            with suppress(ValueError):
+                num_val = int(norm_num)
+        elif re.fullmatch(r"[-+]?\d*\.\d+(?:[eE][-+]?\d+)?", norm_num):
+            with suppress(ValueError):
+                f_v = float(norm_num)
+                num_val = int(f_v) if f_v.is_integer() else f_v
+    return cleaned, num_val
+
+
+def read_calculator_results_uia(calc_hwnd: int) -> tuple[str, str, float]:
+    """Read `AutomationId == 'CalculatorResults'` directly via Native COM `CUIAutomation8` in `<2.5ms` warm.
+    Returns `(clean_result, raw_uia_name, elapsed_ms)`."""
+    t0 = time.perf_counter()
+    if not calc_hwnd or sys.platform != "win32":
+        return "", "", 0.0
+    try:
+        ole32 = getattr(_UIA_CALC_TLS, "ole32", None)
+        oleaut32 = getattr(_UIA_CALC_TLS, "oleaut32", None)
+        uia_ptr = getattr(_UIA_CALC_TLS, "uia_ptr", None)
+        cond_ptr = getattr(_UIA_CALC_TLS, "cond_ptr", None)
+        if uia_ptr is None or cond_ptr is None:
+            ole32 = ctypes.WinDLL("ole32")
+            oleaut32 = ctypes.WinDLL("oleaut32")
+            ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+            ole32.CoInitializeEx.restype = ctypes.c_long
+            ole32.CoCreateInstance.argtypes = [
+                ctypes.POINTER(_ComGuid),
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.POINTER(_ComGuid),
+                ctypes.POINTER(ctypes.c_void_p),
+            ]
+            ole32.CoCreateInstance.restype = ctypes.c_long
+            oleaut32.SysAllocString.argtypes = [ctypes.c_wchar_p]
+            oleaut32.SysAllocString.restype = ctypes.c_void_p
+            oleaut32.SysFreeString.argtypes = [ctypes.c_void_p]
+            oleaut32.SysStringLen.argtypes = [ctypes.c_void_p]
+            oleaut32.SysStringLen.restype = ctypes.c_uint
+
+            ole32.CoInitializeEx(None, 0)
+            iid_uia = _ComGuid(
+                0x30CBE57D,
+                0xD9D0,
+                0x452A,
+                (ctypes.c_ubyte * 8)(0xAB, 0x13, 0x7A, 0xC5, 0xAC, 0x48, 0x25, 0xEE),
+            )
+            uia_box = ctypes.c_void_p()
+            for clsid_cand in (
+                # CLSID_CUIAutomation8 (Win8/10/11)
+                _ComGuid(0xE22AD333, 0xB25F, 0x460C, (ctypes.c_ubyte * 8)(0x83, 0xD0, 0x05, 0x81, 0x10, 0x73, 0x95, 0xC9)),
+                # CLSID_CUIAutomation fallback
+                _ComGuid(0xFF48DBA4, 0x60EF, 0x4201, (ctypes.c_ubyte * 8)(0xAA, 0x87, 0x54, 0x10, 0x3E, 0xEF, 0x59, 0x4E)),
+            ):
+                if ole32.CoCreateInstance(ctypes.byref(clsid_cand), None, 1, ctypes.byref(iid_uia), ctypes.byref(uia_box)) == 0 and uia_box.value:
+                    break
+            if not uia_box.value:
+                return "", "", (time.perf_counter() - t0) * 1000.0
+
+            vtbl = ctypes.cast(ctypes.cast(uia_box, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
+            create_prop_cond = ctypes.WINFUNCTYPE(
+                ctypes.c_long,
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.POINTER(_ComVariant),
+                ctypes.POINTER(ctypes.c_void_p),
+            )(vtbl[23])
+            b_aid = oleaut32.SysAllocString("CalculatorResults")
+            var = _ComVariant(8, 0, 0, 0, b_aid, None)  # VT_BSTR = 8
+            cond_box = ctypes.c_void_p()
+            hr_c = create_prop_cond(uia_box, 30011, ctypes.byref(var), ctypes.byref(cond_box))  # UIA_AutomationIdPropertyId = 30011
+            if b_aid:
+                oleaut32.SysFreeString(b_aid)
+            if hr_c != 0 or not cond_box.value:
+                return "", "", (time.perf_counter() - t0) * 1000.0
+
+            _UIA_CALC_TLS.ole32 = ole32
+            _UIA_CALC_TLS.oleaut32 = oleaut32
+            _UIA_CALC_TLS.uia_ptr = uia_box
+            _UIA_CALC_TLS.cond_ptr = cond_box
+            uia_ptr = uia_box
+            cond_ptr = cond_box
+
+        vtbl_u = ctypes.cast(ctypes.cast(uia_ptr, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
+        el_from_handle = ctypes.WINFUNCTYPE(
+            ctypes.c_long,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p),
+        )(vtbl_u[6])
+
+        # Check root ApplicationFrameWindow first, plus child Windows.UI.Core.CoreWindow if hosted
+        u32, _ = _win32_apis()
+        cand_hwnds = [int(calc_hwnd)]
+        core_child = int(u32.FindWindowExW(wintypes.HWND(int(calc_hwnd)), None, "Windows.UI.Core.CoreWindow", None) or 0)
+        if core_child and core_child not in cand_hwnds:
+            cand_hwnds.insert(0, core_child)
+
+        for h_cand in cand_hwnds:
+            root_el = ctypes.c_void_p()
+            if el_from_handle(uia_ptr, ctypes.c_void_p(h_cand), ctypes.byref(root_el)) != 0 or not root_el.value:
+                continue
+            root_vtbl = ctypes.cast(ctypes.cast(root_el, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
+            release_root = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(root_vtbl[2])
+            find_first = ctypes.WINFUNCTYPE(
+                ctypes.c_long,
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_void_p),
+            )(root_vtbl[5])
+            found_el = ctypes.c_void_p()
+            try:
+                hr_f = find_first(root_el, 4, cond_ptr, ctypes.byref(found_el))  # TreeScope_Descendants = 4
+                if hr_f == 0 and found_el.value:
+                    f_vtbl = ctypes.cast(ctypes.cast(found_el, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
+                    release_found = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(f_vtbl[2])
+                    get_name = ctypes.WINFUNCTYPE(
+                        ctypes.c_long,
+                        ctypes.c_void_p,
+                        ctypes.POINTER(ctypes.c_void_p),
+                    )(f_vtbl[23])
+                    bstr = ctypes.c_void_p()
+                    try:
+                        if get_name(found_el, ctypes.byref(bstr)) == 0 and bstr.value:
+                            raw_txt = ctypes.wstring_at(bstr, oleaut32.SysStringLen(bstr))
+                            clean_txt, _ = clean_calculator_display_text(raw_txt)
+                            return clean_txt, raw_txt, (time.perf_counter() - t0) * 1000.0
+                    finally:
+                        if bstr.value:
+                            oleaut32.SysFreeString(bstr)
+                        release_found(found_el)
+            finally:
+                release_root(root_el)
+    except Exception:
+        pass
+    return "", "", (time.perf_counter() - t0) * 1000.0
+
+
+def _find_visible_calculator_hwnd() -> tuple[int, str]:
+    """Find an uncloaked, visible Windows 11 Calculator top-level HWND (`Calculator` / `Kalkulator` / `CalculatorApp`)."""
+    u32, k32 = _win32_apis()
+    u32.FindWindowExW.argtypes = [wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR]
+    u32.FindWindowExW.restype = wintypes.HWND
+    found_hwnd = 0
+    found_title = ""
+    own_pid = os.getpid()
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def _cb(hwnd: int, _lp: int) -> bool:
+        nonlocal found_hwnd, found_title
+        if not u32.IsWindowVisible(hwnd) or _is_hwnd_dwm_cloaked(hwnd):
+            return True
+        title = _hwnd_title(u32, hwnd)
+        if not title:
+            return True
+        pid, pname, fpath = _hwnd_proc_info(u32, k32, hwnd)
+        if pid == own_pid or _is_spacedive_own_process(pname, fpath):
+            return True
+        plow = pname.lower()
+        tlow = title.strip().lower()
+        cls_low = _hwnd_class(u32, hwnd).lower()
+        is_calc = plow in ("calculatorapp", "calc", "win32calc")
+        if not is_calc and cls_low == "applicationframewindow":
+            if tlow in ("calculator", "kalkulator") or tlow.startswith(("calculator ", "kalkulator ")):
+                is_calc = True
+            else:
+                core_h = int(u32.FindWindowExW(hwnd, None, "Windows.UI.Core.CoreWindow", None) or 0)
+                if core_h:
+                    _, core_pname, _ = _hwnd_proc_info(u32, k32, core_h)
+                    if core_pname.lower() in ("calculatorapp", "calc"):
+                        is_calc = True
+        if is_calc:
+            found_hwnd = int(hwnd)
+            found_title = title
+            return False
+        return True
+
+    u32.EnumWindows(_cb, 0)
+    return found_hwnd, found_title
+
+
+def _activate_hwnd_reliable(hwnd: int) -> bool:
+    """Restore (if iconic) and reliably bring `hwnd` (including UWP `CoreWindow` child) to foreground."""
+    if not hwnd or sys.platform != "win32":
+        return False
+    SW_RESTORE = 9
+    try:
+        u32, k32 = _win32_apis()
+        u32.FindWindowExW.argtypes = [wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR]
+        u32.FindWindowExW.restype = wintypes.HWND
+        if u32.IsIconic(hwnd):
+            u32.ShowWindow(hwnd, SW_RESTORE)
+        fg = int(u32.GetForegroundWindow() or 0)
+        if fg != hwnd:
+            u32.SetForegroundWindow(hwnd)
+            if int(u32.GetForegroundWindow() or 0) != hwnd:
+                cur_tid = int(k32.GetCurrentThreadId() or 0)
+                fg_tid = int(u32.GetWindowThreadProcessId(fg, None) or 0) if fg else 0
+                tgt_tid = int(u32.GetWindowThreadProcessId(hwnd, None) or 0)
+                att_fg = False
+                att_tgt = False
+                try:
+                    if cur_tid and fg_tid and cur_tid != fg_tid:
+                        att_fg = bool(u32.AttachThreadInput(cur_tid, fg_tid, True))
+                    if cur_tid and tgt_tid and cur_tid != tgt_tid and tgt_tid != fg_tid:
+                        att_tgt = bool(u32.AttachThreadInput(cur_tid, tgt_tid, True))
+                    u32.BringWindowToTop(hwnd)
+                    u32.SetForegroundWindow(hwnd)
+                finally:
+                    if att_tgt:
+                        with suppress(Exception):
+                            u32.AttachThreadInput(cur_tid, tgt_tid, False)
+                    if att_fg:
+                        with suppress(Exception):
+                            u32.AttachThreadInput(cur_tid, fg_tid, False)
+        return int(u32.GetForegroundWindow() or 0) == int(hwnd)
+    except Exception:
+        return False
+
 
 def _find_existing_window(query: str, *, activate: bool) -> tuple[int, str]:
     """Find a visible top-level window matching `query`; only bring to foreground when `activate=True`."""
@@ -1593,7 +1879,7 @@ def _find_existing_window(query: str, *, activate: bool) -> tuple[int, str]:
     @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     def _enum_cb(hwnd: int, _lparam: int) -> bool:
         nonlocal matched_hwnd, matched_title
-        if not u32.IsWindowVisible(hwnd):
+        if not u32.IsWindowVisible(hwnd) or _is_hwnd_dwm_cloaked(hwnd):
             return True
         title = _hwnd_title(u32, hwnd)
         if not title:
@@ -2713,6 +2999,7 @@ class SpacediveSessionBridge:
         self._active_temporal_echo: dict[str, Any] | None = None
         self._last_canvas_roi_frame: tuple[int, int, int, int] | None = None
         self.last_menu_items_by_n: dict[int, dict[str, Any]] = {}
+        self._pending_confirm_id: str = ""
 
     def wake_capture(self, duration_s: float = 12.0) -> None:
         if self.capturer is not None:
@@ -2946,11 +3233,11 @@ class SpacediveSessionBridge:
         finally:
             self._actively_driving_cursor = False
 
-    async def send_ws(self, kind: str, **data: Any) -> None:
+    async def send_ws(self, msg_type: str, /, **data: Any) -> None:
         if self.ws is None:
             return
         msg = {
-            "type": kind,
+            "type": msg_type,
             "id": f"c_{int(self.clock.now() * 1000)}",
             "ts": self.clock.now(),
             "data": data,
@@ -4333,6 +4620,28 @@ class SpacediveSessionBridge:
                 diff_info=diff_info,
                 show_grid=show_grid,
             )
+            crop_f = s_meta.get("crop_frame") if isinstance(s_meta, dict) else None
+            if isinstance(crop_f, (list, tuple)) and len(crop_f) >= 4:
+                ox, oy, cw_c, ch_c = int(crop_f[0]), int(crop_f[1]), int(crop_f[2]), int(crop_f[3])
+            else:
+                ox, oy, cw_c, ch_c = 0, 0, fw, fh
+            is_cropped_roi = ox != 0 or oy != 0 or cw_c != fw or ch_c != fh
+            if isinstance(s_meta, dict):
+                s_meta["crop_origin_frame"] = [ox, oy]
+                s_meta["is_cropped_roi"] = is_cropped_roi
+            diff_info["crop_origin_frame"] = [ox, oy]
+            diff_info["frame_size"] = [fw, fh]
+            diff_info["is_cropped_roi"] = is_cropped_roi
+            base_guidance = str(diff_info.get("guidance") or "").strip()
+            if show_grid:
+                coord_reminder = (
+                    f"Cropped AFTER panel crop_origin_frame=[{ox},{oy}]; X=/Y= grid labels are already in full-frame "
+                    f"({fw}x{fh}) coordinates — for UI buttons always use spacedive_point or #N rather than raw pixel clicks."
+                    if is_cropped_roi
+                    else f"X=/Y= grid labels are in full-frame ({fw}x{fh}) coordinates; for UI buttons always use spacedive_point or #N rather than raw pixel clicks."
+                )
+                if "crop_origin_frame" not in base_guidance and "spacedive_point" not in base_guidance:
+                    diff_info["guidance"] = f"{base_guidance} ({coord_reminder})".strip()
             if eff_roi is not None and pts is not None:
                 self._last_canvas_roi_frame = eff_roi
             return diff_info, jpeg_b64, s_meta
@@ -6028,6 +6337,141 @@ class SpacediveSessionBridge:
             det = ("Preview • " if resp.get("preview") else "") + (addr or action.capitalize())
             emit_ui("os_toast", icon="office", title=f"{app_lbl} {action.capitalize()}"[:40], detail=det[:64])
 
+        elif domain == "app" and action == "calculate":
+            expr_s = str(resp.get("expression") or value or "").strip()
+            res_s = str(resp.get("result") or "").strip()
+            if expr_s and res_s:
+                emit_ui("os_toast", icon="app", title="Calculator", detail=f"{expr_s} = {res_s}"[:72])
+
+    async def _exec_app_calculate(
+        self,
+        raw_expr: str,
+        *,
+        target: str = "",
+        eff_mode: str = "drive",
+    ) -> dict[str, Any]:
+        """Atomic Windows 11 Calculator Fast-Path:
+        Launches/focuses `CalculatorApp.exe` if needed, injects `Escape` + full VirtualKey expression + `Enter`
+        in ONE atomic burst (`<25-40ms` keystroke burst, zero per-button thinking!), and verifies the exact
+        displayed answer via UIA `AutomationId == 'CalculatorResults'` in `<5ms`."""
+        t_start = time.perf_counter()
+        expr_candidate = (raw_expr or "").strip()
+        if not expr_candidate and target and target.lower() not in ("calculator", "kalkulator", "calc"):
+            expr_candidate = target.strip()
+        norm_expr = spacedive_win_patch.normalize_calculator_expression(expr_candidate, require_operator=False)
+        if not norm_expr:
+            return {
+                "ok": False,
+                "domain": "app",
+                "action": "calculate",
+                "error": f"invalid_calculator_expression:{expr_candidate[:64]}",
+            }
+
+        if eff_mode in ("guide", "dry-run"):
+            return {
+                "ok": True,
+                "domain": "app",
+                "action": "calculate",
+                "mode": eff_mode,
+                "dry_run": True,
+                "expression": norm_expr,
+                "summary": f"Preview Calculator: {norm_expr}",
+            }
+
+        calc_hwnd, calc_title = await asyncio.to_thread(_find_visible_calculator_hwnd)
+        launched_new = False
+        if calc_hwnd <= 0:
+            launched_new = True
+            err_open = await asyncio.to_thread(open_windows_app, "calculator:", activate_existing=True)
+            if err_open is not None:
+                err_open = await asyncio.to_thread(open_windows_app, "Calculator", activate_existing=True)
+            if err_open is not None:
+                return {"ok": False, "domain": "app", "action": "calculate", "error": err_open}
+            deadline = time.monotonic() + 4.0
+            while time.monotonic() < deadline:
+                await asyncio.sleep(0.035)
+                calc_hwnd, calc_title = await asyncio.to_thread(_find_visible_calculator_hwnd)
+                if calc_hwnd > 0:
+                    pre_clean, pre_raw, _ = await asyncio.to_thread(read_calculator_results_uia, calc_hwnd)
+                    if pre_raw:
+                        break
+            if calc_hwnd <= 0:
+                return {"ok": False, "domain": "app", "action": "calculate", "error": "calculator_window_not_found"}
+
+        async with self._cmd_lock:
+            focused_ok = await asyncio.to_thread(_activate_hwnd_reliable, calc_hwnd)
+            if not focused_ok:
+                await asyncio.sleep(0.025)
+                await asyncio.to_thread(_activate_hwnd_reliable, calc_hwnd)
+            if launched_new:
+                await asyncio.sleep(0.030)
+
+            t_burst0 = time.perf_counter()
+
+            def _send_atomic_calculator_vks() -> None:
+                # 1. Clear both Entry (CE) and Memory/Accumulator (C) cleanly via double VK_ESCAPE
+                esc_pair = [*self.live_backend._vk_inputs(0x1B, up=False), *self.live_backend._vk_inputs(0x1B, up=True)]
+                self.live_backend._dispatch(esc_pair)
+                time.sleep(0.002)
+                self.live_backend._dispatch(esc_pair)
+                time.sleep(0.004)
+                # 2. Stream exact VirtualKey accelerators for every digit/operator in FIFO order
+                vk_map = spacedive_win_patch._CALC_CHAR_VK_CHORDS
+                for ch in norm_expr:
+                    spec = vk_map.get(ch)
+                    if spec is None:
+                        continue
+                    vk_code, need_shift = spec
+                    ev_list = []
+                    if need_shift:
+                        ev_list.extend(self.live_backend._vk_inputs(0x10, up=False))
+                    ev_list.extend(self.live_backend._vk_inputs(vk_code, up=False))
+                    ev_list.extend(self.live_backend._vk_inputs(vk_code, up=True))
+                    if need_shift:
+                        ev_list.extend(self.live_backend._vk_inputs(0x10, up=True))
+                    self.live_backend._dispatch(ev_list)
+                    time.sleep(0.0018)
+                # 3. Evaluate immediately via VK_RETURN
+                enter_pair = [*self.live_backend._vk_inputs(0x0D, up=False), *self.live_backend._vk_inputs(0x0D, up=True)]
+                self.live_backend._dispatch(enter_pair)
+
+            try:
+                await asyncio.to_thread(_send_atomic_calculator_vks)
+            except OSError:
+                return {"ok": False, "domain": "app", "action": "calculate", "error": "uipi_elevated_window"}
+            burst_ms = (time.perf_counter() - t_burst0) * 1000.0
+
+            # Allow XAML dispatcher 12ms to commit evaluation to `CalculatorResults`, then read UIA (<2.5ms)
+            await asyncio.sleep(0.012)
+            clean_res, raw_uia, uia_ms = await asyncio.to_thread(read_calculator_results_uia, calc_hwnd)
+            # If XAML is still updating on a cold window, poll briefly (up to 6 x 15ms)
+            expected_nonzero = any(c in norm_expr for c in "123456789") and norm_expr not in ("0", "0+0", "0-0")
+            for _ in range(6):
+                if raw_uia and (not expected_nonzero or clean_res not in ("", "0")):
+                    break
+                await asyncio.sleep(0.015)
+                clean_res, raw_uia, uia_ms = await asyncio.to_thread(read_calculator_results_uia, calc_hwnd)
+
+        _, num_val = clean_calculator_display_text(raw_uia or clean_res)
+        total_ms = (time.perf_counter() - t_start) * 1000.0
+        return {
+            "ok": bool(clean_res or raw_uia),
+            "domain": "app",
+            "action": "calculate",
+            "hwnd": int(calc_hwnd),
+            "window": spacedive_win_patch.sanitize_untrusted_uia_text(calc_title or "Calculator", max_len=80),
+            "launched": launched_new,
+            "expression": norm_expr,
+            "result": clean_res,
+            "result_numeric": num_val,
+            "raw_uia_display": spacedive_win_patch.sanitize_untrusted_uia_text(raw_uia, max_len=120),
+            "burst_ms": round(burst_ms, 2),
+            "uia_read_ms": round(uia_ms, 2),
+            "elapsed_ms": round(total_ms, 1),
+            "summary": f"{norm_expr} = {clean_res}" if clean_res else norm_expr,
+            **({} if (clean_res or raw_uia) else {"error": "calculator_uia_results_empty"}),
+        }
+
     async def handle_os_call(self, d: dict[str, Any]) -> None:
         """Execute WebSocket `os.call` across `canvas` (Python 120Hz) and 7 native C# `SpacediveOsBridge` domains."""
         req_id = str(d.get("req_id", ""))
@@ -6065,6 +6509,9 @@ class SpacediveSessionBridge:
                     res = await self._exec_canvas_capcut_action(target, value, amount, eff_mode)
                 else:
                     res = {"ok": False, "domain": "canvas", "action": action, "error": f"unknown_canvas_action:{action}"}
+            elif domain in ("app", "apps") and action in ("calculate", "calc", "eval"):
+                res = await self._exec_app_calculate(value, target=target, eff_mode=eff_mode)
+                self._maybe_emit_os_toast("app", "calculate", target, target2, value, amount, res)
             else:
                 is_office_preview = domain == "office" and action == "write" and eff_mode in ("guide", "dry-run")
                 uia_action = "read" if is_office_preview else action
@@ -6302,6 +6749,8 @@ class SpacediveSessionBridge:
                             elif kind == "task.updated":
                                 st = str(d.get("state", ""))
                                 self.task_active = st in ("active", "running", "queued")
+                                if not self.task_active:
+                                    self._pending_confirm_id = ""
                                 if self.task_active:
                                     self.wake_capture(14.0)
                                 emit_ui(
@@ -6321,6 +6770,14 @@ class SpacediveSessionBridge:
                                     gx, gy = Mapping.for_frame(frame_now).to_global(float(tgt["x"]), float(tgt["y"]))
                                     emit_ui("fly", x=gx, y=gy, ripple=False, hold_s=0.45, summary="Safety check...")
                             elif kind == "computer.safety.finished":
+                                if self._pending_confirm_id or d.get("confirm_id"):
+                                    resolved_cid = str(d.get("confirm_id") or self._pending_confirm_id or "")
+                                    self._pending_confirm_id = ""
+                                    emit_ui(
+                                        "confirm_resolved",
+                                        confirm_id=resolved_cid,
+                                        approved=not bool(d.get("withdrawn")),
+                                    )
                                 if d.get("withdrawn") is True:
                                     cx, cy = _safe_cursor_position() or self.last_tip
                                     emit_ui("fly", x=cx + 24.0, y=cy + 20.0, ripple=False, hold_s=0.2, summary="")
@@ -6373,9 +6830,11 @@ class SpacediveSessionBridge:
                                         ttl_ms=d.get("ttl_ms", 1800),
                                     )
                             elif kind == "confirm.request":
+                                cid_req = str(d.get("confirm_id", ""))
+                                self._pending_confirm_id = cid_req
                                 emit_ui(
                                     "confirm",
-                                    confirm_id=d.get("confirm_id", ""),
+                                    confirm_id=cid_req,
                                     summary=d.get("summary", "Confirm action"),
                                     countdown_s=float(d.get("countdown_s", 60)),
                                 )
@@ -6394,6 +6853,7 @@ class SpacediveSessionBridge:
                     finally:
                         pump_task.cancel()
                         state_task.cancel()
+                        self._pending_confirm_id = ""
                         self.ws = None
             except asyncio.CancelledError:
                 raise
@@ -6523,6 +6983,11 @@ class SpacediveSessionBridge:
                     if ins_txt and self.ws is not None:
                         self.wake_capture(10.0)
                         await self.send_ws("answer.insert", text=ins_txt[:2000])
+                elif op == "set_provider":
+                    new_prov = str(cmd.get("provider", "")).strip()
+                    if new_prov:
+                        res = await control_call(self.port, "set_provider", provider=new_prov)
+                        emit_ui("provider", provider=str((res or {}).get("provider", new_prov)))
                 elif op == "set_mode":
                     new_mode = str(cmd.get("mode", "dry-run")).strip().lower()
                     if new_mode not in VALID_MODES:
@@ -6541,6 +7006,7 @@ class SpacediveSessionBridge:
                         emit_ui("mode", mode=self.mode)
                 elif op == "stop":
                     self.task_active = False
+                    self._pending_confirm_id = ""
                     with suppress(OSError):
                         self.live_executor.release_all()
                     await control_call(self.port, "stop")
@@ -6548,6 +7014,8 @@ class SpacediveSessionBridge:
                 elif op == "confirm":
                     cid = str(cmd.get("confirm_id", ""))
                     approved = bool(cmd.get("approved", False))
+                    if not cid or cid == self._pending_confirm_id:
+                        self._pending_confirm_id = ""
                     self.wake_capture(12.0)
                     await self.send_ws("confirm.reply", confirm_id=cid, approved=approved)
                 elif op == "set_takeover":

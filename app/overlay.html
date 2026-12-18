@@ -508,6 +508,33 @@
       body.dark-theme .ghost-btn:hover { background: rgba(255, 255, 255, 0.16); }
     }
     .ghost-btn:active { transform: scale(0.95); }
+    .confirm-approve-btn {
+      height: 28px;
+      padding: 0 10.5px 0 13px;
+      display: inline-flex;
+      align-items: center;
+      gap: 5.5px;
+    }
+    .confirm-kbd {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 16.5px;
+      height: 15.5px;
+      padding: 0 3.5px;
+      border-radius: 4.5px;
+      font-size: 10.2px;
+      font-weight: 650;
+      line-height: 1;
+      background: rgba(0, 0, 0, 0.065);
+      border: 0.5px solid rgba(0, 0, 0, 0.095);
+      color: rgba(29, 29, 31, 0.72);
+    }
+    body.dark-theme .confirm-kbd {
+      background: rgba(255, 255, 255, 0.14);
+      border-color: rgba(255, 255, 255, 0.20);
+      color: rgba(255, 255, 255, 0.86);
+    }
 
     /* Speech Bubble */
     #speechBubble {
@@ -632,6 +659,77 @@
     .alice-trailing-word {
       opacity: 0.48;
     }
+    .alice-caption-card.is-thinking {
+      padding: 11px 18px 12px;
+    }
+    .alice-thinking-row {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      min-height: 22px;
+    }
+    .alice-thinking-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5.5px;
+      height: 21px;
+      padding: 0 8.5px 0 7px;
+      border-radius: 999px;
+      background: rgba(0, 113, 227, 0.09);
+      border: 0.5px solid rgba(0, 113, 227, 0.16);
+      flex-shrink: 0;
+    }
+    body.dark-theme .alice-thinking-pill {
+      background: rgba(56, 189, 248, 0.14);
+      border-color: rgba(56, 189, 248, 0.24);
+    }
+    .alice-thinking-dots {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      height: 14px;
+      flex-shrink: 0;
+    }
+    .alice-thinking-dot {
+      width: 5px;
+      height: 5px;
+      border-radius: 50%;
+      background: currentColor;
+      opacity: 0.34;
+      transform: scale(0.76);
+      will-change: transform, opacity;
+      animation: aliceThinkingWave 1.16s cubic-bezier(0.37, 0, 0.63, 1) infinite;
+    }
+    .alice-thinking-dot:nth-child(2) {
+      animation-delay: 150ms;
+    }
+    .alice-thinking-dot:nth-child(3) {
+      animation-delay: 300ms;
+    }
+    @keyframes aliceThinkingWave {
+      0%, 80%, 100% {
+        opacity: 0.32;
+        transform: scale(0.76);
+      }
+      40% {
+        opacity: 1;
+        transform: scale(1.08);
+      }
+    }
+    .alice-thinking-label {
+      font-size: 13.4px;
+      font-weight: 560;
+      line-height: 1.32;
+      letter-spacing: -0.011em;
+      color: rgba(29, 29, 31, 0.80);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-width: 340px;
+    }
+    body.dark-theme .alice-thinking-label {
+      color: rgba(245, 245, 247, 0.84);
+    }
 
     /* Discreet Apple Mini-Dock Pill (Bottom-Right, cleanly above Windows 11 Taskbar!) */
     #miniDockPill {
@@ -688,6 +786,11 @@
       #edgeAura,
       #edgeAura.active {
         animation: none !important;
+      }
+      .alice-thinking-dot {
+        animation: none !important;
+        opacity: 0.78;
+        transform: none;
       }
       #edgeAura,
       .prism-thumb-btn,
@@ -767,7 +870,7 @@
     <span id="confirmHeldPill" class="confirm-held-pill"></span>
     <span class="hud-sep"></span>
     <button id="btnConfirmCancel" class="ghost-btn" type="button">Cancel</button>
-    <button id="btnConfirmApprove" class="prism-thumb-btn surface-btn" style="height:28px;padding:0 14px;" type="button">Dive</button>
+    <button id="btnConfirmApprove" class="prism-thumb-btn surface-btn confirm-approve-btn" type="button">Dive <span class="confirm-kbd" aria-hidden="true">↵</span></button>
   </div>
 
   <button id="miniDockPill" class="prism-capsule" type="button" title="Open Spacedive Menu (Alt+Space)">

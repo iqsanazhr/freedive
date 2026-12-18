@@ -9,11 +9,12 @@
  * - Tier A 0% CPU 120Hz Live DWM Thumbnail PiP for occluded background targets inside popoverWin.
  */
 
-const { app, BrowserWindow, Tray, Menu, globalShortcut, ipcMain, screen, desktopCapturer } = require("electron");
+const { app, BrowserWindow, Tray, Menu, globalShortcut, ipcMain, screen, desktopCapturer, shell } = require("electron");
 const { spawn } = require("child_process");
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
+const readline = require("readline");
 const { performance } = require("perf_hooks");
 const win32 = require("./win32");
 
@@ -30,10 +31,35 @@ const deskShotIdx = args.indexOf("--desktop-shot");
 const desktopShotPath = deskShotIdx >= 0 && args[deskShotIdx + 1] ? args[deskShotIdx + 1] : null;
 const isVerifyRun = Boolean(captureOutDir || desktopShotPath);
 
+function parseRecordCliPayload(argvList) {
+  const list = Array.isArray(argvList) ? argvList.map((x) => String(x || "")) : [];
+  const noReveal = list.includes("--no-reveal");
+  for (let i = 0; i < list.length; i++) {
+    const a = list[i];
+    if (a.startsWith("--record-start=")) {
+      const val = a.slice("--record-start=".length).trim();
+      return { recordOp: "start", outPath: val || "", noReveal };
+    }
+    if (a === "--record-start") {
+      const next = list[i + 1];
+      const val = next && !next.startsWith("--") ? next.trim() : "";
+      return { recordOp: "start", outPath: val, noReveal };
+    }
+    if (a === "--record-stop") {
+      return { recordOp: "stop", outPath: "", noReveal };
+    }
+  }
+  return null;
+}
+
+const cliRecordPayload = parseRecordCliPayload(args);
+
 if (isVerifyRun) {
   app.setPath("userData", path.join(os.tmpdir(), `spacedive-verify-${process.pid}`));
 } else {
-  const gotLock = app.requestSingleInstanceLock();
+  const gotLock = cliRecordPayload
+    ? app.requestSingleInstanceLock(cliRecordPayload)
+    : app.requestSingleInstanceLock();
   if (!gotLock) {
     app.quit();
     process.exit(0);
@@ -57,8 +83,55 @@ function resolveTrayIconPath() {
   return null;
 }
 const SETTINGS_PATH = path.join(ROOT_DIR, "spacedive_settings.json");
+const SPACEDIVE_TOML_PATH = path.join(os.homedir(), ".config", "spacedive", "config.toml");
+const MODEL_CHOICES = [
+  { id: "google-oauth:gemini-4-hydrogen-low", label: "Gemini 4 Hydrogen (Low) · Fast [Ultra]" },
+  { id: "google-oauth:gemini-4-hydrogen-medium", label: "Gemini 4 Hydrogen (Medium) [Ultra]" },
+  { id: "google-oauth:gemini-helium-low", label: "Gemini Helium (Low) [Ultra]" },
+  { id: "google-oauth:gemini-4-carbon-medium", label: "Gemini 4 Carbon (Medium) [Ultra]" },
+  { id: "google-oauth:gemini-4-neon-medium", label: "Gemini 4 Neon (Medium) · Reasoning [Ultra]" },
+  { id: "google-oauth:gemini-4-neon-high", label: "Gemini 4 Neon (High) · Deep [Ultra]" },
+  { id: "google-oauth:claude-sonnet-5-5-low", label: "Claude Sonnet 5.5 (Low) [Ultra]" },
+  { id: "google-oauth:claude-opus-5-5-low", label: "Claude Opus 5.5 (Low) [Ultra]" },
+  { id: "auto", label: "Auto (Hydrogen Fast + Neon Complex)" },
+  { id: "gemini:gemini-3.5-flash-lite", label: "Gemini 3.5 Flash Lite (API)" },
+  { id: "gemini:gemini-2.5-flash", label: "Gemini 2.5 Flash (API)" },
+  { id: "openai:gpt-6.1-sol", label: "GPT 6.1 Sol (OmniAI)" },
+];
+
+function readProviderFromConfigToml() {
+  try {
+    if (!fs.existsSync(SPACEDIVE_TOML_PATH)) return "";
+    const txt = fs.readFileSync(SPACEDIVE_TOML_PATH, "utf8");
+    const m = txt.match(/^\s*provider\s*=\s*"([^"]+)"/m);
+    return m && m[1] ? m[1].trim() : "";
+  } catch {
+    return "";
+  }
+}
+
+function syncModelToConfigToml(modelSpec) {
+  if (isVerifyRun) return;
+  try {
+    if (!fs.existsSync(SPACEDIVE_TOML_PATH)) return;
+    const effective = !modelSpec || modelSpec === "auto" ? "google-oauth:gemini-4-hydrogen-low" : String(modelSpec).trim();
+    if (!effective || !effective.includes(":")) return;
+    let txt = fs.readFileSync(SPACEDIVE_TOML_PATH, "utf8");
+    if (/^\s*provider\s*=\s*"[^"]*"/m.test(txt)) {
+      txt = txt.replace(/^(\s*provider\s*=\s*)"[^"]*"/m, `$1"${effective}"`);
+    }
+    if (/^\s*grounder\s*=\s*"[^"]*"/m.test(txt)) {
+      txt = txt.replace(/^(\s*grounder\s*=\s*)"[^"]*"/m, `$1"${effective}"`);
+    }
+    fs.writeFileSync(SPACEDIVE_TOML_PATH, txt, "utf8");
+  } catch {}
+}
 const BRIDGE_PY = path.join(ROOT_DIR, "src", "spacedive_bridge.py");
+const VOICE_STT_PY = path.join(ROOT_DIR, "src", "voice_stt_worker.py");
+const VOICE_TTS_PY = path.join(ROOT_DIR, "src", "voice_tts_worker.py");
+const VOICESTUDIO_PYTHON_FALLBACK = "D:\\VoiceStudio\\runtime\\VoiceStudio\\project\\.venv\\Scripts\\python.exe";
 const VOICE_SYNC_EXE = path.join(ROOT_DIR, "bin", "SpacediveVoiceSync.exe");
+const AUDIO_CAP_EXE = path.join(ROOT_DIR, "bin", "SpacediveAudioCap.exe");
 const SYSTEM_PYTHON_FALLBACK = "C:\\Program Files\\Freefall\\brain\\python\\python.exe";
 function resolveRuntimePython() {
   const envPy = (process.env.SPACEDIVE_PYTHON || "").trim();
@@ -90,7 +163,7 @@ const SKIN_LABELS = {
 };
 const OVERLAY_TOP_BLEED_DIP = isVerifyRun ? 0 : 64;
 const POPOVER_WIDTH_DIP = 496;
-const POPOVER_DEFAULT_HEIGHT_DIP = 310;
+const POPOVER_DEFAULT_HEIGHT_DIP = 380;
 const Engine = require("./physics");
 
 function normalizeMode(mode, fallback = "drive") {
@@ -153,6 +226,690 @@ let pinnedDisplayUntilMs = 0;
 let bridgeTaskActive = false;
 let bridgeTaskStartedAtMs = 0;
 
+// Scoped Enter/NumpadEnter approval shortcut state (registered ONLY while #confirmPill is actively visible!)
+let pendingConfirm = null;
+
+// Full-Overlay Screen Recorder state (suspends WDA_EXCLUDEFROMCAPTURE -> WDA_NONE while recording, guaranteed restore on stop/error/quit!)
+let isScreenRecording = false;
+let screenRecProc = null;
+let screenRecAudioProc = null;
+let screenRecAudioReadyTimer = null;
+let screenRecPipeNonce = 0;
+let screenRecStartedAtMs = 0;
+let screenRecFilePath = "";
+let screenRecStopRequested = false;
+let screenRecUsingFallback = false;
+let screenRecTriedVideoOnlyFallback = false;
+let screenRecSuppressReveal = false;
+let screenRecStartTimer = null;
+let screenRecKillTimer = null;
+let cachedFfmpegPath = null;
+
+function shouldExcludeFromCapture() {
+  const captureExcludeEnabled = Boolean(appConfig.smartAutoCloak) && !isVerifyRun;
+  return captureExcludeEnabled && !isScreenRecording;
+}
+
+function syncScreenCaptureAffinity() {
+  const exclude = shouldExcludeFromCapture();
+  if (overlayWin && !overlayWin.isDestroyed()) {
+    win32.setWindowCaptureExcluded(overlayWin, exclude);
+    if (!exclude) {
+      win32.setOverlayAlpha(overlayWin, 255);
+    }
+    applyOverlayHardening();
+  }
+  if (popoverWin && !popoverWin.isDestroyed()) {
+    win32.setWindowCaptureExcluded(popoverWin, exclude);
+    applyPopoverHardening(popoverWin);
+  }
+}
+
+function resolveFfmpegExecutable() {
+  const envFf = (process.env.SPACEDIVE_FFMPEG || "").trim();
+  if (envFf && fs.existsSync(envFf)) return envFf;
+  if (cachedFfmpegPath && fs.existsSync(cachedFfmpegPath)) return cachedFfmpegPath;
+
+  const wingetLink = path.join(os.homedir(), "AppData", "Local", "Microsoft", "WinGet", "Links", "ffmpeg.exe");
+  if (fs.existsSync(wingetLink)) {
+    cachedFfmpegPath = wingetLink;
+    return wingetLink;
+  }
+
+  const pathDirs = String(process.env.PATH || "").split(path.delimiter);
+  for (const dir of pathDirs) {
+    const cleanDir = dir.trim();
+    if (!cleanDir) continue;
+    const cand = path.join(cleanDir, "ffmpeg.exe");
+    if (fs.existsSync(cand)) {
+      cachedFfmpegPath = cand;
+      return cand;
+    }
+  }
+
+  const bundledCandidates = [
+    path.join(os.homedir(), "AppData", "Local", "FilmCraft", "ffmpeg.exe"),
+    "C:\\Program Files\\FilmCraft\\ffmpeg.exe",
+  ];
+  const capcutAppsDir = path.join(os.homedir(), "AppData", "Local", "CapCut", "Apps");
+  try {
+    if (fs.existsSync(capcutAppsDir)) {
+      const vers = fs.readdirSync(capcutAppsDir).sort().reverse();
+      for (const v of vers) {
+        bundledCandidates.push(path.join(capcutAppsDir, v, "ffmpeg.exe"));
+      }
+    }
+  } catch {}
+  for (const cand of bundledCandidates) {
+    if (fs.existsSync(cand)) {
+      cachedFfmpegPath = cand;
+      return cand;
+    }
+  }
+  return null;
+}
+
+function resolveAudioCapExecutable() {
+  const envCap = (process.env.SPACEDIVE_AUDIO_CAP || "").trim();
+  if (envCap === "0" || envCap.toLowerCase() === "false" || envCap.toLowerCase() === "off") {
+    return null;
+  }
+  if (envCap && fs.existsSync(envCap)) return envCap;
+  if (fs.existsSync(AUDIO_CAP_EXE)) return AUDIO_CAP_EXE;
+  return null;
+}
+
+function stopScreenRecAudioProc(immediateKill = false) {
+  if (screenRecAudioReadyTimer) {
+    clearTimeout(screenRecAudioReadyTimer);
+    screenRecAudioReadyTimer = null;
+  }
+  const ap = screenRecAudioProc;
+  screenRecAudioProc = null;
+  if (!ap) return;
+  try {
+    if (ap.stdin && !ap.stdin.destroyed) {
+      ap.stdin.write("q\n");
+      ap.stdin.end();
+    }
+  } catch {}
+  if (immediateKill) {
+    try {
+      if (!ap.killed) ap.kill();
+    } catch {}
+  } else if (!ap.killed) {
+    const killGuard = setTimeout(() => {
+      try {
+        if (!ap.killed) ap.kill();
+      } catch {}
+    }, 400);
+    if (killGuard && typeof killGuard.unref === "function") {
+      killGuard.unref();
+    }
+  }
+}
+
+function formatRecordingTimestamp(d = new Date()) {
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}_${pad(d.getHours())}-${pad(d.getMinutes())}-${pad(d.getSeconds())}`;
+}
+
+function resolveRecordingOutputPath(customOutPath) {
+  if (typeof customOutPath === "string" && customOutPath.trim()) {
+    const resolved = path.resolve(customOutPath.trim());
+    fs.mkdirSync(path.dirname(resolved), { recursive: true });
+    return resolved;
+  }
+  let videosDir;
+  try {
+    videosDir = app.getPath("videos");
+  } catch {
+    videosDir = path.join(os.homedir(), "Videos");
+  }
+  const outDir = path.join(videosDir, "Spacedive");
+  fs.mkdirSync(outDir, { recursive: true });
+  return path.join(outDir, `Spacedive-${formatRecordingTimestamp(new Date())}.mp4`);
+}
+
+function resolveActiveDisplayOutputIdx() {
+  try {
+    const active = getActiveOverlayDisplay();
+    const primary = screen.getPrimaryDisplay();
+    if (!active || (primary && active.id === primary.id)) return 0;
+    const all = screen.getAllDisplays();
+    const idx = all.findIndex((d) => d.id === active.id);
+    return idx >= 0 ? idx : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function buildDdagrabFfmpegArgs(outPath, outputIdx = 0, audioPipePath = "") {
+  const hasAudio = Boolean(audioPipePath);
+  const ffArgs = [
+    "-hide_banner",
+    "-loglevel",
+    "error",
+    "-y",
+    "-init_hw_device",
+    "d3d11va",
+  ];
+  if (hasAudio) {
+    ffArgs.push(
+      "-probesize",
+      "32",
+      "-analyzeduration",
+      "0",
+      "-f",
+      "s16le",
+      "-ar",
+      "48000",
+      "-ac",
+      "2",
+      "-i",
+      audioPipePath,
+      "-filter_complex",
+      `ddagrab=output_idx=${outputIdx}:framerate=30:draw_mouse=1,hwdownload,format=bgra,fps=30,setpts=PTS-STARTPTS,scale=trunc(iw/2)*2:trunc(ih/2)*2[v]`,
+      "-map",
+      "[v]",
+      "-map",
+      "0:a"
+    );
+  } else {
+    ffArgs.push(
+      "-filter_complex",
+      `ddagrab=output_idx=${outputIdx}:framerate=30:draw_mouse=1,hwdownload,format=bgra,fps=30,scale=trunc(iw/2)*2:trunc(ih/2)*2`
+    );
+  }
+  ffArgs.push(
+    "-c:v",
+    "libx264",
+    "-preset",
+    "ultrafast",
+    "-tune",
+    "zerolatency",
+    "-crf",
+    "19",
+    "-pix_fmt",
+    "yuv420p"
+  );
+  if (hasAudio) {
+    ffArgs.push("-c:a", "aac", "-b:a", "192k", "-shortest");
+  }
+  ffArgs.push("-movflags", "+faststart", outPath);
+  return ffArgs;
+}
+
+function buildGdigrabFallbackArgs(outPath, disp, audioPipePath = "") {
+  const hasAudio = Boolean(audioPipePath);
+  const b = (disp && disp.bounds) || { x: 0, y: 0, width: 1920, height: 1080 };
+  const sf = (disp && disp.scaleFactor) || 1;
+  const physX = Math.round(b.x * sf);
+  const physY = Math.round(b.y * sf);
+  const physW = Math.max(320, Math.floor((b.width * sf) / 2) * 2);
+  const physH = Math.max(240, Math.floor((b.height * sf) / 2) * 2);
+  const ffArgs = [
+    "-hide_banner",
+    "-loglevel",
+    "error",
+    "-y",
+    "-f",
+    "gdigrab",
+    "-framerate",
+    "30",
+    "-draw_mouse",
+    "1",
+    "-offset_x",
+    String(physX),
+    "-offset_y",
+    String(physY),
+    "-video_size",
+    `${physW}x${physH}`,
+    "-i",
+    "desktop",
+  ];
+  if (hasAudio) {
+    ffArgs.push(
+      "-probesize",
+      "32",
+      "-analyzeduration",
+      "0",
+      "-f",
+      "s16le",
+      "-ar",
+      "48000",
+      "-ac",
+      "2",
+      "-i",
+      audioPipePath,
+      "-map",
+      "0:v",
+      "-map",
+      "1:a"
+    );
+  }
+  ffArgs.push(
+    "-c:v",
+    "libx264",
+    "-preset",
+    "ultrafast",
+    "-tune",
+    "zerolatency",
+    "-crf",
+    "19",
+    "-pix_fmt",
+    "yuv420p"
+  );
+  if (hasAudio) {
+    ffArgs.push("-c:a", "aac", "-b:a", "192k", "-shortest");
+  }
+  ffArgs.push("-movflags", "+faststart", outPath);
+  return ffArgs;
+}
+
+function broadcastRecordingState(extra = {}) {
+  broadcastConfig();
+  broadcastEvent({
+    ui: "recording_state",
+    active: Boolean(isScreenRecording),
+    startedAtMs: isScreenRecording ? screenRecStartedAtMs : 0,
+    path: isScreenRecording ? screenRecFilePath : "",
+    ...extra,
+  });
+  if (rebuildTrayMenuFn) rebuildTrayMenuFn();
+}
+
+function restoreCloakAndFinishRecording(savedPath, hadFatalError, errDetail) {
+  if (screenRecStartTimer) {
+    clearTimeout(screenRecStartTimer);
+    screenRecStartTimer = null;
+  }
+  if (screenRecKillTimer) {
+    clearTimeout(screenRecKillTimer);
+    screenRecKillTimer = null;
+  }
+  const suppressReveal = screenRecSuppressReveal;
+  stopScreenRecAudioProc(false);
+  screenRecProc = null;
+  isScreenRecording = false;
+  screenRecStartedAtMs = 0;
+  screenRecFilePath = "";
+  screenRecStopRequested = false;
+  screenRecUsingFallback = false;
+  screenRecTriedVideoOnlyFallback = false;
+  screenRecSuppressReveal = false;
+
+  // CRITICAL: Immediately restore WDA_EXCLUDEFROMCAPTURE (0x11) the instant recording stops!
+  syncScreenCaptureAffinity();
+  broadcastRecordingState(savedPath ? { savedPath } : {});
+
+  if (isQuitting) return;
+  if (hadFatalError) {
+    broadcastEvent({
+      ui: "os_toast",
+      icon: "canvas",
+      title: "Recording Failed",
+      detail: String(errDetail || "Capture error").slice(0, 68),
+    });
+    return;
+  }
+  if (savedPath) {
+    let okFile = false;
+    try {
+      okFile = fs.existsSync(savedPath) && fs.statSync(savedPath).size > 512;
+    } catch {}
+    if (okFile) {
+      const fileName = path.basename(savedPath);
+      broadcastEvent({
+        ui: "os_toast",
+        icon: "canvas",
+        title: "Recording Saved",
+        detail: fileName,
+      });
+      if (!isVerifyRun && !suppressReveal) {
+        try {
+          shell.showItemInFolder(savedPath);
+        } catch {}
+      }
+    }
+  }
+}
+
+function launchRecorderFfmpegWithPipe(ffmpegExe, outPath, useFallback, audioPipePath) {
+  if (!isScreenRecording || isQuitting || screenRecStopRequested) {
+    restoreCloakAndFinishRecording("", false, "");
+    return;
+  }
+  syncScreenCaptureAffinity();
+  const disp = getActiveOverlayDisplay();
+  const outputIdx = resolveActiveDisplayOutputIdx();
+  const ffArgs = useFallback
+    ? buildGdigrabFallbackArgs(outPath, disp, audioPipePath)
+    : buildDdagrabFfmpegArgs(outPath, outputIdx, audioPipePath);
+
+  let stderrTail = "";
+  let proc;
+  try {
+    proc = spawn(ffmpegExe, ffArgs, {
+      cwd: ROOT_DIR,
+      windowsHide: true,
+      stdio: ["pipe", "ignore", "pipe"],
+    });
+  } catch (err) {
+    restoreCloakAndFinishRecording("", true, err ? err.message : "Failed to spawn FFmpeg");
+    return;
+  }
+
+  screenRecProc = proc;
+  win32.assignProcessToJob(proc);
+
+  if (proc.stderr) {
+    proc.stderr.setEncoding("utf8");
+    proc.stderr.on("data", (chunk) => {
+      stderrTail = (stderrTail + String(chunk || "")).slice(-400);
+    });
+  }
+
+  proc.on("error", (err) => {
+    if (screenRecProc !== proc) return;
+    appendBridgeLog(`[spacedive] screen recorder error: ${err ? err.message : "unknown"}`);
+    restoreCloakAndFinishRecording("", true, err ? err.message : "FFmpeg error");
+  });
+
+  proc.on("exit", (code) => {
+    if (screenRecProc !== proc) return;
+    const earlyFailure =
+      !screenRecStopRequested &&
+      !isQuitting &&
+      code !== 0 &&
+      Date.now() - screenRecStartedAtMs < 2500;
+
+    if (earlyFailure && !useFallback && !screenRecUsingFallback) {
+      appendBridgeLog(`[spacedive] ddagrab exited early (code=${code}); retrying with gdigrab fallback`);
+      screenRecUsingFallback = true;
+      screenRecProc = null;
+      stopScreenRecAudioProc(true);
+      spawnRecorderFfmpegProcess(ffmpegExe, outPath, true, false);
+      return;
+    }
+    if (earlyFailure && audioPipePath && !screenRecTriedVideoOnlyFallback) {
+      appendBridgeLog(`[spacedive] audio-muxed capture exited early (code=${code}); retrying video-only fallback`);
+      screenRecTriedVideoOnlyFallback = true;
+      screenRecProc = null;
+      stopScreenRecAudioProc(true);
+      spawnRecorderFfmpegProcess(ffmpegExe, outPath, useFallback, true);
+      return;
+    }
+    const failed = !screenRecStopRequested && code !== 0;
+    if (failed && stderrTail.trim()) {
+      appendBridgeLog(`[spacedive] screen recorder exited (code=${code}): ${stderrTail.trim()}`);
+    }
+    restoreCloakAndFinishRecording(outPath, failed, stderrTail.trim().split("\n").pop() || `Exit ${code}`);
+  });
+}
+
+function spawnRecorderFfmpegProcess(ffmpegExe, outPath, useFallback, forceVideoOnly = false) {
+  if (!isScreenRecording || isQuitting || screenRecStopRequested) {
+    restoreCloakAndFinishRecording("", false, "");
+    return;
+  }
+  stopScreenRecAudioProc(true);
+
+  const audioCapExe = forceVideoOnly ? null : resolveAudioCapExecutable();
+  if (!audioCapExe) {
+    launchRecorderFfmpegWithPipe(ffmpegExe, outPath, useFallback, "");
+    return;
+  }
+
+  const pipeName = `spacedive-rec-audio-${process.pid}-${++screenRecPipeNonce}-${Date.now().toString(36)}`;
+  const audioPipePath = `\\\\.\\pipe\\${pipeName}`;
+  let audioProc;
+  try {
+    audioProc = spawn(audioCapExe, ["--pipe", pipeName], {
+      cwd: ROOT_DIR,
+      windowsHide: true,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+  } catch (err) {
+    appendBridgeLog(`[spacedive] SpacediveAudioCap spawn error (${err ? err.message : "unknown"}); using video-only fallback`);
+    launchRecorderFfmpegWithPipe(ffmpegExe, outPath, useFallback, "");
+    return;
+  }
+
+  screenRecAudioProc = audioProc;
+  win32.assignProcessToJob(audioProc);
+
+  let settled = false;
+  const finishReady = (useAudioPipe) => {
+    if (settled) return;
+    settled = true;
+    if (screenRecAudioReadyTimer) {
+      clearTimeout(screenRecAudioReadyTimer);
+      screenRecAudioReadyTimer = null;
+    }
+    if (!isScreenRecording || isQuitting || screenRecStopRequested) {
+      stopScreenRecAudioProc(true);
+      restoreCloakAndFinishRecording("", false, "");
+      return;
+    }
+    if (!useAudioPipe) {
+      stopScreenRecAudioProc(true);
+      launchRecorderFfmpegWithPipe(ffmpegExe, outPath, useFallback, "");
+      return;
+    }
+    launchRecorderFfmpegWithPipe(ffmpegExe, outPath, useFallback, audioPipePath);
+  };
+
+  if (audioProc.stderr) {
+    audioProc.stderr.setEncoding("utf8");
+    audioProc.stderr.on("data", () => {});
+  }
+
+  audioProc.on("error", (err) => {
+    if (screenRecAudioProc !== audioProc) return;
+    appendBridgeLog(`[spacedive] SpacediveAudioCap error: ${err ? err.message : "unknown"}; falling back to video-only`);
+    finishReady(false);
+  });
+
+  audioProc.on("exit", (code) => {
+    if (!settled && screenRecAudioProc === audioProc) {
+      appendBridgeLog(`[spacedive] SpacediveAudioCap exited before ready (code=${code}); falling back to video-only`);
+      finishReady(false);
+    }
+  });
+
+  if (audioProc.stdout) {
+    let outBuf = "";
+    audioProc.stdout.setEncoding("utf8");
+    audioProc.stdout.on("data", (chunk) => {
+      if (settled) return;
+      outBuf += String(chunk || "");
+      if (outBuf.includes("READY")) {
+        finishReady(true);
+      }
+    });
+    screenRecAudioReadyTimer = setTimeout(() => {
+      screenRecAudioReadyTimer = null;
+      if (!settled) {
+        appendBridgeLog("[spacedive] SpacediveAudioCap readiness timed out; falling back to video-only");
+        finishReady(false);
+      }
+    }, 950);
+  } else {
+    finishReady(true);
+  }
+}
+
+function startScreenRecording(opts = {}) {
+  if (isScreenRecording) return true;
+  const ffmpegExe = resolveFfmpegExecutable();
+  if (!ffmpegExe) {
+    broadcastEvent({
+      ui: "os_toast",
+      icon: "canvas",
+      title: "FFmpeg Not Found",
+      detail: "Install FFmpeg to record screen",
+    });
+    return false;
+  }
+
+  let outPath;
+  try {
+    outPath = resolveRecordingOutputPath(opts.outPath);
+  } catch (err) {
+    broadcastEvent({
+      ui: "os_toast",
+      icon: "canvas",
+      title: "Recording Failed",
+      detail: "Cannot create Videos\\Spacedive folder",
+    });
+    return false;
+  }
+
+  isScreenRecording = true;
+  screenRecStopRequested = false;
+  screenRecUsingFallback = false;
+  screenRecTriedVideoOnlyFallback = false;
+  screenRecSuppressReveal = Boolean(opts.suppressReveal);
+  screenRecStartedAtMs = Date.now();
+  screenRecFilePath = outPath;
+
+  // 1. Switch overlayWin & popoverWin to WDA_NONE (0x00) immediately so DWM composites all Spacedive layers
+  syncScreenCaptureAffinity();
+  broadcastRecordingState();
+
+  if (opts.autoHidePopover && popoverWin && !popoverWin.isDestroyed() && popoverWin.isVisible()) {
+    setTimeout(() => {
+      if (isScreenRecording && popoverWin && !popoverWin.isDestroyed() && popoverWin.isVisible()) {
+        popoverWin.hide();
+      }
+    }, 160);
+  }
+
+  // 2. Wait 120ms for Windows 11 DWM DirectComposition uncloak commit before spawning FFmpeg Frame 1
+  if (screenRecStartTimer) clearTimeout(screenRecStartTimer);
+  screenRecStartTimer = setTimeout(() => {
+    screenRecStartTimer = null;
+    spawnRecorderFfmpegProcess(ffmpegExe, outPath, false);
+  }, 120);
+  return true;
+}
+
+function stopScreenRecording(opts = {}) {
+  if (!isScreenRecording && !screenRecProc) return false;
+  if (typeof opts.suppressReveal === "boolean" && opts.suppressReveal) {
+    screenRecSuppressReveal = true;
+  }
+  screenRecStopRequested = true;
+
+  if (screenRecStartTimer) {
+    clearTimeout(screenRecStartTimer);
+    screenRecStartTimer = null;
+    stopScreenRecAudioProc(true);
+    restoreCloakAndFinishRecording("", false, "");
+    return true;
+  }
+
+  if (screenRecAudioReadyTimer && !screenRecProc) {
+    stopScreenRecAudioProc(true);
+    restoreCloakAndFinishRecording("", false, "");
+    return true;
+  }
+
+  const proc = screenRecProc;
+  if (!proc || proc.killed) {
+    stopScreenRecAudioProc(false);
+    restoreCloakAndFinishRecording(screenRecFilePath, false, "");
+    return true;
+  }
+
+  try {
+    if (proc.stdin && !proc.stdin.destroyed) {
+      proc.stdin.write("q\n");
+      proc.stdin.end();
+    }
+  } catch {}
+  stopScreenRecAudioProc(false);
+
+  if (screenRecKillTimer) clearTimeout(screenRecKillTimer);
+  screenRecKillTimer = setTimeout(() => {
+    screenRecKillTimer = null;
+    if (screenRecProc === proc) {
+      try {
+        proc.kill();
+      } catch {}
+      restoreCloakAndFinishRecording(screenRecFilePath, false, "");
+    }
+  }, 3800);
+  return true;
+}
+
+function toggleScreenRecording(opts = {}) {
+  if (isScreenRecording) {
+    return stopScreenRecording(opts);
+  }
+  return startScreenRecording(opts);
+}
+
+function unregisterConfirmEnterShortcut() {
+  if (pendingConfirm && pendingConfirm.timer) {
+    clearTimeout(pendingConfirm.timer);
+  }
+  pendingConfirm = null;
+  for (const accel of ["Return", "numpadenter"]) {
+    try {
+      globalShortcut.unregister(accel);
+    } catch {}
+  }
+}
+
+function registerConfirmEnterShortcut(confirmId, countdownSec) {
+  unregisterConfirmEnterShortcut();
+  const cid = String(confirmId || "").trim();
+  if (!cid) return;
+  const rawSec = Number(countdownSec);
+  const safeSec = Number.isFinite(rawSec) && rawSec > 0 ? rawSec : 45;
+  const expiryMs = Math.min(65000, Math.max(1500, Math.round((safeSec + 1.0) * 1000)));
+  const timer = setTimeout(() => {
+    if (pendingConfirm && pendingConfirm.id === cid) {
+      unregisterConfirmEnterShortcut();
+      forceOverlayClickThroughMain();
+      broadcastEvent({ ui: "confirm_resolved", confirm_id: cid, approved: false });
+    }
+  }, expiryMs);
+  pendingConfirm = { id: cid, timer };
+
+  const onConfirmEnter = () => {
+    const activeId = pendingConfirm ? pendingConfirm.id : cid;
+    // 1. Immediately unregister Return & numpadenter FIRST (zero chance of keeping Enter hooked!)
+    unregisterConfirmEnterShortcut();
+    forceOverlayClickThroughMain();
+    if (!activeId) return;
+    // 2. Approve on Python session bridge
+    sendToBridge({ op: "confirm", confirm_id: activeId, approved: true });
+    // 3. Close #confirmPill (overlay) and #popoverConfirmBar (popover) in instant sync
+    broadcastEvent({ ui: "confirm_resolved", confirm_id: activeId, approved: true });
+  };
+
+  for (const accel of ["Return", "numpadenter"]) {
+    try {
+      globalShortcut.register(accel, onConfirmEnter);
+    } catch {}
+  }
+}
+
+function resolveConfirmFromUi(confirmId, approved) {
+  const fallbackId = pendingConfirm ? pendingConfirm.id : "";
+  const cid = String(confirmId || fallbackId || "").trim();
+  const isApproved = Boolean(approved);
+  unregisterConfirmEnterShortcut();
+  forceOverlayClickThroughMain();
+  if (cid) {
+    sendToBridge({ op: "confirm", confirm_id: cid, approved: isApproved });
+  }
+  broadcastEvent({ ui: "confirm_resolved", confirm_id: cid, approved: isApproved });
+}
+
 // Popover drag anchor (main-process DIP coordinates prevent mixed-DPI seam jitter)
 let popoverDragAnchor = null;
 
@@ -172,6 +929,9 @@ function flushParkedAgyWindow(reMinimize = true) {
 
 let appConfig = {
   defaultMode: "drive",
+  modelProvider: "google-oauth:gemini-4-hydrogen-low",
+  voiceReplyTts: true,
+  voicePreset: "gemini:Zephyr",
   speedLevel: 3,
   mascotColor: "cyan",
   mascotSkin: "mach_drop",
@@ -200,6 +960,12 @@ function loadPersistedSettings() {
     } else {
       settingsNeedUpgradeSave = true;
     }
+    if (typeof raw.modelProvider === "string" && raw.modelProvider.trim()) {
+      appConfig.modelProvider = raw.modelProvider.trim();
+    } else {
+      const tomlProv = readProviderFromConfigToml();
+      if (tomlProv) appConfig.modelProvider = tomlProv;
+    }
     if (typeof raw.speedLevel === "number" && raw.speedLevel >= 1 && raw.speedLevel <= 5) {
       appConfig.speedLevel = Math.round(raw.speedLevel);
     }
@@ -210,6 +976,8 @@ function loadPersistedSettings() {
       appConfig.mascotSkin = raw.mascotSkin;
     }
     if (typeof raw.showAliceVoiceOrb === "boolean") appConfig.showAliceVoiceOrb = raw.showAliceVoiceOrb;
+    if (typeof raw.voiceReplyTts === "boolean") appConfig.voiceReplyTts = raw.voiceReplyTts;
+    if (typeof raw.voicePreset === "string" && raw.voicePreset.trim()) appConfig.voicePreset = raw.voicePreset.trim();
     if (typeof raw.lightTheme === "boolean") appConfig.lightTheme = raw.lightTheme;
     if (typeof raw.followPointer === "boolean") appConfig.followPointer = raw.followPointer;
     if (typeof raw.showEdgeAura === "boolean") appConfig.showEdgeAura = raw.showEdgeAura;
@@ -227,10 +995,13 @@ function savePersistedSettings() {
   try {
     const payload = {
       defaultMode: normalizeMode(appConfig.defaultMode, "drive"),
+      modelProvider: appConfig.modelProvider || "google-oauth:gemini-4-hydrogen-low",
       speedLevel: appConfig.speedLevel,
       mascotColor: appConfig.mascotColor,
       mascotSkin: appConfig.mascotSkin,
       showAliceVoiceOrb: appConfig.showAliceVoiceOrb,
+      voiceReplyTts: appConfig.voiceReplyTts,
+      voicePreset: appConfig.voicePreset || "gemini:Zephyr",
       lightTheme: appConfig.lightTheme,
       followPointer: appConfig.followPointer,
       showEdgeAura: appConfig.showEdgeAura,
@@ -374,6 +1145,9 @@ function broadcastConfig() {
     ...appConfig,
     taskbarInsetDip: getTaskbarBottomInsetDip(),
     topBleedDip: OVERLAY_TOP_BLEED_DIP,
+    screenRecording: Boolean(isScreenRecording),
+    screenRecordingStartedAtMs: isScreenRecording ? screenRecStartedAtMs : 0,
+    screenRecordingPath: isScreenRecording ? screenRecFilePath : "",
   };
   if (overlayWin && !overlayWin.isDestroyed()) {
     overlayWin.webContents.send("spacedive:state", payload);
@@ -393,7 +1167,7 @@ function forceOverlayClickThroughMain() {
 
 function applyOverlayHardening() {
   if (!overlayWin || overlayWin.isDestroyed()) return;
-  const excludeCapture = Boolean(appConfig.smartAutoCloak) && !isVerifyRun;
+  const excludeCapture = shouldExcludeFromCapture();
   win32.installFramelessPopupShield(overlayWin, {
     clickThrough: !overlayInteractiveMain,
     noActivate: true,
@@ -403,7 +1177,7 @@ function applyOverlayHardening() {
 
 function applyPopoverHardening(win) {
   if (!win || win.isDestroyed()) return;
-  const excludeCapture = Boolean(appConfig.smartAutoCloak) && !isVerifyRun;
+  const excludeCapture = shouldExcludeFromCapture();
   win32.installFramelessPopupShield(win, {
     clickThrough: false,
     noActivate: false,
@@ -629,6 +1403,7 @@ function startPythonSessionBridge() {
 
   bridgeProc.on("exit", (code, signal) => {
     bridgeTaskActive = false;
+    unregisterConfirmEnterShortcut();
     clearNativePipTarget();
     if (stderrBuf.trim().length > 0) {
       appendBridgeLog(stderrBuf.replace(/\r$/, ""));
@@ -649,7 +1424,7 @@ function handleBridgeMessage(msg) {
 
   if (msg.ui === "cloak_capture") {
     const hide = Boolean(msg.hide);
-    if (appConfig.smartAutoCloak && !isVerifyRun) {
+    if (shouldExcludeFromCapture()) {
       if (hide && popoverWin && !popoverWin.isDestroyed() && popoverWin.isVisible()) {
         popoverWin.hide();
       }
@@ -660,12 +1435,25 @@ function handleBridgeMessage(msg) {
     return;
   }
 
+  if (msg.ui === "confirm") {
+    if (!isVerifyRun) {
+      registerConfirmEnterShortcut(msg.confirm_id, msg.countdown_s);
+    }
+  } else if (msg.ui === "confirm_resolved" || msg.ui === "confirm_done") {
+    unregisterConfirmEnterShortcut();
+    forceOverlayClickThroughMain();
+    if (msg.ui === "confirm_done") {
+      msg = { ...msg, ui: "confirm_resolved" };
+    }
+  }
+
   if (msg.ui === "task") {
     if (msg.state === "active") {
       bridgeTaskActive = true;
       bridgeTaskStartedAtMs = Date.now();
     } else if (msg.state === "done" || msg.state === "stopped" || msg.state === "idle") {
       bridgeTaskActive = false;
+      unregisterConfirmEnterShortcut();
       clearNativePipTarget();
     }
   } else if (
@@ -676,6 +1464,9 @@ function handleBridgeMessage(msg) {
     msg.ui === "uipi_paused"
   ) {
     bridgeTaskActive = false;
+    if (msg.ui !== "uipi_paused" || msg.active !== false) {
+      unregisterConfirmEnterShortcut();
+    }
     if (msg.ui !== "uipi_paused") {
       clearNativePipTarget();
     }
@@ -811,9 +1602,11 @@ function createOverlayWindow() {
 
   // Desktop-Lockout Fail-Safe: force 100% passthrough if overlay renderer hangs or crashes!
   overlayWin.on("unresponsive", () => {
+    unregisterConfirmEnterShortcut();
     forceOverlayClickThroughMain();
   });
   overlayWin.webContents.on("render-process-gone", () => {
+    unregisterConfirmEnterShortcut();
     forceOverlayClickThroughMain();
   });
 
@@ -844,7 +1637,7 @@ function positionPopoverNearTray() {
   const wa = disp.workArea;
   const [w, h] = popoverWin.getSize();
   const x = Math.max(wa.x + 8, wa.x + wa.width - w + 8);
-  const y = Math.max(wa.y + 8, wa.y + wa.height - h + 8);
+  const y = Math.max(wa.y + 8, wa.y + wa.height - h - 4);
   popoverWin.setPosition(x, y, false);
 }
 
@@ -852,6 +1645,10 @@ function createPopoverWindow() {
   popoverWin = new BrowserWindow({
     width: POPOVER_WIDTH_DIP,
     height: POPOVER_DEFAULT_HEIGHT_DIP,
+    minWidth: POPOVER_WIDTH_DIP,
+    maxWidth: POPOVER_WIDTH_DIP,
+    minHeight: 184,
+    maxHeight: 680,
     title: "",
     show: false,
     frame: false,
@@ -859,7 +1656,7 @@ function createPopoverWindow() {
     hasShadow: false,
     alwaysOnTop: true,
     skipTaskbar: true,
-    resizable: false,
+    resizable: true,
     maximizable: false,
     fullscreenable: false,
     icon: resolveWindowIconPath(),
@@ -979,10 +1776,24 @@ function createSystemTray() {
         },
       };
     });
+    const modelItems = MODEL_CHOICES.map((mc) => ({
+      label: mc.label,
+      type: "radio",
+      checked: appConfig.modelProvider === mc.id,
+      click: () => {
+        appConfig.modelProvider = mc.id;
+        syncModelToConfigToml(mc.id);
+        savePersistedSettings();
+        broadcastConfig();
+        sendToBridge({ op: "set_provider", provider: mc.id });
+        rebuildMenu();
+      },
+    }));
     const menu = Menu.buildFromTemplate([
       { label: "Show / Hide Spacedive Menu (Alt+Space)", click: () => togglePopover() },
       { label: "Run Pelagic Manta Dive Showcase", click: () => runPelagicDiveShowcase() },
       { type: "separator" },
+      { label: "AI Model", submenu: modelItems },
       { label: "Mascot Skin", submenu: skinItems },
       { label: "Mascot Color", submenu: colorItems },
       {
@@ -1050,6 +1861,12 @@ function createSystemTray() {
         },
       },
       { type: "separator" },
+      {
+        label: isScreenRecording
+          ? "■ Stop Screen Recording (Ctrl+Shift+R)"
+          : "● Start Screen Recording (Ctrl+Shift+R)",
+        click: () => toggleScreenRecording({ source: "tray" }),
+      },
       {
         label: "Clear Screen Lenses",
         click: () => {
@@ -1193,6 +2010,230 @@ function startCursorSyncLoop() {
   armLoop(IDLE_MS);
 }
 
+function abortRecordingOnShutdown() {
+  if (screenRecStartTimer) {
+    clearTimeout(screenRecStartTimer);
+    screenRecStartTimer = null;
+  }
+  if (screenRecKillTimer) {
+    clearTimeout(screenRecKillTimer);
+    screenRecKillTimer = null;
+  }
+  stopScreenRecAudioProc(true);
+  const proc = screenRecProc;
+  screenRecProc = null;
+  if (isScreenRecording) {
+    isScreenRecording = false;
+    screenRecStopRequested = true;
+    syncScreenCaptureAffinity();
+  }
+  if (proc && !proc.killed) {
+    try {
+      if (proc.stdin && !proc.stdin.destroyed) {
+        proc.stdin.write("q\n");
+        proc.stdin.end();
+      }
+    } catch {}
+    try {
+      proc.kill();
+    } catch {}
+  }
+}
+
+let voiceSttProc = null;
+let voiceSttSeq = 0;
+let voiceSttPendingWav = new Map();
+
+function resolveVoiceSttPython() {
+  const envPy = (process.env.SPACEDIVE_STT_PYTHON || "").trim();
+  if (envPy && fs.existsSync(envPy)) return envPy;
+  if (fs.existsSync(VOICESTUDIO_PYTHON_FALLBACK)) return VOICESTUDIO_PYTHON_FALLBACK;
+  return resolveRuntimePython();
+}
+
+function ensureLocalVoiceSttWorker() {
+  if (isQuitting || isVerifyRun) return null;
+  if (voiceSttProc && !voiceSttProc.killed) return voiceSttProc;
+  if (!fs.existsSync(VOICE_STT_PY)) return null;
+  const sttPy = resolveVoiceSttPython();
+  try {
+    const proc = spawn(sttPy, ["-B", VOICE_STT_PY], {
+      cwd: ROOT_DIR,
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    voiceSttProc = proc;
+    const rl = readline.createInterface({ input: proc.stdout });
+    rl.on("line", (line) => {
+      const s = String(line || "").trim();
+      if (!s || !s.startsWith("{")) return;
+      let evObj = null;
+      try {
+        evObj = JSON.parse(s);
+      } catch {
+        return;
+      }
+      if (!evObj || (evObj.ev !== "you_stt" && evObj.ev !== "you_partial")) return;
+      const seq = Number(evObj.seq || 0);
+      const wavPath = voiceSttPendingWav.get(seq);
+      if (wavPath) {
+        voiceSttPendingWav.delete(seq);
+        try {
+          if (fs.existsSync(wavPath)) fs.unlinkSync(wavPath);
+        } catch {}
+      }
+      const text = typeof evObj.text === "string" ? evObj.text.trim() : "";
+      const ms = typeof evObj.ms === "number" ? evObj.ms : 0;
+      if (evObj.ev === "you_partial") {
+        if (text) broadcastVoice({ ev: "you_partial", text });
+        broadcastEvent({ ui: "local_voice_partial", text, ms });
+        return;
+      }
+      if (text) {
+        broadcastVoice({ ev: "voice_chat", active: true, who: "you", text });
+      }
+      broadcastEvent({ ui: "local_voice_result", text, ms, error: evObj.error || "" });
+      if (text) {
+        bridgeTaskActive = true;
+        bridgeTaskStartedAtMs = Date.now();
+        sendToBridge({ op: "ask", text, spoken: true });
+      }
+    });
+    proc.on("exit", () => {
+      if (voiceSttProc === proc) voiceSttProc = null;
+    });
+    return proc;
+  } catch (err) {
+    appendBridgeLog(`[spacedive] local voice_stt_worker spawn error: ${err ? err.message : "unknown"}`);
+    return null;
+  }
+}
+
+function submitLocalVoiceWavBase64(wavBase64, isFinal = true) {
+  if (!wavBase64 || typeof wavBase64 !== "string") return;
+  const proc = ensureLocalVoiceSttWorker();
+  if (!proc || !proc.stdin || proc.killed) {
+    if (isFinal) {
+      broadcastEvent({ ui: "local_voice_result", text: "", ms: 0, error: "Local STT worker unavailable" });
+    }
+    return;
+  }
+  try {
+    const buf = Buffer.from(wavBase64, "base64");
+    const seq = ++voiceSttSeq;
+    const wavPath = path.join(os.tmpdir(), `spacedive_ptt_${process.pid}_${seq}.wav`);
+    fs.writeFileSync(wavPath, buf);
+    voiceSttPendingWav.set(seq, wavPath);
+    proc.stdin.write(JSON.stringify({ wav: wavPath, seq, final: Boolean(isFinal) }) + "\n");
+  } catch (err) {
+    if (isFinal) {
+      broadcastEvent({ ui: "local_voice_result", text: "", ms: 0, error: String(err && err.message ? err.message : err) });
+    }
+  }
+}
+
+let localVoiceEscRegistered = false;
+
+function setLocalVoiceGlobalEscape(active) {
+  const want = Boolean(active);
+  if (want === localVoiceEscRegistered) return;
+  if (want) {
+    try {
+      const ok = globalShortcut.register("Escape", () => {
+        setLocalVoiceGlobalEscape(false);
+        bridgeTaskActive = false;
+        unregisterConfirmEnterShortcut();
+        clearNativePipTarget();
+        forceOverlayClickThroughMain();
+        broadcastVoice({ ev: "voice_chat", active: false, who: "alice", text: "" });
+        broadcastVoice({ ev: "audio", voiceOpen: false, mic: 0, alice: 0, bands: [0, 0, 0] });
+        broadcastEvent({ ui: "cancel_all_now" });
+        broadcastEvent({ ui: "clear_ink" });
+        sendToBridge({ op: "stop" });
+      });
+      localVoiceEscRegistered = Boolean(ok);
+    } catch {
+      localVoiceEscRegistered = false;
+    }
+  } else {
+    try {
+      globalShortcut.unregister("Escape");
+    } catch {}
+    localVoiceEscRegistered = false;
+  }
+}
+
+function triggerLocalVoiceToggleFromHotkey() {
+  if (!popoverWin || popoverWin.isDestroyed()) return;
+  // Voice Mode (Alt+V) lives in the Top-Center Alice Liquid Voice Orb — do NOT pop up the Alt+Space text box!
+  ensureLocalVoiceSttWorker();
+  ensureLocalVoiceTtsWorker();
+  broadcastEvent({ ui: "toggle_local_voice" });
+}
+
+let voiceTtsProc = null;
+
+function ensureLocalVoiceTtsWorker() {
+  if (isQuitting || isVerifyRun) return null;
+  if (voiceTtsProc && !voiceTtsProc.killed) return voiceTtsProc;
+  if (!fs.existsSync(VOICE_TTS_PY)) return null;
+  try {
+    const proc = spawn("python", ["-B", VOICE_TTS_PY], {
+      cwd: ROOT_DIR,
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    voiceTtsProc = proc;
+    const rl = readline.createInterface({ input: proc.stdout });
+    rl.on("line", (line) => {
+      const s = String(line || "").trim();
+      if (!s || !s.startsWith("{")) return;
+      let evObj = null;
+      try {
+        evObj = JSON.parse(s);
+      } catch {
+        return;
+      }
+      if (!evObj || evObj.ev !== "tts_audio") return;
+      broadcastEvent({
+        ui: "tts_audio",
+        seq: Number(evObj.seq || 0),
+        mime: evObj.mime || "audio/wav",
+        b64: evObj.b64 || "",
+        voice: evObj.voice || "",
+        ms: Number(evObj.ms || 0),
+        error: evObj.error || "",
+      });
+    });
+    proc.on("exit", () => {
+      if (voiceTtsProc === proc) voiceTtsProc = null;
+    });
+    return proc;
+  } catch (err) {
+    appendBridgeLog(`[spacedive] local voice_tts_worker spawn error: ${err ? err.message : "unknown"}`);
+    return null;
+  }
+}
+
+function submitTtsRequest(seq, text, voice) {
+  const proc = ensureLocalVoiceTtsWorker();
+  if (!proc || !proc.stdin || proc.killed) {
+    broadcastEvent({ ui: "tts_audio", seq: Number(seq || 0), b64: "", error: "TTS worker unavailable" });
+    return;
+  }
+  try {
+    proc.stdin.write(
+      JSON.stringify({
+        seq: Number(seq || 0),
+        text: String(text || ""),
+        voice: String(voice || appConfig.voicePreset || "gemini:Zephyr"),
+      }) + "\n"
+    );
+  } catch (err) {
+    broadcastEvent({ ui: "tts_audio", seq: Number(seq || 0), b64: "", error: String(err && err.message ? err.message : err) });
+  }
+}
+
 function quitSpacedive() {
   if (isQuitting) return;
   isQuitting = true;
@@ -1200,7 +2241,9 @@ function quitSpacedive() {
     clearInterval(cursorTimer);
     cursorTimer = null;
   }
+  abortRecordingOnShutdown();
   clearNativePipTarget();
+  unregisterConfirmEnterShortcut();
   forceOverlayClickThroughMain();
   try {
     globalShortcut.unregisterAll();
@@ -1209,6 +2252,18 @@ function quitSpacedive() {
   if (bridgeProc && !bridgeProc.killed) {
     try {
       bridgeProc.kill();
+    } catch {}
+  }
+  if (voiceTtsProc && !voiceTtsProc.killed) {
+    try {
+      if (voiceTtsProc.stdin) voiceTtsProc.stdin.end();
+      voiceTtsProc.kill();
+    } catch {}
+  }
+  if (voiceSttProc && !voiceSttProc.killed) {
+    try {
+      if (voiceSttProc.stdin) voiceSttProc.stdin.end();
+      voiceSttProc.kill();
     } catch {}
   }
   if (voiceSyncProc && !voiceSyncProc.killed) {
@@ -1248,6 +2303,29 @@ ipcMain.on("spacedive:overlay-hit", (_ev, payload) => {
 ipcMain.on("spacedive:action", (_ev, msg) => {
   if (!msg || !msg.action) return;
   switch (msg.action) {
+    case "voice_wav":
+      submitLocalVoiceWavBase64(msg.wavBase64, true);
+      break;
+    case "voice_wav_partial":
+      submitLocalVoiceWavBase64(msg.wavBase64, false);
+      break;
+    case "voice_prewarm":
+      ensureLocalVoiceSttWorker();
+      ensureLocalVoiceTtsWorker();
+      break;
+    case "speak_tts":
+      submitTtsRequest(msg.seq, msg.text, msg.voice);
+      break;
+    case "local_voice_orb":
+      if (msg.payload && typeof msg.payload === "object") {
+        if (msg.payload.ev === "audio") {
+          setLocalVoiceGlobalEscape(Boolean(msg.payload.voiceOpen));
+        } else if (msg.payload.ev === "voice_chat" && msg.payload.active === false) {
+          setLocalVoiceGlobalEscape(false);
+        }
+        broadcastVoice(msg.payload);
+      }
+      break;
     case "ask":
       bridgeTaskActive = true;
       bridgeTaskStartedAtMs = Date.now();
@@ -1277,18 +2355,37 @@ ipcMain.on("spacedive:action", (_ev, msg) => {
     }
     case "stop":
       bridgeTaskActive = false;
+      unregisterConfirmEnterShortcut();
       clearNativePipTarget();
       forceOverlayClickThroughMain();
       broadcastEvent({ ui: "clear_ink" });
       sendToBridge({ op: "stop" });
       break;
     case "confirm":
-      forceOverlayClickThroughMain();
-      sendToBridge({ op: "confirm", confirm_id: msg.confirm_id || "", approved: Boolean(msg.approved) });
+      resolveConfirmFromUi(msg.confirm_id, msg.approved);
       break;
     case "clear_ink":
       broadcastEvent({ ui: "clear_ink" });
       sendToBridge({ op: "clear_draw" });
+      break;
+    case "toggle_record":
+      toggleScreenRecording({
+        autoHidePopover: Boolean(msg.autoHidePopover),
+        suppressReveal: Boolean(msg.suppressReveal),
+        outPath: msg.outPath,
+      });
+      break;
+    case "start_record":
+      startScreenRecording({
+        autoHidePopover: Boolean(msg.autoHidePopover),
+        suppressReveal: Boolean(msg.suppressReveal),
+        outPath: msg.outPath,
+      });
+      break;
+    case "stop_record":
+      stopScreenRecording({
+        suppressReveal: Boolean(msg.suppressReveal),
+      });
       break;
     case "live_start":
       sendToBridge({
@@ -1365,17 +2462,18 @@ ipcMain.on("spacedive:action", (_ev, msg) => {
       break;
     case "sync_popover_layout":
       if (popoverWin && !popoverWin.isDestroyed()) {
-        const nextH = Math.max(184, Math.min(540, Math.round(Number(msg.height) || POPOVER_DEFAULT_HEIGHT_DIP)));
+        const nextH = Math.max(184, Math.min(620, Math.round(Number(msg.height) || POPOVER_DEFAULT_HEIGHT_DIP)));
         const curBounds = popoverWin.getBounds();
         if (Math.abs(curBounds.height - nextH) >= 2) {
           const disp =
             screen.getDisplayNearestPoint({ x: curBounds.x + 80, y: curBounds.y + 40 }) || screen.getPrimaryDisplay();
           const wa = disp.workArea;
           const anchoredNearBottom = curBounds.y + curBounds.height >= wa.y + wa.height - 20;
-          let nextY = anchoredNearBottom ? wa.y + wa.height - nextH + 8 : curBounds.y;
-          nextY = Math.max(wa.y + 8, Math.min(nextY, wa.y + wa.height - nextH + 8));
+          let nextY = anchoredNearBottom ? wa.y + wa.height - nextH - 4 : curBounds.y;
+          nextY = Math.max(wa.y + 8, Math.min(nextY, wa.y + wa.height - nextH - 4));
           const nextX = Math.max(wa.x + 8, Math.min(curBounds.x, wa.x + wa.width - POPOVER_WIDTH_DIP + 8));
           popoverWin.setBounds({ x: nextX, y: nextY, width: POPOVER_WIDTH_DIP, height: nextH }, false);
+          popoverWin.setContentSize(POPOVER_WIDTH_DIP, nextH, false);
         }
         activePipState.visibleInDom = Boolean(msg.pipVisible);
         activePipState.rect = msg.pipRect || null;
@@ -1387,6 +2485,11 @@ ipcMain.on("spacedive:action", (_ev, msg) => {
       }
       break;
     case "config":
+      if (typeof msg.modelProvider === "string" && msg.modelProvider.trim()) {
+        appConfig.modelProvider = msg.modelProvider.trim();
+        syncModelToConfigToml(appConfig.modelProvider);
+        sendToBridge({ op: "set_provider", provider: appConfig.modelProvider });
+      }
       if (typeof msg.mascotColor === "string" && Engine.MANTA_PALETTES[msg.mascotColor]) {
         appConfig.mascotColor = msg.mascotColor;
       }
@@ -1394,6 +2497,10 @@ ipcMain.on("spacedive:action", (_ev, msg) => {
         appConfig.mascotSkin = msg.mascotSkin;
       }
       if (typeof msg.showAliceVoiceOrb === "boolean") appConfig.showAliceVoiceOrb = msg.showAliceVoiceOrb;
+      if (typeof msg.voiceReplyTts === "boolean") appConfig.voiceReplyTts = msg.voiceReplyTts;
+      if (typeof msg.voicePreset === "string" && msg.voicePreset.trim()) {
+        appConfig.voicePreset = msg.voicePreset.trim();
+      }
       if (typeof msg.lightTheme === "boolean") appConfig.lightTheme = msg.lightTheme;
       if (typeof msg.autoHideOnBlur === "boolean") appConfig.autoHideOnBlur = msg.autoHideOnBlur;
       if (typeof msg.followPointer === "boolean") appConfig.followPointer = msg.followPointer;
@@ -1401,8 +2508,7 @@ ipcMain.on("spacedive:action", (_ev, msg) => {
       if (typeof msg.maxShadowOp === "number") appConfig.maxShadowOp = msg.maxShadowOp;
       if (typeof msg.smartAutoCloak === "boolean") {
         appConfig.smartAutoCloak = msg.smartAutoCloak;
-        applyOverlayHardening();
-        if (popoverWin && !popoverWin.isDestroyed()) applyPopoverHardening(popoverWin);
+        syncScreenCaptureAffinity();
       }
       if (typeof msg.mouseTakeoverYield === "boolean") {
         appConfig.mouseTakeoverYield = msg.mouseTakeoverYield;
@@ -1425,7 +2531,29 @@ ipcMain.on("spacedive:action", (_ev, msg) => {
   }
 });
 
-app.on("second-instance", () => {
+ipcMain.on("confirm-reply", (_ev, msg) => {
+  if (!msg || typeof msg !== "object") return;
+  resolveConfirmFromUi(msg.confirm_id, msg.approved);
+});
+
+app.on("second-instance", (_ev, cmdLine, _workingDir, additionalData) => {
+  const payload =
+    (additionalData && typeof additionalData === "object" && additionalData.recordOp ? additionalData : null) ||
+    parseRecordCliPayload(cmdLine);
+  if (payload && payload.recordOp === "start") {
+    startScreenRecording({
+      outPath: payload.outPath || undefined,
+      suppressReveal: Boolean(payload.noReveal),
+      autoHidePopover: true,
+    });
+    return;
+  }
+  if (payload && payload.recordOp === "stop") {
+    stopScreenRecording({
+      suppressReveal: Boolean(payload.noReveal),
+    });
+    return;
+  }
   togglePopover();
 });
 
@@ -1437,12 +2565,18 @@ app.whenReady().then(() => {
   startCursorSyncLoop();
 
   if (!isVerifyRun) {
-    // Register ONLY Alt+Space and Ctrl+Shift+Space (NEVER CommandOrControl+Space so IDE autocomplete stays intact!)
+    // Register ONLY Alt+Space, Ctrl+Shift+Space, and Ctrl+Shift+R (NEVER CommandOrControl+Space so IDE autocomplete stays intact!)
     for (const accel of ["Alt+Space", "CommandOrControl+Shift+Space"]) {
       try {
         globalShortcut.register(accel, () => togglePopover());
       } catch {}
     }
+    try {
+      globalShortcut.register("CommandOrControl+Shift+R", () => toggleScreenRecording({ source: "hotkey" }));
+    } catch {}
+    try {
+      globalShortcut.register("Alt+V", () => triggerLocalVoiceToggleFromHotkey());
+    } catch {}
     startPythonSessionBridge();
     startAliceVoiceSyncDaemon();
   }
@@ -1509,6 +2643,8 @@ app.whenReady().then(() => {
 });
 
 app.on("will-quit", () => {
+  abortRecordingOnShutdown();
+  unregisterConfirmEnterShortcut();
   try {
     globalShortcut.unregisterAll();
   } catch {}

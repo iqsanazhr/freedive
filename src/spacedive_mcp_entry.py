@@ -555,11 +555,13 @@ def build(
     async def spacedive_act(
         lines: list[str] | str,
         mode: str | None = None,
-        verify: bool = True,
+        verify: bool = False,
     ):
         """Run validated command lines in order through safety in `mode` (switching mode automatically
         if provided while idle) or in the session's current mode. Coordinates are JPEG pixels.
-        When `verify=True` (default), returns `[BEFORE | AFTER + 100px Grid]` visual echo JPEG + `temporal_verify` telemetry."""
+        Defaults to fast `verify=False` (zero settle pause, ideal for batched utility/UIA input such as
+        `lines=["press escape", 'type "248*35="']`). Returns `[BEFORE | AFTER + 100px Grid]` visual echo JPEG +
+        `temporal_verify` when `verify=True` or automatically for `draw_path`/`two_point`/canvas `drag`."""
         clean_mode = _normalize_mode(mode)
         clean_lines = _normalize_lines(lines)
         if clean_mode is not None:
@@ -571,7 +573,7 @@ def build(
         if verify:
             act_kwargs["verify"] = True
         res = await bridge.call("act", **act_kwargs)
-        if verify and isinstance(res, dict) and res.get("jpeg_b64"):
+        if isinstance(res, dict) and res.get("jpeg_b64"):
             strip_jpeg_b64 = str(res["jpeg_b64"])
             text_payload: dict[str, Any] = {
                 "results": res.get("results"),
@@ -592,13 +594,13 @@ def build(
         instruction: str,
         action: str = "click",
         mode: str | None = None,
-        verify: bool = True,
+        verify: bool = False,
     ):
         """Resolve and act on one named UI target (e.g. 'lagu Everything You Are paling atas',
-        'tombol Play', 'kolom pencarian') via Spacedive's 4-Tier Windows Hybrid Pointer
+        'tombol Play', 'kolom pencarian', 'kali', 'sama dengan') via Spacedive's 4-Tier Windows Hybrid Pointer
         (Tier 1: SpacediveUia <15ms -> Tier 1.5: Text Choice -> Tier 2: Mixed-Omni Set-of-Mark #N -> Tier 3: 1:1 HiDPI Zoom).
         Set `action="double"` for media track rows or file items, `mode="drive"` for single-call Voice Mode,
-        and `verify=True` (default) to receive `[BEFORE | AFTER]` post-click visual verification."""
+        and `verify=True` only when `[BEFORE | AFTER + Grid]` post-click visual verification is needed (default `verify=False` for instant <15ms UIA clicks)."""
         clean_mode = _normalize_mode(mode)
         if clean_mode is not None:
             if isinstance(bridge, SpacediveMcpBridge):
@@ -685,7 +687,7 @@ def build(
         - `system`: `status` | `volume` (`amount=0..100` or `value="+10"`/`"-10"`, optional `target` app mixer) | `mute` (`value="on"|"off"|"toggle"`, optional `target` app) | `brightness` (`amount=0..100` or `value="+15"`) | `theme` (`value="dark"|"light"|"toggle"`) | `settings` (`target` slug e.g. "bluetooth", "wifi", "sound", "focus").
         - `files`: `search` (`target` query, optional `target2` scope/ext, `limit`) | `explorer_selected` | `explorer_select` (`target` path).
         - `window`: `list` | `snap` (`target` app/fg, `value` in left|right|top|bottom|top-left|top-right|bottom-left|bottom-right|center|maximize|minimize|restore) | `split` (`target` App A, `target2` App B, `amount=0.5`) | `pin` (`value="on"|"off"|"toggle"`) | `focus_mode` (`value="on"|"restore"`) | `close` (`SafetyGate` confirm).
-        - `app`: `catalog` (`target` filter) | `launch` (`target` Win32/MSIX/UWP/PWA name or AUMID) | `open_uri` (`target` allowlisted URI e.g. "spotify:search:...") | `ide_goto` (`target` local path, `value="line:col"`, `target2="code"|"antigravity"|"cursor"`).
+        - `app`: `catalog` (`target` filter) | `launch` (`target` Win32/MSIX/UWP/PWA name or AUMID) | `open_uri` (`target` allowlisted URI e.g. "spotify:search:...") | `calculate` (`value` math expression e.g. "248*35" -> atomic <40ms Windows Calculator burst + <5ms UIA `CalculatorResults` readback) | `ide_goto` (`target` local path, `value="line:col"`, `target2="code"|"antigravity"|"cursor"`).
         - `office`: `status` | `read` (`target` range/"selection"/"used_range"/"outline", `target2` sheet/slide) | `write` (`target` cell/range/shape, `value` plain text or `=FORMULA`) | `undo` (flies 120Hz Manta + Liquid Glass `highlight` to `rect_phys`).
         - `canvas`: `inspect_menu` (`target`="auto"|"top"|"left"|"right"|"popup"|"all", optional `target2` app filter -> returns 1:1 HiDPI `#N` + `★ ACTIVE` ribbon/popup JPEG + `HelpText`/`AutomationId` + `frame_center`) | `hover_probe` (`value`="X,Y" frame px or `#N` or `target` button description -> glides cursor 360ms, reads live tooltip + 1:1 `560x320` crop JPEG) | `verify_canvas` (optional `value`="X,Y,W,H" -> AI-only `100px` coordinate grid JPEG) | `draw_path` (`value` SVG M/L/H/V/Q/C/Z or JSON `[[[x,y],...]]` 120Hz cursor vector drawing with Auto-Canvas Focus Guard + `[BEFORE | AFTER + Grid]` visual echo) | `two_point` (`value="X1,Y1,X2,Y2"`, optional `target`="rectangle"|"trendline"|"fib" 2-click CAD placement + `[BEFORE | AFTER + Grid]` visual echo) | `tv_timeframe` (`value`="1"|"5"|"15"|"1H"|"4H"|"1D"|"1W") | `chart_crop` (returns 1:1 HiDPI Price-Axis JPEG strip stamped with `Y=` frame ruler ticks) | `capcut_drafts` (`target` optional draft name) | `capcut_action` (`target`="play_pause"|"split"|"split_all"|"ripple_trim_left"|"ripple_trim_right"|"step_frame"|"prev_cut"|"next_cut"|"zoom_in"|"zoom_out"|"zoom_fit"|"marker"|"undo"|"scrub")."""
         clean_domain = str(domain or "").strip().lower()

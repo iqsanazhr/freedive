@@ -13,7 +13,7 @@ if (-not (Test-Path $binDir)) {
     New-Item -ItemType Directory -Path $binDir -Force | Out-Null
 }
 
-Write-Host "Stopping running Spacedive processes (Launcher, Electron, Bridge, Serve, UIA, VoiceSync)..."
+Write-Host "Stopping running Spacedive processes (Launcher, Electron, Bridge, Serve, UIA, VoiceSync, AudioCap)..."
 
 # 1. Stop Spacedive launcher and owned Electron processes first
 Get-Process -Name "Spacedive", "electron" -ErrorAction SilentlyContinue | Where-Object {
@@ -27,12 +27,12 @@ Get-CimInstance Win32_Process -Filter "Name = 'python.exe' OR Name = 'pythonw.ex
     Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
 }
 
-# 3. Stop SpacediveVoiceSync and SpacediveUia native daemons
-Get-Process -Name "SpacediveVoiceSync", "SpacediveUia" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+# 3. Stop SpacediveVoiceSync, SpacediveUia, and SpacediveAudioCap native daemons
+Get-Process -Name "SpacediveVoiceSync", "SpacediveUia", "SpacediveAudioCap" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 
 # Wait briefly for Windows kernel file locks on bin\*.exe to release
 for ($attempt = 0; $attempt -lt 10; $attempt++) {
-    $stillRunning = @(Get-Process -Name "Spacedive", "SpacediveVoiceSync", "SpacediveUia" -ErrorAction SilentlyContinue | Where-Object {
+    $stillRunning = @(Get-Process -Name "Spacedive", "SpacediveVoiceSync", "SpacediveUia", "SpacediveAudioCap" -ErrorAction SilentlyContinue | Where-Object {
         try { $_.Path -like "$root*" } catch { $true }
     })
     if ($stillRunning.Count -eq 0) { break }
@@ -109,3 +109,20 @@ if ($LASTEXITCODE -ne 0) {
 
 $uSize = (Get-Item $uiaOutExe).Length
 Write-Host "Build succeeded: $uiaOutExe ($uSize bytes)"
+
+$audioCapOutExe = Join-Path $binDir "SpacediveAudioCap.exe"
+$audioCapSrc    = Join-Path $root "src\SpacediveAudioCap.cs"
+
+Write-Host "Compiling SpacediveAudioCap.exe x64 (On-Demand Dual WASAPI Shared-Mode Loopback + Mic 48kHz Stereo Named-Pipe Muxer)..."
+& $csc /nologo /target:exe /platform:x64 /optimize+ `
+    "/out:$audioCapOutExe" `
+    /r:System.dll `
+    /r:System.Core.dll `
+    $audioCapSrc
+
+if ($LASTEXITCODE -ne 0) {
+    throw "csc.exe failed for SpacediveAudioCap.exe with exit code $LASTEXITCODE"
+}
+
+$aSize = (Get-Item $audioCapOutExe).Length
+Write-Host "Build succeeded: $audioCapOutExe ($aSize bytes)"

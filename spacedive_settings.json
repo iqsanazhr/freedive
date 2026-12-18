@@ -1,13 +1,16 @@
 {
-  "defaultMode": "dry-run",
-  "speedLevel": 4,
+  "defaultMode": "drive",
+  "modelProvider": "google-oauth:gemini-helium-low",
+  "speedLevel": 2,
   "mascotColor": "cyan",
   "mascotSkin": "mach_drop",
   "showAliceVoiceOrb": true,
+  "voiceReplyTts": true,
+  "voicePreset": "gemini:Zephyr",
   "lightTheme": true,
   "followPointer": true,
   "showEdgeAura": true,
   "smartAutoCloak": true,
   "mouseTakeoverYield": true,
-  "autoHideOnBlur": false
+  "autoHideOnBlur": true
 }

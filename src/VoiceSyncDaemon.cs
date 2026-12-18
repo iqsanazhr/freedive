@@ -397,6 +397,15 @@ namespace Spacedive
     public static class VoiceTextAssembler
     {
         private static readonly Regex MultiSpace = new Regex(@"[ \t]{2,}", RegexOptions.Compiled);
+        private static readonly Regex ThinkingStatusTokenRx = new Regex(
+            @"^(Thinking|Processing|Working|Reasoning|Analyzing|Generating)(\.{0,3}|\u2026)?$",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+        public static bool IsThinkingStatusToken(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return false;
+            return ThinkingStatusTokenRx.IsMatch(raw.Trim());
+        }
 
         /// <summary>
         /// Pure, unit-testable token assembler that reconstructs 100% of Alice's animated word/space
@@ -421,6 +430,8 @@ namespace Spacedive
                 else
                 {
                     string trimmed = norm.Trim();
+                    if (IsThinkingStatusToken(trimmed))
+                        continue;
                     // If adjacent word spans have no explicit ' ' span between them, insert a space unless punctuation
                     if (sb.Length > 0 && sb[sb.Length - 1] != ' ')
                     {
@@ -2008,6 +2019,8 @@ namespace Spacedive
             ref bool passedEndButton,
             ref bool micMuted,
             ref string headerWho,
+            ref bool sawAliceHeader,
+            ref bool sawThinkingToken,
             List<string> postEndTokens,
             List<string> outsideCallbarTokens,
             int buttonAncestorTtl,
@@ -2071,10 +2084,17 @@ namespace Spacedive
                              hTrim.Equals("Gemini", StringComparison.OrdinalIgnoreCase))
                     {
                         headerWho = "alice";
+                        sawAliceHeader = true;
                         isSpeakerLabel = true;
                     }
 
-                    if (buttonAncestorTtl == 0 && callbarAncestorTtl == 0)
+                    bool isThinkingStatus = buttonAncestorTtl == 0 && VoiceTextAssembler.IsThinkingStatusToken(hTrim);
+                    if (isThinkingStatus)
+                    {
+                        sawThinkingToken = true;
+                    }
+
+                    if (buttonAncestorTtl == 0 && callbarAncestorTtl == 0 && !isThinkingStatus)
                     {
                         if (passedEndButton)
                         {
@@ -2100,6 +2120,8 @@ namespace Spacedive
                         ref passedEndButton,
                         ref micMuted,
                         ref headerWho,
+                        ref sawAliceHeader,
+                        ref sawThinkingToken,
                         postEndTokens,
                         outsideCallbarTokens,
                         nextButtonTtl,
@@ -2212,6 +2234,7 @@ namespace Spacedive
             IntPtr cachedVoiceGroupHwnd = IntPtr.Zero;
             string lastUiaBody = "";
             string lastUiaWho = "alice";
+            bool lastUiaThinking = false;
             DateTime lastUiaChangeUtc = DateTime.MinValue;
             DateTime nextIdleWindowProbeUtc = DateTime.UtcNow.AddSeconds(0.8);
             bool didInitialIdleProbe = false;
@@ -2278,7 +2301,7 @@ namespace Spacedive
                             EmitJson(string.Format("{{\"ev\":\"you_partial\",\"text\":\"{0}\"}}", EscapeJson(fbText)));
                         }
                         string fastPrev = (fbWho == "alice") ? rememberedUserTurn : "";
-                        string fastSig = "1|" + fbWho + "|" + fbText + "|" + fastPrev;
+                        string fastSig = "1|F|" + fbWho + "|" + fbText + "|" + fastPrev;
                         if (fastSig != lastSignature)
                         {
                             lastSignature = fastSig;
@@ -2348,6 +2371,7 @@ namespace Spacedive
                     // 4. Prefetch the live Voice Mode UIA subtree in a single bulk cross-process call
                     bool foundUiaVoiceMode = false;
                     bool micMuted = false;
+                    bool uiaThinkingDetected = false;
                     string uiaWho = "alice";
                     string uiaBodyText = "";
                     IntPtr matchedVoiceHwnd = IntPtr.Zero;
@@ -2376,6 +2400,8 @@ namespace Spacedive
                                     foundUiaVoiceMode = true;
                                     matchedVoiceHwnd = cachedVoiceGroupHwnd;
                                     bool passedEndButton = false;
+                                    bool sawAliceHeader = false;
+                                    bool sawThinkingToken = false;
                                     var postEndTokens = new List<string>(64);
                                     var outsideCallbarTokens = new List<string>(64);
                                     WalkCachedVoiceSubtree(
@@ -2383,6 +2409,8 @@ namespace Spacedive
                                         ref passedEndButton,
                                         ref micMuted,
                                         ref uiaWho,
+                                        ref sawAliceHeader,
+                                        ref sawThinkingToken,
                                         postEndTokens,
                                         outsideCallbarTokens,
                                         0,
@@ -2390,6 +2418,10 @@ namespace Spacedive
                                         true);
                                     List<string> chosenTokens = postEndTokens.Count > 0 ? postEndTokens : outsideCallbarTokens;
                                     uiaBodyText = VoiceTextAssembler.AssembleParagraphTokens(chosenTokens);
+                                    uiaThinkingDetected =
+                                        sawThinkingToken ||
+                                        (sawAliceHeader && uiaWho == "alice" && string.IsNullOrWhiteSpace(uiaBodyText));
+                                    lastUiaThinking = uiaThinkingDetected;
                                 }
                                 else
                                 {
@@ -2442,6 +2474,7 @@ namespace Spacedive
                             foundUiaVoiceMode = true;
                             uiaWho = lastUiaWho;
                             uiaBodyText = lastUiaBody;
+                            uiaThinkingDetected = lastUiaThinking;
                         }
                         else
                         {
@@ -2460,12 +2493,14 @@ namespace Spacedive
                                     SmartBackgroundParker.Unpark(false, true);
                                 }
                                 activeVoiceHwnd = IntPtr.Zero;
+                                lastUiaThinking = false;
                             }
                             else if (activeVoiceHwnd != IntPtr.Zero && missingUiaTicks < 3)
                             {
                                 foundUiaVoiceMode = true;
                                 uiaWho = lastUiaWho;
                                 uiaBodyText = lastUiaBody;
+                                uiaThinkingDetected = lastUiaThinking;
                             }
                         }
                     }
@@ -2496,6 +2531,7 @@ namespace Spacedive
 
                     string finalWho = "alice";
                     string finalText = "";
+                    bool useFileOverUia = false;
 
                     if (overallVoiceActive)
                     {
@@ -2508,7 +2544,7 @@ namespace Spacedive
                         }
 
                         // Priority 1: Non-empty live UIA streaming tokens (unless voice_chats JSON has a newer turn)
-                        bool useFileOverUia =
+                        useFileOverUia =
                             hasFileTranscript &&
                             (string.IsNullOrWhiteSpace(uiaBodyText) || fbWriteUtc > lastUiaChangeUtc.AddSeconds(0.55));
 
@@ -2552,7 +2588,7 @@ namespace Spacedive
                                 else if (!string.IsNullOrWhiteSpace(sttPrev) && string.IsNullOrWhiteSpace(rememberedUserTurn))
                                     rememberedUserTurn = sttPrev;
                             }
-                            else if (!string.IsNullOrWhiteSpace(rememberedActiveText))
+                            else if (!string.IsNullOrWhiteSpace(rememberedActiveText) && !(uiaThinkingDetected && rememberedActiveWho == "alice"))
                             {
                                 // Keep last active turn visible across brief inter-turn / ROLE_HANDOFF pauses
                                 finalWho = rememberedActiveWho;
@@ -2575,6 +2611,7 @@ namespace Spacedive
                         rememberedUserTurn = "";
                         rememberedActiveText = "";
                         lastUiaBody = "";
+                        lastUiaThinking = false;
                         lock (SttStateLock)
                         {
                             _sttFallbackWho = "";
@@ -2603,17 +2640,24 @@ namespace Spacedive
                         lastYouPartialEmitted = "";
                     }
 
-                    string prevUserToEmit = (overallVoiceActive && finalWho == "alice") ? rememberedUserTurn : "";
-                    string sig = (overallVoiceActive ? "1|" : "0|") + finalWho + "|" + finalText + "|" + prevUserToEmit;
+                    bool aliceSpeakingNow =
+                        coreAudioRenderActive ||
+                        (uiaWho == "alice" && !string.IsNullOrWhiteSpace(uiaBodyText)) ||
+                        (useFileOverUia && fbWho == "alice" && !string.IsNullOrWhiteSpace(fbText));
+                    bool emitThinking = overallVoiceActive && uiaThinkingDetected && !aliceSpeakingNow;
+
+                    string prevUserToEmit = (overallVoiceActive && (finalWho == "alice" || emitThinking)) ? rememberedUserTurn : "";
+                    string sig = (overallVoiceActive ? "1|" : "0|") + (emitThinking ? "T|" : "F|") + finalWho + "|" + finalText + "|" + prevUserToEmit;
                     if (sig != lastSignature)
                     {
                         lastSignature = sig;
                         EmitJson(string.Format(
-                            "{{\"ev\":\"voice_chat\",\"active\":{0},\"who\":\"{1}\",\"text\":\"{2}\",\"prevUser\":\"{3}\"}}",
+                            "{{\"ev\":\"voice_chat\",\"active\":{0},\"who\":\"{1}\",\"text\":\"{2}\",\"prevUser\":\"{3}\"{4}}}",
                             overallVoiceActive ? "true" : "false",
                             EscapeJson(finalWho),
                             EscapeJson(finalText),
-                            EscapeJson(prevUserToEmit)
+                            EscapeJson(prevUserToEmit),
+                            emitThinking ? ",\"thinking\":true" : ""
                         ));
                     }
                 }
@@ -2725,6 +2769,14 @@ namespace Spacedive
                     liveBackedUnclosedKeptOk &&
                     clearedOk;
                 bool geminiKeyOk = !string.IsNullOrEmpty(GeminiAudioSttFallback.ResolveGeminiApiKey());
+                bool thinkingGuardOk =
+                    VoiceTextAssembler.IsThinkingStatusToken("Thinking") &&
+                    VoiceTextAssembler.IsThinkingStatusToken("Thinking...") &&
+                    VoiceTextAssembler.IsThinkingStatusToken("Thinking\u2026") &&
+                    VoiceTextAssembler.IsThinkingStatusToken("Processing") &&
+                    VoiceTextAssembler.IsThinkingStatusToken("Working") &&
+                    !VoiceTextAssembler.IsThinkingStatusToken("Halo Alice") &&
+                    VoiceTextAssembler.AssembleParagraphTokens(new string[] { "Thinking...", "Halo", " ", "dunia" }) == "Halo dunia";
 
                 Console.WriteLine(
                     "SELFTEST WASAPI=" + wasapiOk +
@@ -2733,9 +2785,10 @@ namespace Spacedive
                     " MTA=" + mtaOk +
                     " ZERO_ALLOC_FLOAT=" + zeroAllocFloatOk +
                     " SPAN_ASSEMBLY=" + textOk +
+                    " THINKING_GUARD=" + thinkingGuardOk +
                     " VOICE_CHAT_GUARD=" + voiceChatGuardOk +
                     " GEMINI_KEY=" + geminiKeyOk);
-                return (wasapiOk && captureSessionEnumOk && uiaOk && mtaOk && zeroAllocFloatOk && textOk && voiceChatGuardOk) ? 0 : 1;
+                return (wasapiOk && captureSessionEnumOk && uiaOk && mtaOk && zeroAllocFloatOk && textOk && thinkingGuardOk && voiceChatGuardOk) ? 0 : 1;
             }
 
             ThreadPool.QueueUserWorkItem(_ => SmartBackgroundParker.RecoverOrphanedAliceWindows());

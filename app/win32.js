@@ -921,6 +921,7 @@ module.exports = {
   computeOverlayExStyle,
   computePopoverExStyle,
   setExcludeFromCapture,
+  setWindowCaptureExcluded: setExcludeFromCapture,
   disableDwmShadowBox,
   installFramelessPopupShield,
   setOverlayClickThrough,

@@ -22,7 +22,7 @@ namespace SpacediveLauncher
         private static int Main(string[] args)
         {
             string binDir = AppDomain.CurrentDomain.BaseDirectory;
-            string rootDir = Path.GetFullPath(Path.Combine(binDir, ".."));
+            string rootDir = Path.GetFullPath(Path.Combine(binDir, "..")).TrimEnd('\\', '/');
             string electronExe = Path.Combine(rootDir, @"node_modules\electron\dist\electron.exe");
 
             if (!File.Exists(electronExe))
@@ -38,6 +38,7 @@ namespace SpacediveLauncher
             StringBuilder sb = new StringBuilder();
             sb.Append("\"").Append(rootDir).Append("\"");
             bool waitChild = false;
+            bool waitBounded = false;
             if (args != null)
             {
                 for (int i = 0; i < args.Length; i++)
@@ -46,6 +47,8 @@ namespace SpacediveLauncher
                     if (string.IsNullOrEmpty(a)) continue;
                     if (a == "--capture-verify" || a == "--wait")
                         waitChild = true;
+                    else if (a.StartsWith("--record-"))
+                        waitBounded = true;
                     sb.Append(" ");
                     if (a.IndexOf(' ') >= 0 || a.IndexOf('"') >= 0)
                         sb.Append("\"").Append(a.Replace("\"", "\\\"")).Append("\"");
@@ -68,6 +71,11 @@ namespace SpacediveLauncher
                 {
                     p.WaitForExit();
                     return p.ExitCode;
+                }
+                if (waitBounded)
+                {
+                    p.WaitForExit(2500);
+                    return 0;
                 }
             }
             return 0;
