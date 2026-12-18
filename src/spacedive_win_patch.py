@@ -2960,6 +2960,95 @@ def match_instant_os_command(text: str) -> _instant_mod.Intent | None:
     ):
         return _make_os_intent("window", "pin", value="off")
 
+    # 6b. Windows 11 Virtual Desktop Swipe / Switch / Move (`swipe ke desktop 2`, `pindah ke desktop 1`, `buat desktop baru`)
+    m_vdesk_move = re.match(
+        r"^(?:pindah(?:kan)?|geser|kirim|move|send)\s+(?:jendela\s+|window\s+)?([a-zA-Z0-9][a-zA-Z0-9 ._-]{0,28}?)\s+(?:ke|to)\s+"
+        r"(?:virtual\s+)?desktop\s+(?:nomor\s+|no\.?\s*)?(\d{1,2}|kanan|kiri|selanjutnya|berikutnya|sebelumnya|baru|next|right|prev|previous|left|new)$",
+        low,
+    )
+    if m_vdesk_move:
+        mv_app = (m_vdesk_move.group(1) or "").strip()
+        if mv_app in ("ini", "aktif", "this", "active", "current", "jendela ini", "this window"):
+            mv_app = ""
+        mv_dest = (m_vdesk_move.group(2) or "").strip()
+        return _make_os_intent("window", "desktop", target=mv_app, value=mv_dest)
+
+    m_vdesk_num = re.match(
+        r"^(?:(?:swipe|geser|pindah(?:kan)?|alih(?:kan)?|ganti|buka|lompat|switch|go|jump)\s+(?:ke\s+|to\s+)?|(?:ke|to)\s+)?"
+        r"(?:virtual\s+)?desktop\s+(?:nomor\s+|no\.?\s*)?(\d{1,2})$",
+        low,
+    )
+    if m_vdesk_num:
+        return _make_os_intent("window", "desktop", value=m_vdesk_num.group(1))
+
+    if low in (
+        "swipe ke desktop kanan",
+        "swipe desktop kanan",
+        "swipe kanan desktop",
+        "geser ke desktop kanan",
+        "geser desktop kanan",
+        "pindah ke desktop kanan",
+        "pindah desktop kanan",
+        "desktop kanan",
+        "desktop selanjutnya",
+        "desktop berikutnya",
+        "pindah ke desktop selanjutnya",
+        "pindah ke desktop berikutnya",
+        "next desktop",
+        "switch to next desktop",
+        "swipe right desktop",
+        "swipe to right desktop",
+        "switch desktop right",
+        "right desktop",
+    ):
+        return _make_os_intent("window", "desktop", value="next")
+
+    if low in (
+        "swipe ke desktop kiri",
+        "swipe desktop kiri",
+        "swipe kiri desktop",
+        "geser ke desktop kiri",
+        "geser desktop kiri",
+        "pindah ke desktop kiri",
+        "pindah desktop kiri",
+        "desktop kiri",
+        "desktop sebelumnya",
+        "pindah ke desktop sebelumnya",
+        "kembali ke desktop sebelumnya",
+        "prev desktop",
+        "previous desktop",
+        "switch to previous desktop",
+        "swipe left desktop",
+        "swipe to left desktop",
+        "switch desktop left",
+        "left desktop",
+    ):
+        return _make_os_intent("window", "desktop", value="prev")
+
+    if low in (
+        "buat desktop baru",
+        "bikin desktop baru",
+        "tambah desktop baru",
+        "tambah desktop",
+        "desktop baru",
+        "new desktop",
+        "create desktop",
+        "create new desktop",
+        "add new desktop",
+    ):
+        return _make_os_intent("window", "desktop", value="new")
+
+    if low in (
+        "cek desktop",
+        "status desktop",
+        "desktop berapa",
+        "daftar desktop",
+        "list desktops",
+        "which desktop",
+        "virtual desktops",
+    ):
+        return _make_os_intent("window", "desktop", value="status")
+
     # 7. Windows 11 Settings Deep-Links (`buka pengaturan <slug>`, `open <slug> settings`)
     m_set_id = re.match(r"^(?:buka\s+)?(?:pengaturan|setelan)\s+([a-z0-9][a-z0-9 -]{1,36})$", low)
     if m_set_id:

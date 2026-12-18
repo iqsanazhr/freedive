@@ -485,11 +485,19 @@ namespace Spacedive
         private const uint MONITOR_DEFAULTTONEAREST = 2u;
 
         private const uint INPUT_KEYBOARD = 1u;
+        private const uint KEYEVENTF_EXTENDEDKEY = 0x0001u;
         private const uint KEYEVENTF_KEYUP = 0x0002u;
         private const ushort VK_MEDIA_NEXT_TRACK = 0xB0;
         private const ushort VK_MEDIA_PREV_TRACK = 0xB1;
         private const ushort VK_MEDIA_STOP = 0xB2;
         private const ushort VK_MEDIA_PLAY_PAUSE = 0xB3;
+        private const ushort VK_LWIN = 0x5B;
+        private const ushort VK_LCONTROL = 0xA2;
+        private const ushort VK_LEFT = 0x25;
+        private const ushort VK_RIGHT = 0x27;
+        private const ushort VK_D = 0x44;
+        private const ushort VK_F4 = 0x73;
+        private static readonly IntPtr SPACEDIVE_INPUT_TAG = new IntPtr(0x05C7D1FE);
 
         private const uint CF_BITMAP = 2u;
         private const uint CF_DIB = 8u;
@@ -3228,9 +3236,14 @@ namespace Spacedive
 
         private static List<Guid> ReadVirtualDesktopIds(out Guid currentDesktopId)
         {
+            return ReadVirtualDesktopIds(out currentDesktopId, false);
+        }
+
+        private static List<Guid> ReadVirtualDesktopIds(out Guid currentDesktopId, bool forceFresh)
+        {
             long now = SpacediveUiaProgram.BridgeNowMs();
             List<Guid> prev = _cachedVdeskIds;
-            if (prev != null && (now - _cachedVdeskMs) < 1500)
+            if (!forceFresh && prev != null && (now - _cachedVdeskMs) < 1500)
             {
                 currentDesktopId = _cachedCurVdeskId;
                 return prev;
@@ -3268,6 +3281,430 @@ namespace Spacedive
             _cachedCurVdeskId = currentDesktopId;
             _cachedVdeskMs = now;
             return list;
+        }
+
+        private static string ReadVirtualDesktopName(Guid deskId, int index1Based)
+        {
+            string fallback = "Desktop " + index1Based.ToString(CultureInfo.InvariantCulture);
+            if (deskId == Guid.Empty) return fallback;
+            try
+            {
+                string sub = @"Software\Microsoft\Windows\CurrentVersion\Explorer\VirtualDesktops\Desktops\" + deskId.ToString("B");
+                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(sub, false))
+                {
+                    if (k != null)
+                    {
+                        string nm = k.GetValue("Name") as string;
+                        if (!string.IsNullOrEmpty(nm) && !string.IsNullOrEmpty(nm.Trim()))
+                            return nm.Trim();
+                    }
+                }
+            }
+            catch { }
+            return fallback;
+        }
+
+        private static int FindVirtualDesktopIndex(List<Guid> ids, Guid curId)
+        {
+            if (ids != null && curId != Guid.Empty)
+            {
+                for (int i = 0; i < ids.Count; i++)
+                {
+                    if (ids[i] == curId) return i + 1;
+                }
+            }
+            return 1;
+        }
+
+        private static List<object> BuildVirtualDesktopList(List<Guid> ids, Guid curId)
+        {
+            var items = new List<object>();
+            int count = (ids != null && ids.Count > 0) ? ids.Count : 1;
+            int curIdx = FindVirtualDesktopIndex(ids, curId);
+            for (int i = 0; i < count; i++)
+            {
+                Guid g = (ids != null && i < ids.Count) ? ids[i] : Guid.Empty;
+                int idx = i + 1;
+                string nm = ReadVirtualDesktopName(g, idx);
+                var d = new JsonObj()
+                    .Add("index", idx)
+                    .Add("name", nm)
+                    .Add("active", idx == curIdx);
+                if (g != Guid.Empty) d.Add("id", g.ToString("D"));
+                items.Add(d);
+            }
+            return items;
+        }
+
+        private static void SendWinCtrlChord(ushort vk, bool extended)
+        {
+            INPUT64[] down = new INPUT64[3];
+            down[0].type = INPUT_KEYBOARD;
+            down[0].u.ki.wVk = VK_LWIN;
+            down[0].u.ki.dwFlags = KEYEVENTF_EXTENDEDKEY;
+            down[0].u.ki.dwExtraInfo = SPACEDIVE_INPUT_TAG;
+
+            down[1].type = INPUT_KEYBOARD;
+            down[1].u.ki.wVk = VK_LCONTROL;
+            down[1].u.ki.dwFlags = 0u;
+            down[1].u.ki.dwExtraInfo = SPACEDIVE_INPUT_TAG;
+
+            down[2].type = INPUT_KEYBOARD;
+            down[2].u.ki.wVk = vk;
+            down[2].u.ki.dwFlags = extended ? KEYEVENTF_EXTENDEDKEY : 0u;
+            down[2].u.ki.dwExtraInfo = SPACEDIVE_INPUT_TAG;
+
+            int cb = Marshal.SizeOf(typeof(INPUT64));
+            SendInput(3, down, cb);
+            Thread.Sleep(14);
+
+            INPUT64[] up = new INPUT64[3];
+            up[0].type = INPUT_KEYBOARD;
+            up[0].u.ki.wVk = vk;
+            up[0].u.ki.dwFlags = (extended ? KEYEVENTF_EXTENDEDKEY : 0u) | KEYEVENTF_KEYUP;
+            up[0].u.ki.dwExtraInfo = SPACEDIVE_INPUT_TAG;
+
+            up[1].type = INPUT_KEYBOARD;
+            up[1].u.ki.wVk = VK_LCONTROL;
+            up[1].u.ki.dwFlags = KEYEVENTF_KEYUP;
+            up[1].u.ki.dwExtraInfo = SPACEDIVE_INPUT_TAG;
+
+            up[2].type = INPUT_KEYBOARD;
+            up[2].u.ki.wVk = VK_LWIN;
+            up[2].u.ki.dwFlags = KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP;
+            up[2].u.ki.dwExtraInfo = SPACEDIVE_INPUT_TAG;
+
+            SendInput(3, up, cb);
+        }
+
+        private static bool TryParseDesktopDestination(string raw, List<Guid> ids, int curIdx, int count, out int targetIdx, out string specialOp)
+        {
+            targetIdx = curIdx;
+            specialOp = "";
+            string s = (raw ?? "").Trim().ToLowerInvariant();
+            if (string.IsNullOrEmpty(s) || s == "status" || s == "list" || s == "info")
+            {
+                specialOp = "status";
+                return true;
+            }
+            if (s == "new" || s == "create" || s == "add" || s == "baru" || s == "buat")
+            {
+                specialOp = "new";
+                return true;
+            }
+            if (s == "close" || s == "remove" || s == "delete" || s == "tutup")
+            {
+                specialOp = "close";
+                return true;
+            }
+            if (s == "next" || s == "right" || s == "kanan" || s == "selanjutnya" || s == "berikutnya" || s == "+1")
+            {
+                targetIdx = curIdx + 1;
+                return true;
+            }
+            if (s == "prev" || s == "previous" || s == "left" || s == "kiri" || s == "sebelumnya" || s == "-1")
+            {
+                targetIdx = Math.Max(1, curIdx - 1);
+                return true;
+            }
+            if (s.StartsWith("desktop ")) s = s.Substring(8).Trim();
+            else if (s.StartsWith("desktop")) s = s.Substring(7).Trim();
+
+            int parsedNum;
+            if (int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out parsedNum) && parsedNum >= 1 && parsedNum <= 16)
+            {
+                targetIdx = parsedNum;
+                return true;
+            }
+            // Match custom desktop name (case-insensitive substring)
+            if (ids != null)
+            {
+                for (int i = 0; i < ids.Count; i++)
+                {
+                    string nm = ReadVirtualDesktopName(ids[i], i + 1);
+                    if (nm.IndexOf(s, StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        targetIdx = i + 1;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        private static JsonObj HandleVirtualDesktopAction(string id, string action, string target, string value, double amount, bool isDryRun)
+        {
+            Guid curId;
+            List<Guid> ids = ReadVirtualDesktopIds(out curId, true);
+            int count = Math.Max(1, ids.Count);
+            int curIdx = FindVirtualDesktopIndex(ids, curId);
+
+            string spec = (value ?? "").Trim();
+            string winTarget = (target ?? "").Trim();
+
+            // Support numeric `amount` (e.g. amount=2) when `value` is omitted
+            if (string.IsNullOrEmpty(spec) && amount >= 1.0 && amount <= 16.0)
+            {
+                spec = ((int)Math.Round(amount)).ToString(CultureInfo.InvariantCulture);
+            }
+
+            // If caller passed desktop target in `target` (e.g. target="2" or target="next") with empty `value` and not move_to_desktop
+            if (string.IsNullOrEmpty(spec) && !string.IsNullOrEmpty(winTarget) && action != "move_to_desktop")
+            {
+                int probeIdx;
+                string probeOp;
+                if (TryParseDesktopDestination(winTarget, ids, curIdx, count, out probeIdx, out probeOp))
+                {
+                    spec = winTarget;
+                    winTarget = "";
+                }
+            }
+
+            int targetIdx;
+            string specialOp;
+            if (!TryParseDesktopDestination(spec, ids, curIdx, count, out targetIdx, out specialOp))
+            {
+                return SpacediveUiaProgram.BridgeMakeError(id, "invalid_desktop_target: " + spec);
+            }
+
+            // 1. Status / list virtual desktops
+            if (specialOp == "status" && string.IsNullOrEmpty(winTarget))
+            {
+                return SpacediveUiaProgram.BridgeMakeOk(id)
+                    .Add("domain", "window")
+                    .Add("action", "desktop")
+                    .Add("op", "status")
+                    .Add("current_index", curIdx)
+                    .Add("desktop_count", count)
+                    .Add("current_name", ReadVirtualDesktopName(curId, curIdx))
+                    .Add("desktops", BuildVirtualDesktopList(ids, curId));
+            }
+
+            // 2. Move a specific window to another Virtual Desktop via official COM IVirtualDesktopManager
+            if (action == "move_to_desktop" || !string.IsNullOrEmpty(winTarget))
+            {
+                if (specialOp == "status" || specialOp == "close")
+                    return SpacediveUiaProgram.BridgeMakeError(id, "invalid_move_desktop_destination");
+
+                string mTitle, mApp, rErr;
+                IntPtr hwnd = ResolveTargetWindowForOs(winTarget, IntPtr.Zero, out mTitle, out mApp, out rErr);
+                if (hwnd == IntPtr.Zero)
+                    return SpacediveUiaProgram.BridgeMakeError(id, rErr ?? "window_not_found");
+
+                string pfErr = CheckWindowMutatePreFlight(hwnd);
+                if (pfErr != null)
+                    return SpacediveUiaProgram.BridgeMakeError(id, pfErr);
+
+                if (specialOp == "new") targetIdx = count + 1;
+                if (targetIdx < 1) targetIdx = 1;
+
+                if (isDryRun)
+                {
+                    return SpacediveUiaProgram.BridgeMakeOk(id)
+                        .Add("domain", "window")
+                        .Add("action", "desktop")
+                        .Add("op", "move_window")
+                        .Add("hwnd", (long)hwnd)
+                        .Add("app", mApp)
+                        .Add("title", mTitle)
+                        .Add("target_desktop_index", targetIdx)
+                        .Add("current_index", curIdx)
+                        .Add("desktop_count", count)
+                        .Add("dry_run", true);
+                }
+
+                // Auto-create destination desktop if user moves a window to Desktop N+1 (e.g. Desktop 2 when only 1 exists)
+                if (targetIdx == count + 1 && targetIdx <= 12)
+                {
+                    SendWinCtrlChord(VK_D, false);
+                    long deadline = SpacediveUiaProgram.BridgeNowMs() + 400;
+                    while (SpacediveUiaProgram.BridgeNowMs() < deadline)
+                    {
+                        Thread.Sleep(35);
+                        ids = ReadVirtualDesktopIds(out curId, true);
+                        if (ids.Count >= targetIdx) break;
+                    }
+                    count = Math.Max(1, ids.Count);
+                    curIdx = FindVirtualDesktopIndex(ids, curId);
+                }
+
+                if (targetIdx > ids.Count || ids.Count == 0)
+                    return SpacediveUiaProgram.BridgeMakeError(id, "desktop_index_out_of_range");
+
+                IVirtualDesktopManager vdm = GetVirtualDesktopManager();
+                if (vdm == null)
+                    return SpacediveUiaProgram.BridgeMakeError(id, "virtual_desktop_manager_unavailable");
+
+                Guid destGuid = ids[targetIdx - 1];
+                int hr = vdm.MoveWindowToDesktop(hwnd, ref destGuid);
+                if (hr != 0)
+                    return SpacediveUiaProgram.BridgeMakeError(id, "move_window_to_desktop_failed: 0x" + hr.ToString("X8"));
+
+                _cachedWinListGen = -1;
+                string destName = ReadVirtualDesktopName(destGuid, targetIdx);
+                return SpacediveUiaProgram.BridgeMakeOk(id)
+                    .Add("domain", "window")
+                    .Add("action", "desktop")
+                    .Add("op", "move_window")
+                    .Add("hwnd", (long)hwnd)
+                    .Add("app", mApp)
+                    .Add("title", mTitle)
+                    .Add("target_desktop_index", targetIdx)
+                    .Add("target_desktop_name", destName)
+                    .Add("current_index", curIdx)
+                    .Add("desktop_count", count)
+                    .Add("dry_run", false);
+            }
+
+            // 3. Create new desktop (`Win + Ctrl + D`)
+            if (specialOp == "new")
+            {
+                if (isDryRun)
+                {
+                    return SpacediveUiaProgram.BridgeMakeOk(id)
+                        .Add("domain", "window")
+                        .Add("action", "desktop")
+                        .Add("op", "new")
+                        .Add("previous_index", curIdx)
+                        .Add("current_index", count + 1)
+                        .Add("desktop_count", count + 1)
+                        .Add("dry_run", true);
+                }
+                SendWinCtrlChord(VK_D, false);
+                long deadline = SpacediveUiaProgram.BridgeNowMs() + 420;
+                while (SpacediveUiaProgram.BridgeNowMs() < deadline)
+                {
+                    Thread.Sleep(35);
+                    ids = ReadVirtualDesktopIds(out curId, true);
+                    if (ids.Count > count) break;
+                }
+                int afterCount = Math.Max(1, ids.Count);
+                int afterIdx = FindVirtualDesktopIndex(ids, curId);
+                _cachedWinListGen = -1;
+                return SpacediveUiaProgram.BridgeMakeOk(id)
+                    .Add("domain", "window")
+                    .Add("action", "desktop")
+                    .Add("op", "new")
+                    .Add("previous_index", curIdx)
+                    .Add("current_index", afterIdx)
+                    .Add("desktop_count", afterCount)
+                    .Add("current_name", ReadVirtualDesktopName(curId, afterIdx))
+                    .Add("desktops", BuildVirtualDesktopList(ids, curId));
+            }
+
+            // 4. Close current desktop (`Win + Ctrl + F4`, guarded when count <= 1)
+            if (specialOp == "close")
+            {
+                if (count <= 1)
+                    return SpacediveUiaProgram.BridgeMakeError(id, "cannot_close_only_desktop");
+                if (isDryRun)
+                {
+                    return SpacediveUiaProgram.BridgeMakeOk(id)
+                        .Add("domain", "window")
+                        .Add("action", "desktop")
+                        .Add("op", "close")
+                        .Add("previous_index", curIdx)
+                        .Add("desktop_count", count - 1)
+                        .Add("dry_run", true);
+                }
+                SendWinCtrlChord(VK_F4, false);
+                long deadline = SpacediveUiaProgram.BridgeNowMs() + 420;
+                while (SpacediveUiaProgram.BridgeNowMs() < deadline)
+                {
+                    Thread.Sleep(35);
+                    ids = ReadVirtualDesktopIds(out curId, true);
+                    if (ids.Count < count) break;
+                }
+                int afterCount = Math.Max(1, ids.Count);
+                int afterIdx = FindVirtualDesktopIndex(ids, curId);
+                _cachedWinListGen = -1;
+                return SpacediveUiaProgram.BridgeMakeOk(id)
+                    .Add("domain", "window")
+                    .Add("action", "desktop")
+                    .Add("op", "close")
+                    .Add("previous_index", curIdx)
+                    .Add("current_index", afterIdx)
+                    .Add("desktop_count", afterCount)
+                    .Add("current_name", ReadVirtualDesktopName(curId, afterIdx))
+                    .Add("desktops", BuildVirtualDesktopList(ids, curId));
+            }
+
+            // 5. Switch / Swipe to target Virtual Desktop (`Win + Ctrl + Right/Left`, auto-creates Desktop N+1 if requested!)
+            bool autoCreate = (targetIdx == count + 1 && targetIdx <= 12);
+            int clampedTarget = autoCreate ? targetIdx : Math.Max(1, Math.Min(count, targetIdx));
+            int delta = clampedTarget - curIdx;
+
+            if (isDryRun)
+            {
+                return SpacediveUiaProgram.BridgeMakeOk(id)
+                    .Add("domain", "window")
+                    .Add("action", "desktop")
+                    .Add("op", "switch")
+                    .Add("previous_index", curIdx)
+                    .Add("current_index", clampedTarget)
+                    .Add("desktop_count", autoCreate ? (count + 1) : count)
+                    .Add("steps", Math.Abs(delta))
+                    .Add("auto_create", autoCreate)
+                    .Add("dry_run", true);
+            }
+
+            if (delta == 0)
+            {
+                return SpacediveUiaProgram.BridgeMakeOk(id)
+                    .Add("domain", "window")
+                    .Add("action", "desktop")
+                    .Add("op", "switch")
+                    .Add("switched", false)
+                    .Add("already_on_target", true)
+                    .Add("previous_index", curIdx)
+                    .Add("current_index", curIdx)
+                    .Add("desktop_count", count)
+                    .Add("current_name", ReadVirtualDesktopName(curId, curIdx))
+                    .Add("desktops", BuildVirtualDesktopList(ids, curId));
+            }
+
+            if (autoCreate)
+            {
+                // Creates Desktop N+1 and slides straight into it!
+                SendWinCtrlChord(VK_D, false);
+            }
+            else
+            {
+                ushort arrowVk = (delta > 0) ? VK_RIGHT : VK_LEFT;
+                int steps = Math.Abs(delta);
+                for (int s = 0; s < steps; s++)
+                {
+                    if (s > 0) Thread.Sleep(95);
+                    SendWinCtrlChord(arrowVk, true);
+                }
+            }
+
+            // Verify registry reflects the switched desktop (fast poll up to 360 ms)
+            long swDeadline = SpacediveUiaProgram.BridgeNowMs() + 360;
+            int afterIdx2 = curIdx;
+            int afterCount2 = count;
+            while (SpacediveUiaProgram.BridgeNowMs() < swDeadline)
+            {
+                Thread.Sleep(30);
+                ids = ReadVirtualDesktopIds(out curId, true);
+                afterCount2 = Math.Max(1, ids.Count);
+                afterIdx2 = FindVirtualDesktopIndex(ids, curId);
+                if (afterIdx2 == clampedTarget || (autoCreate && afterCount2 > count))
+                    break;
+            }
+            _cachedWinListGen = -1;
+
+            return SpacediveUiaProgram.BridgeMakeOk(id)
+                .Add("domain", "window")
+                .Add("action", "desktop")
+                .Add("op", "switch")
+                .Add("switched", afterIdx2 != curIdx)
+                .Add("previous_index", curIdx)
+                .Add("current_index", afterIdx2)
+                .Add("desktop_count", afterCount2)
+                .Add("auto_created", autoCreate && afterCount2 > count)
+                .Add("current_name", ReadVirtualDesktopName(curId, afterIdx2))
+                .Add("desktops", BuildVirtualDesktopList(ids, curId));
         }
 
         private static void QueryWindowDesktopInfo(IntPtr hwnd, List<Guid> desktopIds, int fallbackCurIdx, out bool onCurrentDesktop, out int desktopIdx)
@@ -4066,6 +4503,11 @@ namespace Spacedive
                         .Add("restored_count", 0)
                         .Add("dry_run", isDryRun);
                 }
+            }
+
+            if (action == "desktop" || action == "virtual_desktop" || action == "switch_desktop" || action == "desktop_switch" || action == "move_to_desktop")
+            {
+                return HandleVirtualDesktopAction(id, action, target, value, amount, isDryRun);
             }
 
             if (action == "close")
@@ -7232,6 +7674,9 @@ namespace Spacedive
 
                 JsonObj winSt = HandleWindowDomain("st_win", "list", "", "", "", -1.0, 10, "dry-run");
                 if (!SpacediveUiaProgram.BridgeGetJsonBoolField(winSt, "ok")) return false;
+
+                JsonObj vdSt = HandleWindowDomain("st_vdesk", "desktop", "", "", "status", -1.0, 10, "dry-run");
+                if (!SpacediveUiaProgram.BridgeGetJsonBoolField(vdSt, "ok")) return false;
 
                 JsonObj offSt = HandleOfficeDomain("st_off", "status", "", "", "", 10, "dry-run");
                 if (!SpacediveUiaProgram.BridgeGetJsonBoolField(offSt, "ok")) return false;

@@ -6328,6 +6328,18 @@ class SpacediveSessionBridge:
             elif action == "focus_mode":
                 restored = value.strip().lower() == "restore"
                 emit_ui("os_toast", icon="window", title="Focus Mode", detail="Windows Restored" if restored else "Background Windows Minimized")
+            elif action in ("desktop", "virtual_desktop", "switch_desktop", "desktop_switch", "move_to_desktop"):
+                vd_op = str(resp.get("op") or "").strip().lower()
+                if vd_op == "move_window":
+                    win_lbl = str(resp.get("app") or resp.get("title") or target or "Window")[:30]
+                    dst_nm = str(resp.get("target_desktop_name") or f"Desktop {resp.get('target_desktop_index', '')}").strip()
+                    emit_ui("os_toast", icon="window", title="Moved to Desktop", detail=f"{win_lbl} → {dst_nm}"[:72])
+                elif vd_op in ("switch", "new", "close"):
+                    cur_i = resp.get("current_index", "")
+                    cnt_i = resp.get("desktop_count", "")
+                    cur_nm = str(resp.get("current_name") or f"Desktop {cur_i}").strip()
+                    det = f"{cur_nm} ({cur_i}/{cnt_i})" if (cur_i and cnt_i) else cur_nm
+                    emit_ui("os_toast", icon="window", title="Virtual Desktop", detail=det[:72])
             elif action == "close":
                 emit_ui("os_toast", icon="window", title="Window Closed", detail=str(target or "Foreground")[:48])
 
