@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <b>120Hz Native Windows 11 Desktop Computer-Use, Skydive Two-Gear Closed-Loop Visual Stream, Deep OS Symbiosis, <code>1:1</code> HiDPI Toolbar/Menu Inspector, Creative Canvas / CapCut NLE / TradingView Precision &amp; Bilingual Voice Companion for Google Antigravity and MCP Agents.</b>
+  <b>120Hz Native Windows 11 Desktop Computer-Use, Skydive Two-Gear Closed-Loop Visual Stream, Deep OS Symbiosis, <code>1:1</code> HiDPI Toolbar/Menu Inspector, Creative Canvas / CapCut NLE / TradingView Precision &amp; Native Google Antigravity (<code>agy</code>) Voice Mode Companion.</b>
 </p>
 
 ---
@@ -112,7 +112,9 @@
 
 ---
 
-## Recommended AI Models (`Gemini Helium` & `Auto Smart`)
+## Recommended AI Models & Plan Strategies (`Free` / `Ultra` / `BYOK`)
+
+### Best Base Model: `Gemini Helium` & `Auto Smart`
 
 For the best balance of speed, accuracy, and cost efficiency on Windows 11 desktop control, **Gemini Helium** is recommended as your primary base model—either tuned manually via the **Thinking Effort Bar** or left on **Auto Smart**:
 
@@ -125,7 +127,18 @@ For the best balance of speed, accuracy, and cost efficiency on Windows 11 deskt
 | **`Gemini Helium`** | **`Extra`** | Maximum reasoning depth for precision TradingView chart analysis (Supply/Demand & Risk/Reward), intricate layouts, and tricky debugging. |
 | **`Auto Smart (Helium + Neon)`** | **`Auto` *(Hands-Free)*** | Zero manual tuning—runs fast daily/UIA tasks on **Gemini Helium** and automatically escalates complex visual, creative, or deep-reasoning tasks to **Gemini 4 Neon**. |
 
-> **Tip:** Switch between `Gemini Helium` thinking tiers (`Minimal → Extra`) or `Auto Smart (Helium + Neon)` directly from the `Alt+Space` Settings drawer, or register additional API / local models (Gemini API, OpenAI/OmniAI, Anthropic, Ollama) in **Providers & API Keys → Custom Models**.
+### Choosing Your Plan Strategy (`Free`, `Google Ultra`, or `BYOK`)
+
+Spacedive works out of the box across three flexible usage tiers—all managed inside the dedicated **`Providers & API Keys…`** window (System Tray right-click → `Providers & API Keys…`, or `Alt+Space` → Gear → `AI Model` → `⚙ Providers & API Keys…`):
+
+| Strategy | Monthly Cost | How to Configure in Spacedive | Best For |
+|---|---|---|---|
+| **Free Plan (AI Studio Free Tier)** | **`$0`** | Get a free Gemini API key at [aistudio.google.com/apikey](https://aistudio.google.com/apikey) → paste in **`API Keys`** (DPAPI encrypted) + use free **Edge Neural TTS** (`Ava`, `Gadis`, `Ardi`) or offline **System TTS**. Gear 1 OS commands (`media`, `volume`, `window`, `files`) consume **`0` tokens**. | Trying Spacedive immediately with zero credit card or subscription. |
+| **Free Plan (100% Local Ollama)** | **`$0` (Offline)** | Run [Ollama](https://ollama.com/) locally → set **`Custom Base URL`** to `http://localhost:11434/v1` → add a local vision model (e.g. `ollama:qwen2.5-vl:7b`) in **`Custom Models`**. | Full offline privacy and zero external API calls. |
+| **Google Ultra Plan *(Recommended)*** | **Google Ultra Subscription** | Open **`Google Ultra`** tab → click **`Sign In with Google`** (OAuth). Zero API keys needed—unlocks **Gemini Helium (`Minimal–Extra`)**, **Gemini 4 (`Hydrogen / Carbon / Neon`)**, **Orchestrator**, **Claude 5.5**, **Auto Smart (`Helium + Neon`)**, and direct **Google Antigravity (`agy`) + AGY Voice Mode** workflows. | Highest accuracy, lowest friction, and seamless multi-agent + Voice Mode control. |
+| **BYOK Plan (Bring Your Own Key)** | **Pay-As-You-Go** | Store your own **Gemini API Key** (also enables natural **Gemini TTS** voices: `Zephyr`, `Aoede`, `Puck`, `Kore`), **OpenAI / OmniAI / OpenRouter API Key**, and optional **Custom Base URL** inside the encrypted **Windows DPAPI Vault** (`~/.config/spacedive/secrets.json`, outside the Git repo), then register any custom model ID under **`Custom Models`**. | Power users routing specific models across Gemini API, OpenAI, Anthropic, or OpenRouter. |
+
+> **Security Guarantee:** API keys saved through Spacedive are encrypted per-user with **Windows DPAPI (`safeStorage`)** in `~/.config/spacedive/secrets.json` (completely outside the repository) and are never written to Git or `config.toml`.
 
 ---
 
@@ -257,6 +270,14 @@ All four cursor skins render on a crisp HiDPI Canvas2D stage at `120Hz` with **z
   <em><b>Alice Top-Center Liquid Voice Sphere (<code>SpacediveVoiceSync.exe</code>):</b> On-demand WASAPI 3-band harmonic voice orb (<code>0</code> idle mic sessions) with live bilingual <code>YOU</code> / <code>Thinking</code> / <code>ALICE</code> Liquid Glass captions and automatic <code>3.2 s</code> post-utterance auto-hide.</em>
 </p>
 
+### Native Google Antigravity (`agy`) Voice Mode Integration
+
+Spacedive connects directly to **Google Antigravity (`agy`) Voice Mode** for hands-free, real-time spoken control over your Windows 11 desktop:
+
+- **Direct `<1 ms` Voice Transcript Sync:** `SpacediveVoiceSync.exe` streams live Antigravity Voice Mode transcripts via UIA and `~/.gemini/antigravity/voice_chats/*.json` (`0 MB` extra RAM, `0` idle microphone sessions when Voice Mode is closed), lighting up the **Alice Top-Center Liquid Voice Sphere** with synchronized `YOU` / `Thinking` / `ALICE` Liquid Glass captions.
+- **Hands-Free Two-Gear Voice Execution:** Speak naturally in **English or Indonesian** inside Antigravity Voice Mode (e.g., *"snap Chrome left and VS Code right"*, *"pause Spotify"*, *"map Supply and Demand on TradingView GOLD 4H"*, or *"draw an analog clock in Paint"*). Voice handoffs route automatically through the `spacedive` MCP tools—executing OS actions in `<5–35 ms` (Gear 1) and creative/GUI tasks with full `[BEFORE | AFTER]` closed-loop verification (Gear 2).
+- **Standalone Local Voice Built In:** Even without opening Antigravity Voice Mode, you can click the microphone button inside the `Alt+Space` Control Center to speak directly to Spacedive with bilingual STT + Gemini/Edge/System TTS replies.
+
 ---
 
 ## MCP Tools Reference (`spacedive` — 10 Flat-Schema Tools)
@@ -317,7 +338,44 @@ flowchart LR
 
 ---
 
-## Zero-SDK Build Instructions (`.\build.ps1`), Self-Test & Quickstart
+## Complete Setup Guide & Zero-SDK Build Instructions (`.\build.ps1`)
+
+### Prerequisites
+- **OS:** Windows 11 `x64` (22H2 / Build 26300+ recommended for `WDA_EXCLUDEFROMCAPTURE`, inbox `C:\Windows\System32\WinMetadata\*.winmd`, & WGC)
+- **Compiler:** Inbox `.NET Framework 4.x` `x64` `csc.exe` (`C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe`, pre-installed on Windows 11 — zero Visual Studio or Windows SDK needed)
+- **Runtime:** Node.js `18+` (`npm install` for `electron` & `koffi`) and Python `3.11+` (`pip install pillow fastmcp`)
+
+### Step-by-Step Setup (Under 3 Minutes)
+
+```powershell
+# 1. Clone the repository
+git clone https://github.com/iqsanazhr/spacedive.git
+Set-Location .\spacedive
+
+# 2. Install Node (Electron + Koffi) and Python MCP/Imaging dependencies
+npm install
+pip install pillow fastmcp
+
+# 3. Zero-SDK x64 compile: bin\Spacedive.exe, bin\SpacediveVoiceSync.exe, bin\SpacediveUia.exe
+powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
+
+# 4. (Optional) Run isolated native C# & 120Hz physics / Win32 interop self-tests
+.\bin\SpacediveUia.exe --selftest
+.\bin\SpacediveVoiceSync.exe --selftest
+node .\app\selftest.js
+
+# 5. Launch Spacedive quietly in the system tray (press Alt+Space for Control Center)
+.\bin\Spacedive.exe --minimized
+```
+
+### Step 6 — Choose Your Plan (`Free`, `Ultra`, or `BYOK`) & Connect Voice Mode
+
+1. **Open `Providers & API Keys`:** Right-click the **Spacedive** icon in the Windows System Tray → click **`Providers & API Keys…`** *(or press `Alt+Space` → Gear icon → `AI Model` → `⚙ Providers & API Keys…`)*.
+2. **Pick your auth & model path:**
+   - **Google Ultra Plan:** Go to **`Google Ultra`** → click **`Sign In with Google`** → select **`Gemini Helium`** (adjust `Minimal → Extra`) or **`Auto Smart (Helium + Neon)`** in Settings.
+   - **Free Plan (AI Studio) or BYOK:** Go to **`API Keys`** → paste your **Gemini API Key** (free from [aistudio.google.com/apikey](https://aistudio.google.com/apikey)) and/or **OpenAI / OmniAI / OpenRouter Key** → click **`Save Keys`** (stored encrypted via Windows DPAPI outside the repo).
+   - **Free Local Ollama / Custom Models:** Go to **`Custom Models`** → pick provider (`Ollama`, `Gemini`, `OpenAI`, `Anthropic`, `Google`) → enter Model ID (e.g., `qwen2.5-vl:7b`) → click **`Add Model`**.
+3. **Connect to Google Antigravity (`agy`) & AGY Voice Mode:** Add the `spacedive` entry from [Registering Spacedive in MCP Clients](#registering-spacedive-in-mcp-clients-mcp_configjson) to your Antigravity `mcp_config.json` (set tool approval to **Always Allow** for fluid hands-free Voice Mode execution), then start **AGY Voice Mode** and speak naturally.
 
 ### How the Zero-SDK Native `x64` Build Works
 Spacedive requires **zero NuGet packages, zero Visual Studio / Windows 10–11 SDK installations, and zero Microsoft Office Primary Interop Assemblies (PIAs)**. `.\build.ps1` invokes the inbox Windows `.NET Framework 4.x` `x64` compiler (`C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe`) and links directly against the operating system's built-in WinRT metadata and WPF UIA assemblies:
@@ -325,31 +383,6 @@ Spacedive requires **zero NuGet packages, zero Visual Studio / Windows 10–11 S
 - **Inbox OS WinRT `.winmd` Contracts:** Links `C:\Windows\System32\WinMetadata\Windows.{Foundation,Media,Storage,Devices}.winmd` alongside inbox `.NET 4.x` `System.Runtime.dll` and `System.Runtime.InteropServices.WindowsRuntime.dll` for WinRT `GSMTC` media transport and `Radio` state—avoiding legacy `System.Runtime.WindowsRuntime.dll` SDK dependencies.
 - **Inbox Win32 / COM / OLEDB / WMI Assemblies:** Links `System.Data.dll` (`Search.CollatorDSO` `SystemIndex` SQL), `System.Management.dll` (WMI monitor brightness), WPF `UIAutomationClient.dll` / `UIAutomationTypes.dll` / `WindowsBase.dll`, and raw P/Invoke (`oleacc.dll!AccessibleObjectFromWindow(OBJID_NATIVEOM)` `IDispatch` reflection for zero-PIA Office COM, native `CUIAutomation8` vtables, `dwmapi.dll`, `user32.dll`, CoreAudio `IMMDeviceEnumerator` vtables).
 - **Compact `x64` Footprint (`0` Errors, `0` Warnings):** Compiles `bin\Spacedive.exe` (`~103 KB`), `bin\SpacediveVoiceSync.exe` (`~35 KB`), and `bin\SpacediveUia.exe` (`~240 KB`) in `<3 seconds`.
-
-### Prerequisites
-- **OS:** Windows 11 `x64` (22H2 / Build 26300+ recommended for `WDA_EXCLUDEFROMCAPTURE`, inbox `C:\Windows\System32\WinMetadata\*.winmd`, & WGC)
-- **Compiler:** Inbox `.NET Framework 4.x` `x64` `csc.exe` (`C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe`, pre-installed on Windows 11)
-- **Runtime:** Node.js `18+` (`npm install` for `electron` & `koffi`) and Python `3.11+` (`SPACEDIVE_PYTHON` optional override)
-
-### Build, Verify & Launch
-
-```powershell
-Set-Location "D:\Projects\spacedive"
-
-# 1. Install Electron + Koffi runtime dependencies (first time only)
-npm install
-
-# 2. Zero-SDK x64 compile: bin\Spacedive.exe, bin\SpacediveVoiceSync.exe, bin\SpacediveUia.exe
-powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
-
-# 3. Run isolated native C# (UIA + OS_BRIDGE=True + MENU_INSPECT=True) and 120Hz physics / Win32 interop self-tests
-.\bin\SpacediveUia.exe --selftest
-.\bin\SpacediveVoiceSync.exe --selftest
-node .\app\selftest.js
-
-# 4. Launch Spacedive quietly in the system tray (press Alt+Space for Control Center)
-.\bin\Spacedive.exe --minimized
-```
 
 ### CLI Flags
 
